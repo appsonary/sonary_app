@@ -11,6 +11,7 @@ import {
 import {
   extractTrackMetadata,
   formatDurationSeconds,
+  isGenericArtistName,
 } from '../../services/trackMetadata';
 import { InnerTubeClient } from '../infra/innerTubeClient';
 import { parseArtistBrowsePayload } from '../parsers/browseParsers';
@@ -85,7 +86,8 @@ export function extractDirectMediaId(input: string): string | null {
 }
 
 function cleanArtistSeedName(raw?: string): string {
-  return (raw || '')
+  if (!raw || isGenericArtistName(raw)) return '';
+  return raw
     .replace(/\s*-\s*Topic$/i, '')
     .replace(/\s+/g, ' ')
     .trim();

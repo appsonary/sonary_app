@@ -9,7 +9,7 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../../services/mediaProvider';
-import { parseDurationToSeconds } from '../../services/trackMetadata';
+import { parseDurationToSeconds, resolveStreamArtist } from '../../services/trackMetadata';
 import { DEFAULT_REQUEST_TIMEOUT_MS, HttpClient } from './httpClient';
 import { INNERTUBE_STREAM_HEADERS, INNERTUBE_USER_AGENT } from './innerTubeClient';
 import {
@@ -250,7 +250,7 @@ export function createFallbackInstancesClient({
             if (instance.engine === 'piped') {
               const streamData = rawData as StreamResponse;
               title = streamData.title || title;
-              artist = streamData.uploader || artist;
+              artist = resolveStreamArtist(streamData.uploader, title, streamData.description);
               durationSeconds = parseDurationToSeconds(streamData.duration);
 
               if (Array.isArray(streamData.audioStreams)) {
@@ -269,6 +269,7 @@ export function createFallbackInstancesClient({
               const invData = rawData as {
                 title?: string;
                 author?: string;
+                description?: string;
                 lengthSeconds?: number;
                 adaptiveFormats?: Array<{
                   url?: string;
@@ -279,7 +280,7 @@ export function createFallbackInstancesClient({
               };
 
               title = invData.title || title;
-              artist = invData.author || artist;
+              artist = resolveStreamArtist(invData.author, title, invData.description);
               durationSeconds = invData.lengthSeconds || 0;
 
               if (Array.isArray(invData.adaptiveFormats)) {

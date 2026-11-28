@@ -29,7 +29,7 @@ export interface PipedSearchItem {
 export const DEFAULT_ARTIST_SEARCH_LIMIT = 12;
 
 export const GENERIC_ARTIST_NAME_REGEX =
-  /^(?:artista(?:\s+desconhecido)?|various artists|v[aá]rios artistas)$/i;
+  /^(?:artista(?:\s+desconhecido)?|unknown(?:\s+artist)?|various artists|v[aá]rios artistas|(?:release|various artists|v[aá]rios artistas)\s*-\s*topic)$/i;
 export const TITLE_DASH_SEPARATOR_REGEX = /\s+[-–—]\s+/;
 export const TRIBUTE_OR_COVER_REGEX = /\b(?:tribute|tributo|cover|karaoke|instrumental)\b/;
 

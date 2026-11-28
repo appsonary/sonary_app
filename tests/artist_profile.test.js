@@ -9,7 +9,7 @@ const { AlbumDetailView } = require('../components/AlbumDetailView');
 const { AmbientGlowBackground } = require('../components/AmbientGlowBackground');
 const api = require('../services/api');
 const storage = require('../services/storage');
-const { initDatabase } = require('../services/database');
+const { getPlaybackHistory, initDatabase } = require('../services/database');
 const { dispatchBackPress, resetBackHandlersForTest } = require('../services/backNavigation');
 const {
   actAsync,
@@ -1239,6 +1239,204 @@ test('NowPlayingModal Artist Resolution Regression: resolves inverted "Dancing W
   } finally {
     api.getArtistProfile = originalGetArtistProfile;
     api.getRelatedTracks = originalGetRelatedTracks;
+    api.getTrackLyrics = originalGetTrackLyrics;
+  }
+});
+
+test('Release - Topic Regression: App preserves valid track artist/artwork over streamInfo, self-heals legacy Release - Topic, and NowPlayingModal disables profile button for generic artist', async () => {
+  const NowPlayingModal = require('../components/NowPlayingModal').default;
+  const originalSearchTracksPage = api.searchTracksPage;
+  const originalGetAudioStream = api.getAudioStream;
+  const originalGetTrackRadio = api.getTrackRadio;
+  const originalGetRelatedTracks = api.getRelatedTracks;
+  const originalGetArtistProfile = api.getArtistProfile;
+  const originalGetTrackLyrics = api.getTrackLyrics;
+
+  const ytmThumb = 'https://lh3.googleusercontent.com/carti-gta6.jpg';
+  const lowResThumb = 'https://i.ytimg.com/vi/VeXRNZNfnTk/hqdefault.jpg';
+
+  api.getTrackRadio = async () => ({ seedId: 'VeXRNZNfnTk', title: 'Rádio', tracks: [] });
+  api.getRelatedTracks = async () => [];
+  api.getTrackLyrics = async () => ({
+    trackId: 'VeXRNZNfnTk',
+    type: 'none',
+    lines: [],
+    provider: 'none',
+    cachedAt: Date.now(),
+  });
+
+  // Scenario 1: Track in search has valid artist ("Playboi Carti") & high-res YTM artwork,
+  // while getAudioStream returns "Release - Topic" & hqdefault.jpg -> App must preserve Playboi Carti + YTM artwork
+  api.searchTracksPage = async () => ({
+    tracks: [
+      {
+        id: 'VeXRNZNfnTk',
+        title: 'AHH YEA',
+        artist: 'Playboi Carti',
+        duration: 121,
+        formattedDuration: '2:01',
+        thumbnailUrl: ytmThumb,
+      },
+    ],
+    artists: [],
+    continuationToken: null,
+  });
+  api.getAudioStream = async (videoId) => ({
+    videoId,
+    title: 'AHH YEA',
+    artist: 'Release - Topic',
+    duration: 121,
+    thumbnailUrl: lowResThumb,
+    streamUrl: 'https://stream.example.com/VeXRNZNfnTk.m4a',
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 131072,
+  });
+
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+
+    const input = findInputByPlaceholder(root, 'Buscar faixas');
+    await actAsync(async () => {
+      input.props.onChangeText('AHH YEA Playboi Carti');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+
+    const trackBtn = findButtonByText(root, 'AHH YEA');
+    assert.ok(trackBtn, 'Track button for AHH YEA must exist');
+    await actAsync(async () => {
+      trackBtn.props.onPress();
+    });
+
+    const activeQueueTrack = mockPlayer.queue[mockPlayer.activeTrackIndex];
+    assert.ok(activeQueueTrack, 'TrackPlayer must have active track queued');
+    assert.strictEqual(activeQueueTrack.artist, 'Playboi Carti');
+    assert.strictEqual(activeQueueTrack.artwork, ytmThumb);
+
+    const historyAfterPlay = await getPlaybackHistory(10);
+    const savedEntry = historyAfterPlay.find((h) => h.trackId === 'VeXRNZNfnTk');
+    assert.ok(savedEntry, 'Playback history must record played track');
+    assert.strictEqual(savedEntry.artist, 'Playboi Carti');
+
+    // Scenario 2: Legacy track with "Release - Topic" self-heals when getAudioStream resolves "Playboi Carti"
+    api.searchTracksPage = async () => ({
+      tracks: [
+        {
+          id: 'VeXRNZNfnT2',
+          title: 'AHH YEA',
+          artist: 'Release - Topic',
+          duration: 121,
+          formattedDuration: '2:01',
+          thumbnailUrl: lowResThumb,
+        },
+      ],
+      artists: [],
+      continuationToken: null,
+    });
+    api.getAudioStream = async (videoId) => ({
+      videoId,
+      title: 'AHH YEA',
+      artist: 'Playboi Carti',
+      duration: 121,
+      thumbnailUrl: lowResThumb,
+      streamUrl: 'https://stream.example.com/VeXRNZNfnT2.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 131072,
+    });
+
+    await actAsync(async () => {
+      input.props.onChangeText('AHH YEA legacy');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+    const legacyTrackBtn = findButtonByText(root, 'AHH YEA');
+    assert.ok(legacyTrackBtn, 'Legacy track button for AHH YEA must exist');
+    await actAsync(async () => {
+      legacyTrackBtn.props.onPress();
+    });
+
+    const healedTrack = mockPlayer.queue[mockPlayer.activeTrackIndex];
+    assert.ok(healedTrack, 'Self-healed track must be active in TrackPlayer');
+    assert.strictEqual(healedTrack.artist, 'Playboi Carti');
+
+    await actAsync(async () => {
+      tree.unmount();
+    });
+
+    // Scenario 3: NowPlayingModal worst-case legacy track ("Release - Topic") never calls getArtistProfile('Release')
+    // and keeps the artist profile button disabled
+    const profileCalls = [];
+    const openedCalls = [];
+    api.getArtistProfile = async (name) => {
+      profileCalls.push(name);
+      return {
+        name,
+        avatarUrl: '',
+        topTracks: [],
+        albums: [],
+        singles: [],
+      };
+    };
+
+    let modalTree;
+    await actAsync(async () => {
+      modalTree = renderer.create(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          onClose: () => {},
+          track: {
+            id: 'legacy_release_topic',
+            url: 'https://stream.example.com/legacy.m4a',
+            title: 'AHH YEA',
+            artist: 'Release - Topic',
+            duration: 121,
+          },
+          isPlaying: true,
+          isBuffering: false,
+          onTogglePlay: () => {},
+          onSkipNext: () => {},
+          onSkipPrevious: () => {},
+          onOpenArtistProfile: (params) => openedCalls.push(params),
+        })
+      );
+    });
+
+    assert.deepStrictEqual(
+      profileCalls,
+      [],
+      'NowPlayingModal must never call getArtistProfile for "Release - Topic"'
+    );
+
+    const artistBtn = modalTree.root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Ver perfil de Release - Topic'
+    );
+    assert.strictEqual(artistBtn.props.disabled, true, 'Artist button must be disabled for generic artist');
+    if (typeof artistBtn.props.onPress === 'function') {
+      await actAsync(async () => {
+        artistBtn.props.onPress();
+      });
+    }
+    assert.strictEqual(openedCalls.length, 0, 'Clicking disabled artist button must not open profile');
+
+    await actAsync(async () => {
+      modalTree.unmount();
+    });
+  } finally {
+    api.searchTracksPage = originalSearchTracksPage;
+    api.getAudioStream = originalGetAudioStream;
+    api.getTrackRadio = originalGetTrackRadio;
+    api.getRelatedTracks = originalGetRelatedTracks;
+    api.getArtistProfile = originalGetArtistProfile;
     api.getTrackLyrics = originalGetTrackLyrics;
   }
 });

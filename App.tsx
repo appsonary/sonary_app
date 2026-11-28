@@ -99,6 +99,7 @@ import {
   getTrackRadio,
   getArtistRadio,
 } from './services/api';
+import { pickPreferredTrackArtist } from './services/trackMetadata';
 import {
   setupPlayer,
   playTrack,
@@ -659,9 +660,9 @@ export default function App() {
         {
           id: track.id,
           url: streamInfo.streamUrl,
-          title: streamInfo.title || track.title,
-          artist: streamInfo.artist || track.artist,
-          artwork: streamInfo.thumbnailUrl || track.thumbnailUrl,
+          title: track.title || streamInfo.title,
+          artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+          artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || track.duration,
           userAgent: streamInfo.userAgent,
           headers: streamInfo.headers,
@@ -2123,9 +2124,9 @@ export default function App() {
     return {
       id: track.id,
       url: streamInfo.streamUrl,
-      title: streamInfo.title || track.title,
-      artist: streamInfo.artist || track.artist,
-      artwork: streamInfo.thumbnailUrl || track.thumbnailUrl,
+      title: track.title || streamInfo.title,
+      artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+      artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
       duration: streamInfo.duration || track.duration,
       userAgent: streamInfo.userAgent,
       headers: streamInfo.headers,
@@ -2461,9 +2462,9 @@ export default function App() {
         playbackParams = {
           id: track.id,
           url: streamInfo.streamUrl,
-          title: streamInfo.title || track.title,
-          artist: streamInfo.artist || track.artist,
-          artwork: streamInfo.thumbnailUrl || track.thumbnailUrl,
+          title: track.title || streamInfo.title,
+          artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+          artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || track.duration,
           userAgent: streamInfo.userAgent,
           headers: streamInfo.headers,
@@ -2574,9 +2575,9 @@ export default function App() {
         await playTrack({
           id: session.track.id,
           url: streamInfo.streamUrl,
-          title: streamInfo.title || session.track.title,
-          artist: streamInfo.artist || session.track.artist,
-          artwork: streamInfo.thumbnailUrl || session.track.thumbnailUrl,
+          title: session.track.title || streamInfo.title,
+          artist: pickPreferredTrackArtist(session.track.artist, streamInfo.artist),
+          artwork: session.track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || session.track.duration,
           userAgent: streamInfo.userAgent,
           headers: streamInfo.headers,

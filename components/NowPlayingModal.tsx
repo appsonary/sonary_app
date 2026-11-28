@@ -63,6 +63,7 @@ import {
 } from 'lucide-react-native';
 import { RepeatMode, seekTo } from '../services/player';
 import { isLocalDeviceTrackId } from '../services/database';
+import { isGenericArtistName } from '../services/trackMetadata';
 import {
   ArtistProfile,
   extractTrackMetadata,
@@ -2280,6 +2281,9 @@ export default function NowPlayingModal({
     resolvedTrackMeta.primaryArtist ||
     track?.artist ||
     'Artista';
+  const canOpenArtistProfile = Boolean(
+    effectiveArtistName && !isGenericArtistName(effectiveArtistName)
+  );
 
   // Busca automática de faixas relacionadas (isolada do perfil do artista para não cancelar fetches em voo)
   const lastFetchedRelatedTrackIdRef = useRef<string | null>(null);
@@ -2862,7 +2866,9 @@ export default function NowPlayingModal({
                                 <ChevronRight color="#AAAAAA" size={22} style={styles.titleChevron} />
                               </View>
                               <TouchableOpacity
+                                disabled={!canOpenArtistProfile}
                                 onPress={() => {
+                                  if (!canOpenArtistProfile) return;
                                   if (onOpenArtistProfile) {
                                     onClose();
                                     onOpenArtistProfile({
@@ -2874,8 +2880,9 @@ export default function NowPlayingModal({
                                     setIsArtistModalVisible(true);
                                   }
                                 }}
-                                activeOpacity={0.75}
+                                activeOpacity={canOpenArtistProfile ? 0.75 : 1}
                                 accessibilityRole="button"
+                                accessibilityState={{ disabled: !canOpenArtistProfile }}
                                 accessibilityLabel={`Ver perfil de ${track.artist || 'Artista'}`}
                               >
                                 <MarqueeText active={true} style={styles.trackArtist}>

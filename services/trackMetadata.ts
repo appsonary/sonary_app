@@ -27,8 +27,150 @@ const DOMINANT_ARTIST_SAMPLE_SIZE = 12;
 const DOMINANT_ARTIST_MIN_COUNT = 3;
 const DOMINANT_ARTIST_MIN_RATIO = 0.35;
 const GENERIC_ARTIST_NAME_REGEX =
-  /^(?:artista(?:\s+desconhecido)?|various artists|v[aá]rios artistas)$/i;
+  /^(?:artista(?:\s+desconhecido)?|unknown(?:\s+artist)?|various artists|v[aá]rios artistas)$/i;
+const SYNTHETIC_TOPIC_CHANNEL_REGEX =
+  /^(?:release|various artists|v[aá]rios artistas)\s*-\s*topic$/i;
+const ART_TRACK_HEADER_REGEX = /^(?:provided to youtube by |fornecido ao youtube por )/i;
+const ART_TRACK_DOT_SPLIT_REGEX = /\s+·\s+/;
+const TOPIC_SUFFIX_REGEX = /\s*-\s*topic$/i;
 const TITLE_DASH_SEPARATOR_REGEX = /\s+[-–—]\s+/;
+
+/**
+ * Identifica nomes genéricos de artista e canais sintéticos auto-gerados pelo YouTube
+ * (como "Release - Topic" e "Various Artists - Topic") antes da remoção de "- Topic".
+ */
+export function isGenericArtistName(name?: string | null): boolean {
+  if (!name || typeof name !== 'string') return true;
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  return GENERIC_ARTIST_NAME_REGEX.test(trimmed) || SYNTHETIC_TOPIC_CHANNEL_REGEX.test(trimmed);
+}
+
+/**
+ * Extrai o(s) artista(s) reais a partir da shortDescription padrão de Art Tracks do YouTube:
+ *   Provided to YouTube by <Distribuidora>
+ *   <Título> · <Artista 1> [· <Artista 2> ...]
+ */
+export function extractArtTrackArtistFromDescription(
+  description?: string | null,
+  trackTitle?: string | null
+): string | null {
+  if (!description || typeof description !== 'string') return null;
+
+  const lines = description
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length < 2 || !ART_TRACK_HEADER_REGEX.test(lines[0])) {
+    return null;
+  }
+
+  const creditsLine = lines[1];
+  if (!ART_TRACK_DOT_SPLIT_REGEX.test(creditsLine)) {
+    return null;
+  }
+
+  let rawArtists: string[];
+  const trimmedTitle = (trackTitle || '').trim();
+  let matchedTitlePrefix = false;
+
+  if (trimmedTitle) {
+    const escapedTitle = trimmedTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefixRegex = new RegExp(`^${escapedTitle}\\s+·\\s+`, 'i');
+    const match = creditsLine.match(prefixRegex);
+    if (match) {
+      matchedTitlePrefix = true;
+      rawArtists = creditsLine.slice(match[0].length).split(ART_TRACK_DOT_SPLIT_REGEX);
+    } else {
+      rawArtists = creditsLine.split(ART_TRACK_DOT_SPLIT_REGEX).slice(1);
+    }
+  } else {
+    rawArtists = creditsLine.split(ART_TRACK_DOT_SPLIT_REGEX).slice(1);
+  }
+
+  if (!matchedTitlePrefix && rawArtists.length === 0) {
+    return null;
+  }
+
+  const seen = new Set<string>();
+  const artists: string[] = [];
+  for (const part of rawArtists) {
+    const cleaned = part.trim();
+    if (!cleaned || isGenericArtistName(cleaned) || /^release$/i.test(cleaned)) {
+      continue;
+    }
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    artists.push(cleaned);
+  }
+
+  return artists.length > 0 ? artists.join(', ') : null;
+}
+
+/**
+ * Resolve o melhor nome de artista a partir do payload de stream (/player, Piped ou Invidious).
+ */
+export function resolveStreamArtist(
+  rawAuthor?: string | null,
+  rawTitle?: string | null,
+  rawDescription?: string | null
+): string {
+  const fromDescription = extractArtTrackArtistFromDescription(rawDescription, rawTitle);
+  if (fromDescription) {
+    return fromDescription;
+  }
+
+  const trimmedAuthor = (rawAuthor || '').trim();
+  if (!trimmedAuthor || isGenericArtistName(trimmedAuthor)) {
+    return 'Artista Desconhecido';
+  }
+
+  const cleanedAuthor = trimmedAuthor.replace(TOPIC_SUFFIX_REGEX, '').trim();
+  if (!cleanedAuthor || isGenericArtistName(cleanedAuthor)) {
+    return 'Artista Desconhecido';
+  }
+
+  return cleanedAuthor;
+}
+
+/**
+ * Preserva o artista válido da faixa de origem (busca/YTM/playlist) contra regressões do /player,
+ * mas auto-cura artistas genéricos ("Release - Topic", "Artista Desconhecido") e limpa "- Topic".
+ */
+export function pickPreferredTrackArtist(
+  trackArtist?: string | null,
+  streamArtist?: string | null
+): string {
+  const trimmedTrack = (trackArtist || '').trim();
+  const trimmedStream = (streamArtist || '').trim();
+  const hasValidTrack = Boolean(trimmedTrack) && !isGenericArtistName(trimmedTrack);
+  const hasValidStream = Boolean(trimmedStream) && !isGenericArtistName(trimmedStream);
+
+  if (hasValidTrack) {
+    if (
+      TOPIC_SUFFIX_REGEX.test(trimmedTrack) &&
+      hasValidStream &&
+      !TOPIC_SUFFIX_REGEX.test(trimmedStream)
+    ) {
+      return trimmedStream;
+    }
+    return trimmedTrack;
+  }
+
+  if (hasValidStream) {
+    return trimmedStream;
+  }
+
+  if (trimmedTrack && !SYNTHETIC_TOPIC_CHANNEL_REGEX.test(trimmedTrack)) {
+    return trimmedTrack;
+  }
+  if (trimmedStream && !SYNTHETIC_TOPIC_CHANNEL_REGEX.test(trimmedStream)) {
+    return trimmedStream;
+  }
+  return 'Artista Desconhecido';
+}
 
 const NON_MUSIC_HASHTAG_REGEX =
   /(?:^|\s)#(?:shorts?|fy|fyp|viral|preppy|nflop\w*|vertiy|edit|tiktok|roblox|meme|status|trend|humor|gameplay|freefire|clips?)\b/i;
@@ -139,7 +281,9 @@ export function extractTrackMetadata(
   rawTitle?: string,
   rawArtist?: string
 ): ExtractedTrackMetadata {
-  const cleanedArtist = stripChannelDecorators(rawArtist);
+  const cleanedArtist = isGenericArtistName(rawArtist)
+    ? ''
+    : stripChannelDecorators(rawArtist);
   const workingTitle = cleanWorkingTitle(rawTitle);
 
   const dashParts = workingTitle.split(TITLE_DASH_SEPARATOR_REGEX);
@@ -219,8 +363,9 @@ export function getTrackArtistCandidates(
   const seen = new Set<string>();
   const list: string[] = [];
   const pushCandidate = (raw?: string) => {
+    if (!raw || isGenericArtistName(raw)) return;
     const cleaned = stripChannelDecorators(raw);
-    if (!cleaned || GENERIC_ARTIST_NAME_REGEX.test(cleaned)) return;
+    if (!cleaned || isGenericArtistName(cleaned)) return;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -228,7 +373,9 @@ export function getTrackArtistCandidates(
   };
 
   const meta = extractTrackMetadata(rawTitle, rawArtist);
-  const cleanedArtist = stripChannelDecorators(rawArtist);
+  const cleanedArtist = isGenericArtistName(rawArtist)
+    ? ''
+    : stripChannelDecorators(rawArtist);
   pushCandidate(meta.primaryArtist);
 
   const workingTitle = cleanWorkingTitle(rawTitle);

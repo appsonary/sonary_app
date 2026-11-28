@@ -7,6 +7,7 @@ import {
   AudioStreamResult,
   MediaProviderUnavailableError,
 } from '../../services/mediaProvider';
+import { resolveStreamArtist } from '../../services/trackMetadata';
 import { FallbackInstancesClient } from '../infra/fallbackInstances';
 import {
   INNERTUBE_STREAM_HEADERS,
@@ -29,7 +30,12 @@ export function createInnerTubeAudioStrategy(
     async extract(cleanId: string): Promise<AudioStreamResult> {
       const pData = (await innerTube.postPlayer(cleanId)) as {
         playabilityStatus?: { status?: string; reason?: string };
-        videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+        videoDetails?: {
+          title?: string;
+          author?: string;
+          lengthSeconds?: string;
+          shortDescription?: string;
+        };
         streamingData?: {
           adaptiveFormats?: Array<{
             itag?: number;
@@ -70,7 +76,11 @@ export function createInnerTubeAudioStrategy(
       return {
         videoId: cleanId,
         title: pData.videoDetails?.title || 'Faixa Desconhecida',
-        artist: pData.videoDetails?.author || 'Artista Desconhecido',
+        artist: resolveStreamArtist(
+          pData.videoDetails?.author,
+          pData.videoDetails?.title,
+          pData.videoDetails?.shortDescription
+        ),
         duration: durationSec,
         thumbnailUrl: `https://i.ytimg.com/vi/${cleanId}/hqdefault.jpg`,
         streamUrl: selected.url,
