@@ -148,6 +148,7 @@ export interface NowPlayingModalProps {
   morphTranslateY?: Animated.Value;
   collapseDistance?: number;
   navBarHeight?: number;
+  collapsedToastLiftY?: Animated.Value;
   morphAnimRef?: React.MutableRefObject<Animated.CompositeAnimation | null>;
   morphEpoch?: number;
   onModalWindowShow?: () => void;
@@ -902,6 +903,7 @@ export default function NowPlayingModal({
   morphTranslateY,
   collapseDistance,
   navBarHeight,
+  collapsedToastLiftY,
   morphAnimRef,
   morphEpoch = 0,
   onModalWindowShow,
@@ -3875,12 +3877,11 @@ export default function NowPlayingModal({
                 </Animated.View>
               )}
 
-              {/* Toast flutuante dentro do Modal (Dialog Window do Android fica acima do App) */}
+              {/* Faixa inferior de feedback dentro do Modal fullscreen */}
               <ToastBanner
                 message={effectiveModalActive && !isArtistModalVisible ? toastMessage : null}
                 variant={toastVariant}
                 onDismiss={onDismissToast}
-                topOffset={Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) + 12 : 54}
               />
 
               {/* Modal Dedicado de Perfil do Artista */}
@@ -3906,6 +3907,7 @@ export default function NowPlayingModal({
                   }
                 }}
                 toastMessage={toastMessage}
+                toastVariant={toastVariant}
                 onDismissToast={onDismissToast}
               />
             </Animated.View>
@@ -3918,12 +3920,17 @@ export default function NowPlayingModal({
 
   if (persistentMode) {
     return (
-      <View
+      <Animated.View
         pointerEvents={effectiveModalActive ? 'auto' : 'none'}
-        style={styles.inlineDragPreviewOverlay}
+        style={[
+          styles.inlineDragPreviewOverlay,
+          !effectiveModalActive && !isMiniDragging && collapsedToastLiftY
+            ? { transform: [{ translateY: collapsedToastLiftY }] }
+            : null,
+        ]}
       >
         {renderModalInnerContent(false)}
-      </View>
+      </Animated.View>
     );
   }
 

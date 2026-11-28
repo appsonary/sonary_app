@@ -57,7 +57,12 @@ import { ArtistResultsSection } from './components/ArtistResultsSection';
 import { ArtistProfileModal } from './components/ArtistProfileModal';
 import { AtmosphericGradient } from './components/AtmosphericGradient';
 import { TrackRowSkeleton } from './components/TrackRowSkeleton';
-import { ToastBanner, ToastVariant } from './components/ToastBanner';
+import {
+  DEFAULT_TOAST_HEIGHT,
+  TOAST_ANIMATION_MS,
+  ToastBanner,
+  ToastVariant,
+} from './components/ToastBanner';
 import {
   DRAWER_SHELL_TRANSLATE_RATIO,
   SideDrawerMenu,
@@ -557,6 +562,26 @@ export default function App() {
   const originalQueueRef = React.useRef<Track[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastVariant, setToastVariant] = useState<ToastVariant>('success');
+  const [toastHeight, setToastHeight] = useState<number>(DEFAULT_TOAST_HEIGHT);
+  const toastLiftY = useRef(new Animated.Value(0)).current;
+  const toastLiftAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const isMainToastVisible = !isNowPlayingVisible && !isMiniDragging && Boolean(toastMessage);
+
+  useEffect(() => {
+    toastLiftAnimRef.current?.stop();
+    const targetY = isMainToastVisible && !isDesktop ? -toastHeight : 0;
+    const anim = Animated.timing(toastLiftY, {
+      toValue: targetY,
+      duration: TOAST_ANIMATION_MS,
+      easing: getEaseOutCubic(Easing),
+      useNativeDriver: true,
+    });
+    toastLiftAnimRef.current = anim;
+    anim.start();
+    return () => {
+      toastLiftAnimRef.current?.stop();
+    };
+  }, [isMainToastVisible, isDesktop, toastHeight, toastLiftY]);
   const showToast = useCallback(
     (msg: string, variant: ToastVariant = 'success') => {
       setToastVariant(variant);
@@ -3711,10 +3736,14 @@ export default function App() {
         </View>
 
         {/* Dock inferior flutuante no mobile para o conteúdo passar atrás do menu */}
-        <View
-          style={!isDesktop ? styles.bottomDock : undefined}
+        <Animated.View
+          style={[
+            !isDesktop ? styles.bottomDock : undefined,
+            !isDesktop ? { transform: [{ translateY: toastLiftY }] } : undefined,
+          ]}
           pointerEvents="box-none"
           onLayout={handleBottomDockLayout}
+          testID="app-bottom-dock"
         >
           {/* Mini Player Persistente (Sincronizado Nativo com MediaSession & Tocável para Expandir) */}
           {activeTrack && (
@@ -3782,7 +3811,7 @@ export default function App() {
               />
             </Animated.View>
           )}
-        </View>
+        </Animated.View>
 
         {/* Modal de Now Playing (Tela Cheia Expandida / Mini Player Persistente dentro do shell para acompanhar o recuo 3D) */}
         {(isPersistentPlayerEnv || isNowPlayingVisible || isMiniDragging) && activeTrack && (
@@ -3803,6 +3832,7 @@ export default function App() {
             morphTranslateY={modalTranslateY}
             collapseDistance={collapseDistance}
             navBarHeight={navBarHeight}
+            collapsedToastLiftY={!isDesktop ? toastLiftY : undefined}
             morphAnimRef={activeMorphAnimRef}
             morphEpoch={morphEpoch}
             track={activeTrack}
@@ -4073,24 +4103,20 @@ export default function App() {
           <DevMenuModal
             visible={isDevMenuVisible}
             onClose={() => setIsDevMenuVisible(false)}
-            onShowToast={setToastMessage}
+            onShowToast={showToast}
             onNavigateToSupport={openSupportFromNotification}
           />
         )}
 
-        {/* Toast de Feedback no topo da tela para não cobrir o player */}
+        {/* Faixa inferior de feedback (sobe empurrando menu inferior + mini player) */}
         <ToastBanner
-          message={!isNowPlayingVisible ? toastMessage : null}
+          message={isMainToastVisible ? toastMessage : null}
           variant={toastVariant}
+          onHeightChange={setToastHeight}
           onDismiss={() => {
             setToastMessage(null);
             setToastVariant('success');
           }}
-          topOffset={
-            Platform.OS === 'android'
-              ? (StatusBar.currentHeight ?? 0) + 12
-              : undefined
-          }
         />
       </SafeAreaView>
     </GestureHandlerRootView>

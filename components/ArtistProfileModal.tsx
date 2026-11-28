@@ -1087,7 +1087,6 @@ export function ArtistProfileModal({
             message={toastMessage}
             variant={toastVariant}
             onDismiss={onDismissToast}
-            topOffset={Platform.OS === 'android' ? ANDROID_STATUS_BAR_HEIGHT + 12 : 54}
           />
         )}
       </View>

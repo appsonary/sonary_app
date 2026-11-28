@@ -7,7 +7,18 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Bell, Code2, FastForward, HeartHandshake, Play, RotateCcw, X } from 'lucide-react-native';
+import {
+  AlertCircle,
+  Bell,
+  CheckCircle2,
+  Code2,
+  FastForward,
+  HeartHandshake,
+  Info,
+  Play,
+  RotateCcw,
+  X,
+} from 'lucide-react-native';
 import {
   getSupportNotificationState,
   incrementDailySupportPlayCount,
@@ -21,11 +32,12 @@ import {
   triggerSupportNotificationIfEligible,
 } from '../services/supportNotifications';
 import { useBackModalLock } from '../services/backNavigation';
+import { ToastVariant } from './ToastBanner';
 
 export interface DevMenuModalProps {
   visible: boolean;
   onClose: () => void;
-  onShowToast?: (message: string) => void;
+  onShowToast?: (message: string, variant?: ToastVariant) => void;
   onNavigateToSupport?: () => void;
 }
 
@@ -130,6 +142,11 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
       setStatusMessage(msg);
       onShowToast?.(msg);
     });
+
+  const handleTestToast = (message: string, variant: ToastVariant) => {
+    onClose();
+    onShowToast?.(message, variant);
+  };
 
   return (
     <Modal
@@ -276,6 +293,57 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
                 <Text style={styles.actionText}>Ir para aba Apoiar</Text>
               </TouchableOpacity>
             )}
+
+            <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>Testar Toasts</Text>
+
+            <View style={styles.variantRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.variantBtn]}
+                onPress={() => handleTestToast('Música adicionada à fila com sucesso', 'success')}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Testar toast de sucesso"
+              >
+                <CheckCircle2 color="#2BA640" size={15} />
+                <Text style={styles.actionText}>Sucesso</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.variantBtn]}
+                onPress={() => handleTestToast('Em breve no Sonary', 'info')}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Testar toast informativo"
+              >
+                <Info color="#60A5FA" size={15} />
+                <Text style={styles.actionText}>Info</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.variantBtn]}
+                onPress={() => handleTestToast('Não foi possível concluir a ação', 'error')}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Testar toast de erro"
+              >
+                <AlertCircle color="#FF4E45" size={15} />
+                <Text style={styles.actionText}>Erro</Text>
+              </TouchableOpacity>
+            </View>
+
+            <TouchableOpacity
+              style={styles.actionBtn}
+              onPress={() =>
+                handleTestToast(
+                  'Toast longo de teste para validar quebra em até duas linhas e altura dinâmica da faixa inferior',
+                  'info'
+                )
+              }
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Testar toast longo (2 linhas)"
+            >
+              <Info color="#60A5FA" size={16} />
+              <Text style={styles.actionText}>Testar toast longo (2 linhas)</Text>
+            </TouchableOpacity>
           </ScrollView>
         </View>
       </View>
@@ -347,6 +415,9 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.6,
     marginBottom: 8,
+  },
+  sectionTitleSpaced: {
+    marginTop: 10,
   },
   stateBox: {
     backgroundColor: '#1C1C20',

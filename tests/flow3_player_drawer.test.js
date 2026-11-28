@@ -932,7 +932,7 @@ test('Now Playing Drawer: Queue drag auto-scrolls up and down on long queue near
   );
 });
 
-test('App UI: Success feedback toast renders at the top of the screen without covering mini player and dismisses on tap', async () => {
+test('App UI: Success feedback toast renders full-width at the bottom while lifting dock and dismisses on tap', async () => {
   let tree;
   await actAsync(async () => {
     tree = renderer.create(React.createElement(App));
@@ -976,15 +976,17 @@ test('App UI: Success feedback toast renders at the top of the screen without co
     'Toast should display track play-next confirmation'
   );
 
-  // Walk up to the absolute-positioned toast container and verify top positioning (not bottom)
+  // Walk up to the absolute-positioned toast container and verify full-width bottom positioning
   let containerNode = toastBtn.parent;
   while (containerNode && containerNode.props?.pointerEvents !== 'box-none') {
     containerNode = containerNode.parent;
   }
-  assert.ok(containerNode, 'Top toast container must exist');
+  assert.ok(containerNode, 'Bottom toast container must exist');
   assert.ok(
-    typeof containerNode.props.style?.top === 'number' && containerNode.props.style?.bottom === undefined,
-    'Toast container must be anchored at the top rather than bottom over the mini player'
+    containerNode.props.style?.bottom === 0 &&
+      containerNode.props.style?.left === 0 &&
+      containerNode.props.style?.right === 0,
+    'Toast container must be anchored full-width at the bottom while lifting the dock'
   );
 
   // Tapping toast dismisses it immediately
@@ -1207,6 +1209,13 @@ test('App UI: Adding recommended track to queue inside open NowPlayingModal disp
     assert.ok(
       getAllText(modalToast).includes('"For Whom The Bell Tolls" adicionada ao fim da fila'),
       'Toast confirmation must render inside NowPlayingModal Dialog window when adding recommended track to queue'
+    );
+    const modalToastAnchor = modalNode.findByProps({ testID: 'toast-banner' });
+    assert.ok(
+      modalToastAnchor.props.style?.bottom === 0 &&
+        modalToastAnchor.props.style?.left === 0 &&
+        modalToastAnchor.props.style?.right === 0,
+      'Toast inside expanded NowPlayingModal must be anchored full-width at the bottom'
     );
 
     await actAsync(async () => {
