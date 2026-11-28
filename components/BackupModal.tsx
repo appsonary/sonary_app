@@ -19,7 +19,6 @@ import {
   FileJson,
   HardDriveDownload,
   Heart,
-  History,
   Info,
   ListMusic,
   Music2,
@@ -384,13 +383,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   <View style={styles.statCol}>
                     <Music2 color="#C8C8CE" size={17} />
                     <Text style={styles.statValue}>{pickedBackup.preview.totalPlaylistTracks}</Text>
-                    <Text style={styles.statLabel}>Faixas</Text>
-                  </View>
-                  <View style={styles.statColDivider} />
-                  <View style={styles.statCol}>
-                    <History color="#C8C8CE" size={17} />
-                    <Text style={styles.statValue}>{pickedBackup.preview.playbackHistoryCount}</Text>
-                    <Text style={styles.statLabel}>Histórico</Text>
+                    <Text style={styles.statLabel}>Músicas</Text>
                   </View>
                 </View>
 
@@ -628,9 +621,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                     </View>
                     <View style={styles.statColDivider} />
                     <View style={styles.statCol}>
-                      <History color="#C8C8CE" size={18} />
-                      <Text style={styles.statValue}>{localSummary.playbackHistoryCount}</Text>
-                      <Text style={styles.statLabel}>Histórico</Text>
+                      <Music2 color="#C8C8CE" size={18} />
+                      <Text style={styles.statValue}>{localSummary.totalPlaylistTracks}</Text>
+                      <Text style={styles.statLabel}>Músicas</Text>
                     </View>
                   </View>
                 )}

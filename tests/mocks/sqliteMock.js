@@ -220,6 +220,18 @@ class InMemorySQLiteDatabase {
     }
 
     // 8. Update playback_history
+    if (cleanSql.includes('UPDATE playback_history SET playCount =')) {
+      const [trackId] = params;
+      let changes = 0;
+      for (const h of this.playbackHistory) {
+        if (h.trackId === trackId) {
+          h.playCount = Math.max(1, Number(h.playCount || 1)) + 1;
+          changes += 1;
+        }
+      }
+      return { lastInsertRowId: 0, changes };
+    }
+
     if (cleanSql.includes('UPDATE playback_history SET title = ?, artist = ?, thumbnailUrl = ? WHERE trackId = ?')) {
       const [title, artist, thumbnailUrl, trackId] = params;
       let changes = 0;
@@ -235,7 +247,9 @@ class InMemorySQLiteDatabase {
     }
 
     if (cleanSql.includes('UPDATE playback_history SET')) {
-      const [title, artist, duration, thumbnailUrl, playedAt, id] = params;
+      const hasPlayCount = params.length >= 7;
+      const [title, artist, duration, thumbnailUrl, playedAt, maybeCountOrId, maybeId] = params;
+      const id = hasPlayCount ? maybeId : maybeCountOrId;
       const item = this.playbackHistory.find((h) => h.id === id);
       if (item) {
         item.title = title;
@@ -243,6 +257,9 @@ class InMemorySQLiteDatabase {
         item.duration = duration;
         item.thumbnailUrl = thumbnailUrl;
         item.playedAt = playedAt;
+        if (hasPlayCount) {
+          item.playCount = Math.max(1, Number(maybeCountOrId || 1));
+        }
       }
       return { lastInsertRowId: 0, changes: item ? 1 : 0 };
     }
@@ -252,7 +269,7 @@ class InMemorySQLiteDatabase {
       cleanSql.includes('INSERT INTO playback_history') ||
       cleanSql.includes('INSERT OR REPLACE INTO playback_history')
     ) {
-      const [id, trackId, title, artist, duration, thumbnailUrl, playedAt] = params;
+      const [id, trackId, title, artist, duration, thumbnailUrl, playedAt, playCount] = params;
       const entry = {
         id,
         trackId,
@@ -261,6 +278,7 @@ class InMemorySQLiteDatabase {
         duration,
         thumbnailUrl,
         playedAt,
+        playCount: Math.max(1, Number(playCount || 1)),
       };
       const existingIdx = this.playbackHistory.findIndex((h) => h.id === id);
       if (existingIdx >= 0) {
@@ -300,6 +318,13 @@ class InMemorySQLiteDatabase {
       const [key, value] = params.length === 1 ? ['playback_session', params[0]] : params;
       this.appSettings.set(key, value);
       return { lastInsertRowId: 1, changes: 1 };
+    }
+
+    // 12b. App settings delete by key
+    if (cleanSql.includes('DELETE FROM app_settings WHERE key = ?')) {
+      const [key] = params;
+      const existed = this.appSettings.delete(key);
+      return { lastInsertRowId: 0, changes: existed ? 1 : 0 };
     }
 
     // 13. Lyrics cache insert or replace
@@ -682,7 +707,9 @@ class InMemorySQLiteDatabase {
     // 6. Playback history list
     if (cleanSql.includes('FROM playback_history ORDER BY playedAt DESC')) {
       const limit = params[0] || 50;
-      const sorted = [...this.playbackHistory].sort((a, b) => b.playedAt - a.playedAt);
+      const sorted = [...this.playbackHistory]
+        .sort((a, b) => b.playedAt - a.playedAt)
+        .map((h) => ({ ...h, playCount: Math.max(1, Number(h.playCount || 1)) }));
       return sorted.slice(0, limit);
     }
 

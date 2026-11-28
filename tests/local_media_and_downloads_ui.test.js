@@ -1078,3 +1078,143 @@ test('LyricsViewer: exibe aviso claro para músicas locais sem botão de expandi
     renderer.unmount();
   });
 });
+
+test('DownloadsSection: aplica crop anti-letterbox (scale 1.35) apenas em baixadas do Sonary com capa 4:3 ou hqdefault, nunca em arquivos locais', async () => {
+  const downloadedTracks = [
+    {
+      id: 'yt_local_thumb',
+      title: 'Baixada Capa 4x3',
+      artist: 'Artista A',
+      duration: 200,
+      thumbnailUrl: 'file:///mock/documents/thumbnails/yt_local_thumb.jpg',
+      localUri: 'file:///mock/documents/tracks/yt_local_thumb.m4a',
+      downloadedAt: 3000,
+    },
+    {
+      id: 'yt_square_thumb',
+      title: 'Baixada Capa Quadrada',
+      artist: 'Artista B',
+      duration: 210,
+      thumbnailUrl: 'file:///mock/documents/thumbnails/yt_square_thumb.jpg',
+      localUri: 'file:///mock/documents/tracks/yt_square_thumb.m4a',
+      downloadedAt: 2000,
+    },
+    {
+      id: 'yt_remote_hq',
+      title: 'Baixada URL hqdefault',
+      artist: 'Artista C',
+      duration: 190,
+      thumbnailUrl: 'https://i.ytimg.com/vi/yt_remote_hq/hqdefault.jpg',
+      localUri: 'file:///mock/documents/tracks/yt_remote_hq.m4a',
+      downloadedAt: 1500,
+    },
+  ];
+  const localDeviceTracks = [
+    {
+      id: 'local_101',
+      mediaStoreId: '101',
+      contentUri: 'content://media/external/audio/media/101',
+      fileName: 'Over the Horizon.mp3',
+      folderName: 'Music',
+      relativePath: 'Music/',
+      mimeType: 'audio/mpeg',
+      fileSize: 500000,
+      dateModified: 1000,
+      title: 'Over the Horizon',
+      artist: 'Samsung',
+      thumbnailUrl: 'file:///mock/cache/local_art_101.jpg',
+      localUri: 'content://media/external/audio/media/101',
+      album: null,
+      duration: 217,
+      rawTitle: 'Over the Horizon',
+      rawArtist: 'Samsung',
+      artworkUri: 'file:///mock/cache/local_art_101.jpg',
+      customTitle: null,
+      customArtist: null,
+      customArtworkUri: null,
+      isCorrupted: false,
+      corruptionReason: null,
+      isHidden: false,
+      scannedAt: 1000,
+    },
+  ];
+
+  const hasScale135 = (img) => {
+    const flat = Array.isArray(img.props.style) ? img.props.style.filter(Boolean) : [img.props.style];
+    return flat.some((s) => Array.isArray(s?.transform) && s.transform.some((t) => t?.scale === 1.35));
+  };
+
+  let renderer;
+  await TestRenderer.act(async () => {
+    renderer = TestRenderer.create(
+      React.createElement(DownloadsSection, {
+        downloadedTracks,
+        localDeviceTracks,
+        offlinePlaylists: [],
+        excludedLocalFolders: [],
+        localMediaEnabled: true,
+        isScanningLocalMedia: false,
+        sortMode: 'recent',
+        searchQuery: '',
+        isPlaying: false,
+        hiddenLocalCount: 0,
+        onChangeSearchQuery: () => {},
+        onChangeSortMode: () => {},
+        onEnableAndScanLocalMedia: () => {},
+        onRescanLocalMedia: () => {},
+        onToggleExcludedFolder: () => {},
+        onRestoreHiddenLocalTracks: () => {},
+        onPlayOfflineTrack: () => {},
+        onOpenOfflinePlaylist: () => {},
+        onPlayOfflinePlaylist: () => {},
+        onAddToPlaylist: () => {},
+        onDeleteDownloadedTrack: () => {},
+        onEditLocalTrack: () => {},
+        onRevalidateLocalTrack: () => {},
+        onHideLocalTrack: () => {},
+        onDeleteLocalTrackFromDevice: () => {},
+        onPlayNext: () => {},
+        onAddToQueue: () => {},
+      })
+    );
+  });
+
+  const findImgByUri = (uri) =>
+    renderer.root.findAllByType('Image').find((img) => img.props.source?.uri === uri);
+
+  // 1. Baixada com URL remota hqdefault já recebe crop imediatamente
+  assert.strictEqual(
+    hasScale135(findImgByUri('https://i.ytimg.com/vi/yt_remote_hq/hqdefault.jpg')),
+    true
+  );
+
+  // 2. Baixada com capa local 4:3 (480x360) ativa crop no onLoad
+  const img4x3 = findImgByUri('file:///mock/documents/thumbnails/yt_local_thumb.jpg');
+  assert.strictEqual(hasScale135(img4x3), false);
+  await TestRenderer.act(async () => {
+    img4x3.props.onLoad({ nativeEvent: { source: { width: 480, height: 360 } } });
+  });
+  assert.strictEqual(
+    hasScale135(findImgByUri('file:///mock/documents/thumbnails/yt_local_thumb.jpg')),
+    true
+  );
+
+  // 3. Baixada com capa local quadrada (544x544) não sofre zoom
+  const imgSquare = findImgByUri('file:///mock/documents/thumbnails/yt_square_thumb.jpg');
+  await TestRenderer.act(async () => {
+    imgSquare.props.onLoad({ nativeEvent: { source: { width: 544, height: 544 } } });
+  });
+  assert.strictEqual(
+    hasScale135(findImgByUri('file:///mock/documents/thumbnails/yt_square_thumb.jpg')),
+    false
+  );
+
+  // 4. Arquivo local do dispositivo nunca registra onLoad de crop nem recebe scale 1.35
+  const imgLocal = findImgByUri('file:///mock/cache/local_art_101.jpg');
+  assert.strictEqual(imgLocal.props.onLoad, undefined);
+  assert.strictEqual(hasScale135(imgLocal), false);
+
+  await TestRenderer.act(async () => {
+    renderer.unmount();
+  });
+});

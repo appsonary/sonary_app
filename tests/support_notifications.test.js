@@ -247,9 +247,8 @@ test('Notification tap in background navigates to Apoiar and closes open NowPlay
       n.type === 'TouchableOpacity' &&
       n.props &&
       n.props.onPress &&
-      getAllText(n).includes('Faixa em Execução') &&
-      !n.props.accessibilityLabel?.includes('Reproduzir') &&
-      !n.props.accessibilityLabel?.includes('Pausar')
+      n.props.accessibilityLabel?.includes('Tocando agora:') &&
+      getAllText(n).includes('Faixa em Execução')
   );
   await actAsync(async () => {
     miniPlayerBtn.props.onPress();
@@ -337,7 +336,6 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
           isDevMode: false,
           onClose: () => {},
           onOpenDownloadQueue: () => {},
-          onOpenRecentHistory: () => {},
           onOpenStats: () => {},
           onOpenUpdates: () => {},
           onOpenSettings: () => {},

@@ -38,6 +38,7 @@ import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { useBottomSheetController } from './sheetMotion';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { useBackModalLock } from '../services/backNavigation';
+import { hasLetterboxArtwork } from '../services/api';
 
 export interface CircularDownloadProgressProps {
   progress: number;
@@ -539,11 +540,18 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   onAddToQueue,
 }) => {
   const [imageError, setImageError] = useState(false);
+  const [isDetectedLetterbox, setIsDetectedLetterbox] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [showContextMenu, setShowContextMenu] = useState(false);
 
+  const isSonaryDownload = isOfflineList && !isLocalDevice;
+  const shouldCropLetterbox =
+    !isLocalDevice &&
+    (hasLetterboxArtwork(thumbnailUrl) || (isSonaryDownload && isDetectedLetterbox));
+
   useEffect(() => {
     setImageError(false);
+    setIsDetectedLetterbox(false);
   }, [thumbnailUrl]);
 
   const hasMenu = Boolean(
@@ -611,7 +619,22 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
         ) : thumbnailUrl && !imageError ? (
           <Image
             source={{ uri: thumbnailUrl }}
-            style={styles.trackThumbnail}
+            style={[
+              styles.trackThumbnail,
+              shouldCropLetterbox && styles.trackThumbnailLetterboxCrop,
+            ]}
+            resizeMode="cover"
+            onLoad={
+              isSonaryDownload
+                ? (e) => {
+                    const src = e?.nativeEvent?.source;
+                    if (src && src.width > 0 && src.height > 0) {
+                      const ratio = src.width / src.height;
+                      setIsDetectedLetterbox(ratio >= 1.2 && ratio <= 1.5);
+                    }
+                  }
+                : undefined
+            }
             onError={() => setImageError(true)}
           />
         ) : (
@@ -851,6 +874,9 @@ const styles = StyleSheet.create({
     width: 48,
     height: 48,
     borderRadius: theme.radii.track,
+  },
+  trackThumbnailLetterboxCrop: {
+    transform: [{ scale: 1.35 }],
   },
   thumbnailFallback: {
     width: 48,

@@ -45,12 +45,10 @@ import {
 } from './components/EditLocalTrackModal';
 import { MainTab, NavigationTabBar } from './components/NavigationTabBar';
 import { SearchBarSection, SearchPillInput } from './components/SearchBarSection';
+import { SearchDiscoveryHome } from './components/SearchDiscoveryHome';
 import { SupportSection } from './components/SupportSection';
 import { TrackCard } from './components/TrackCard';
-import {
-  FavoritesRubyBadge,
-  LibrarySection,
-} from './components/LibrarySection';
+import { LibrarySection } from './components/LibrarySection';
 import { PersistentMiniPlayer } from './components/PersistentMiniPlayer';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { QuickPicksSection } from './components/QuickPicksSection';
@@ -60,7 +58,6 @@ import { ArtistProfileModal } from './components/ArtistProfileModal';
 import { AtmosphericGradient } from './components/AtmosphericGradient';
 import { TrackRowSkeleton } from './components/TrackRowSkeleton';
 import { ToastBanner, ToastVariant } from './components/ToastBanner';
-import { PlaylistCover } from './components/PlaylistCover';
 import {
   DRAWER_SHELL_TRANSLATE_RATIO,
   SideDrawerMenu,
@@ -68,18 +65,12 @@ import {
 import { getEaseOutCubic, theme } from './theme';
 import {
   AlertCircle,
-  Coffee,
-  Disc3,
   Download,
-  Dumbbell,
   FolderDown,
   Globe,
-  Guitar,
-  Headphones,
   Heart,
   ListMusic,
   ListPlus,
-  Moon,
   Music2,
   Pause,
   Play,
@@ -87,10 +78,8 @@ import {
   Search,
   SkipBack,
   SkipForward,
-  Sun,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react-native';
 import {
   ArtistProfile,
@@ -176,6 +165,8 @@ import {
   getFavoriteTrackIds,
   TrackInput,
   createPlaylist,
+  getPlaybackHistory,
+  incrementPlaybackHistoryPlayCount,
   recordPlaybackHistory,
   savePlaybackSession,
   getPlaybackSession,
@@ -191,6 +182,18 @@ import {
   RealPlaytimeTracker,
   triggerSupportNotificationIfEligible,
 } from './services/supportNotifications';
+import {
+  buildRecentTracks,
+  computeFavoriteArtists,
+  FavoriteArtistItem,
+  fetchPersonalizedRecommendations,
+  getCachedArtistAvatars,
+  getCachedRecommendations,
+  RecentDiscoveryTrack,
+  resolveFavoriteArtistAvatars,
+  selectRecommendationSeeds,
+  shouldRefreshRecommendations,
+} from './services/searchDiscovery';
 import {
   checkLocalAudioPermission,
   deleteLocalTrackFromDevice,
@@ -260,6 +263,122 @@ export default function App() {
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [searchResults, setSearchResults] = useState<TrackSummary[]>([]);
   const [searchArtistsResults, setSearchArtistsResults] = useState<ArtistSearchResult[]>([]);
+  const [recentHistoryTracks, setRecentHistoryTracks] = useState<RecentDiscoveryTrack[]>([]);
+  const [favoriteArtists, setFavoriteArtists] = useState<FavoriteArtistItem[]>([]);
+  const [recommendedTracks, setRecommendedTracks] = useState<TrackSummary[]>([]);
+  const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(false);
+  const [isRefreshingRecommendations, setIsRefreshingRecommendations] = useState(false);
+  // Épocas separadas impedem que hidratações locais (`skipNetwork: true`) cancelem ou travem fetches de rede em andamento
+  const discoveryLocalEpochRef = useRef(0);
+  const discoveryNetworkEpochRef = useRef(0);
+
+  const loadDiscoveryHome = useCallback(
+    async (options?: { forceRefreshRecommendations?: boolean; skipNetwork?: boolean }) => {
+      const localEpoch = ++discoveryLocalEpochRef.current;
+      let netEpoch: number | null = null;
+      try {
+        const [history, favDetail, localTracks, avatarCache, cachedReco] = await Promise.all([
+          getPlaybackHistory(500).catch(() => []),
+          getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
+          getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
+          getCachedArtistAvatars().catch(() => ({})),
+          getCachedRecommendations().catch(() => null),
+        ]);
+        if (localEpoch !== discoveryLocalEpochRef.current) return;
+
+        const favTracks = favDetail?.tracks || [];
+        const recent = buildRecentTracks(history, localTracks);
+        const topArtists = computeFavoriteArtists(
+          history,
+          favTracks,
+          avatarCache,
+          Date.now(),
+          undefined,
+          localTracks
+        );
+
+        setRecentHistoryTracks(recent);
+        setFavoriteArtists(topArtists);
+        if (cachedReco && cachedReco.tracks.length > 0) {
+          setRecommendedTracks(cachedReco.tracks);
+        }
+
+        const seeds = selectRecommendationSeeds(
+          history,
+          favTracks,
+          Date.now(),
+          3,
+          localTracks
+        );
+        if (seeds.length === 0) {
+          discoveryNetworkEpochRef.current += 1;
+          setRecommendedTracks([]);
+          setIsLoadingRecommendations(false);
+          setIsRefreshingRecommendations(false);
+          return;
+        }
+
+        if (options?.skipNetwork) {
+          return;
+        }
+
+        netEpoch = ++discoveryNetworkEpochRef.current;
+        const activeNetEpoch = netEpoch;
+
+        if (topArtists.length > 0) {
+          void resolveFavoriteArtistAvatars(topArtists)
+            .then((enriched) => {
+              if (activeNetEpoch !== discoveryNetworkEpochRef.current || enriched.length === 0) {
+                return;
+              }
+              const byKey = new Map(enriched.map((a) => [a.key, a]));
+              setFavoriteArtists((prev) =>
+                prev.map((item) => {
+                  const hit = byKey.get(item.key);
+                  return hit
+                    ? { ...item, avatarUrl: hit.avatarUrl || item.avatarUrl, channelId: hit.channelId ?? item.channelId }
+                    : item;
+                })
+              );
+            })
+            .catch(() => {});
+        }
+
+        const force = Boolean(options?.forceRefreshRecommendations);
+        const needsReco =
+          force || shouldRefreshRecommendations(cachedReco, seeds.map((s) => s.key));
+        if (!needsReco) {
+          setIsLoadingRecommendations(false);
+          setIsRefreshingRecommendations(false);
+          return;
+        }
+
+        if (force) {
+          setIsRefreshingRecommendations(true);
+        } else if (!cachedReco || cachedReco.tracks.length === 0) {
+          setIsLoadingRecommendations(true);
+        }
+
+        try {
+          const excludeIds = new Set(recent.map((r) => r.id));
+          const res = await fetchPersonalizedRecommendations(seeds, excludeIds, { force });
+          if (activeNetEpoch !== discoveryNetworkEpochRef.current) return;
+          setRecommendedTracks(res.tracks);
+        } finally {
+          if (activeNetEpoch === discoveryNetworkEpochRef.current) {
+            setIsLoadingRecommendations(false);
+            setIsRefreshingRecommendations(false);
+          }
+        }
+      } catch {
+        if (netEpoch !== null && netEpoch === discoveryNetworkEpochRef.current) {
+          setIsLoadingRecommendations(false);
+          setIsRefreshingRecommendations(false);
+        }
+      }
+    },
+    []
+  );
   const [selectedArtist, setSelectedArtist] = useState<SelectedArtistTarget | null>(null);
   const selectedArtistRef = useRef<SelectedArtistTarget | null>(null);
   selectedArtistRef.current = selectedArtist;
@@ -751,7 +870,9 @@ export default function App() {
       duration: nativeActiveTrack.duration || 0,
       thumbnailUrl:
         typeof nativeActiveTrack.artwork === 'string' ? nativeActiveTrack.artwork : '',
-    }).catch(() => { });
+    })
+      .then(() => loadDiscoveryHome({ skipNetwork: true }))
+      .catch(() => { });
 
     // Sincroniza a fila nativa com a UI
     syncPlayerQueue();
@@ -1091,6 +1212,8 @@ export default function App() {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
       }
     });
+
+    void loadDiscoveryHome();
 
     // Solicita permissão de notificação após o frame inicial estabilizar para evitar race condition na janela do Android 14+
     const permTimer = setTimeout(() => {
@@ -1492,6 +1615,8 @@ export default function App() {
         loadPlaylists();
       } else if (nextTab === 'downloads') {
         loadOfflineTracks();
+      } else if (nextTab === 'search') {
+        void loadDiscoveryHome({ skipNetwork: true });
       }
 
       if (wasInPlaylistDetail) {
@@ -1873,6 +1998,8 @@ export default function App() {
           progress.position
         );
         if (counted) {
+          await incrementPlaybackHistoryPlayCount(trackId).catch(() => {});
+          void loadDiscoveryHome({ skipNetwork: true });
           await incrementDailySupportPlayCount();
           await triggerSupportNotificationIfEligible();
         }
@@ -1930,6 +2057,7 @@ export default function App() {
         return next;
       });
       await loadPlaylists();
+      void loadDiscoveryHome({ skipNetwork: true });
     } catch (err) {
       console.error('Falha ao alternar favorito:', err);
     }
@@ -2887,6 +3015,7 @@ export default function App() {
       }
       const result = await scanAndSyncLocalDeviceAudio();
       await loadOfflineTracks();
+      void loadDiscoveryHome({ skipNetwork: true });
       if (result.corruptedCount > 0) {
         showToast(
           `${result.validCount} música(s) local(is) e ${result.corruptedCount} arquivo(s) corrompido(s) detectado(s).`,
@@ -2930,6 +3059,7 @@ export default function App() {
   const handleRestoreHiddenLocalTracks = async () => {
     await restoreHiddenLocalTracks().catch(() => {});
     await loadOfflineTracks();
+    void loadDiscoveryHome({ skipNetwork: true });
     showToast('Músicas locais ocultadas foram restauradas.', 'success');
   };
 
@@ -2991,6 +3121,7 @@ export default function App() {
     await saveLocalTrackMetadataEdit(editingLocalTrack, payload);
     await loadOfflineTracks();
     await loadPlaylists();
+    void loadDiscoveryHome({ skipNetwork: true });
     showToast('Informações da música atualizadas.', 'success');
   };
 
@@ -2998,6 +3129,7 @@ export default function App() {
     try {
       const res = await revalidateLocalTrack(track);
       await loadOfflineTracks();
+      void loadDiscoveryHome({ skipNetwork: true });
       if (res.isCorrupted) {
         showToast(`Ainda corrompido: ${res.corruptionReason || track.fileName}`, 'error');
       } else {
@@ -3020,6 +3152,7 @@ export default function App() {
     }
     await hideLocalTrackFromLibrary(track.id);
     await loadOfflineTracks();
+    void loadDiscoveryHome({ skipNetwork: true });
     showToast(`"${track.title}" ocultada do Sonary (arquivo mantido no celular).`, 'info');
   };
 
@@ -3035,6 +3168,7 @@ export default function App() {
         }
         await loadOfflineTracks();
         await loadPlaylists();
+        void loadDiscoveryHome({ skipNetwork: true });
         showToast(`"${track.fileName}" apagado do dispositivo.`, 'success');
       } else if (!res.cancelled) {
         showToast('Não foi possível apagar o arquivo no dispositivo.', 'error');
@@ -3317,100 +3451,55 @@ export default function App() {
                             isSearching ? (
                               <TrackRowSkeleton count={searchSkeletonRows} fadeBottom />
                             ) : searchArtistsResults.length > 0 || directLinkTrack ? null : (
-                              <View style={styles.emptyContainer}>
-                                {/* Seção de Descoberta Rápida por Gênero */}
-                                <View style={styles.exploreSection}>
-                                  <Text style={styles.exploreEyebrow}>DESCOBERTA RÁPIDA</Text>
-                                  <Text style={styles.exploreTitle}>O que você quer ouvir?</Text>
-                                  <ScrollView
-                                    horizontal
-                                    showsHorizontalScrollIndicator={false}
-                                    style={styles.genreChipsScroll}
-                                    contentContainerStyle={styles.genreChipsRow}
-                                    testID="genre-chips-carousel"
-                                  >
-                                    {[
-                                      { label: 'Lo-Fi', Icon: Coffee },
-                                      { label: 'Pop', Icon: Headphones },
-                                      { label: 'Rock', Icon: Guitar },
-                                      { label: 'Acústico', Icon: Moon },
-                                      { label: 'MPB', Icon: Sun },
-                                      { label: 'Eletrônica', Icon: Zap },
-                                      { label: 'Jazz', Icon: Disc3 },
-                                      { label: 'Treino', Icon: Dumbbell },
-                                    ].map(({ label, Icon }) => (
-                                      <TouchableOpacity
-                                        key={label}
-                                        style={styles.genreChip}
-                                        onPress={() => handleSearch(label)}
-                                        activeOpacity={0.7}
-                                        accessibilityRole="button"
-                                        accessibilityLabel={`Explorar gênero ${label}`}
-                                      >
-                                        <Icon color="#D4D4D8" size={14} strokeWidth={2} />
-                                        <Text style={styles.genreChipText}>{label}</Text>
-                                      </TouchableOpacity>
-                                    ))}
-                                  </ScrollView>
-                                </View>
-
-                                {/* Catálogo de Playlists em 2 colunas estilo álbum */}
-                                <View style={styles.catalogSection} testID="search-playlists-catalog">
-                                  <Text style={styles.exploreEyebrow}>SUAS COLEÇÕES</Text>
-                                  <Text style={styles.exploreTitle}>Suas Playlists</Text>
-
-                                  {playlists.length > 0 ? (
-                                    <View style={styles.catalogGrid}>
-                                      {playlists.map((pl) => {
-                                        const isSystemFavorites = pl.id === FAVORITES_PLAYLIST_ID;
-                                        const trackLabel = `${pl.trackCount} ${pl.trackCount === 1 ? 'música' : 'músicas'}`;
-                                        return (
-                                          <TouchableOpacity
-                                            key={pl.id}
-                                            style={styles.catalogCard}
-                                            onPressIn={() => handlePrefetchPlaylist(pl.id)}
-                                            onPress={() => openPlaylistDetail(pl.id)}
-                                            activeOpacity={0.78}
-                                            accessibilityRole="button"
-                                            accessibilityLabel={`Abrir playlist ${pl.name}`}
-                                          >
-                                            {isSystemFavorites ? (
-                                              <FavoritesRubyBadge
-                                                iconSize={58}
-                                                style={[
-                                                  styles.catalogArtworkBox,
-                                                  styles.catalogFavoritesArtworkBox,
-                                                ]}
-                                              />
-                                            ) : (
-                                              <PlaylistCover
-                                                thumbnailUrl={pl.thumbnailUrl}
-                                                hasCustomCover={pl.hasCustomCover}
-                                                coverThumbnails={pl.coverThumbnails}
-                                                borderRadius={12}
-                                                iconSize={38}
-                                                placeholderColor="#52525B"
-                                                placeholderBackgroundColor="#16161A"
-                                                style={styles.catalogArtworkBox}
-                                              />
-                                            )}
-                                            <Text style={styles.catalogCardTitle} numberOfLines={1}>
-                                              {pl.name}
-                                            </Text>
-                                            <Text style={styles.catalogCardMeta} numberOfLines={1}>
-                                              {trackLabel}
-                                            </Text>
-                                          </TouchableOpacity>
-                                        );
-                                      })}
-                                    </View>
-                                  ) : (
-                                    <Text style={styles.catalogEmptyText}>
-                                      Pesquise por uma faixa ou crie sua primeira playlist.
-                                    </Text>
-                                  )}
-                                </View>
-                              </View>
+                              <SearchDiscoveryHome
+                                playlists={playlists}
+                                recentTracks={recentHistoryTracks}
+                                favoriteArtists={favoriteArtists}
+                                recommendedTracks={recommendedTracks}
+                                isLoadingRecommendations={isLoadingRecommendations}
+                                isRefreshingRecommendations={isRefreshingRecommendations}
+                                activeTrackId={activeTrack?.id}
+                                isPlaying={isPlaying}
+                                downloadedIds={downloadedIds}
+                                downloadingId={downloadingId}
+                                queuedDownloadIds={queuedDownloadIds}
+                                downloadProgress={downloadProgress}
+                                onSelectGenre={(label) => handleSearch(label)}
+                                onSelectPlaylist={openPlaylistDetail}
+                                onPrefetchPlaylist={handlePrefetchPlaylist}
+                                onPlayRecentTrack={(track, idx) => {
+                                  activePlaylistRef.current = {
+                                    type: 'search',
+                                    tracks: recentHistoryTracks,
+                                  };
+                                  void handleSelectTrack(track, idx, {
+                                    preservePlaylistContext: true,
+                                  });
+                                }}
+                                onSelectFavoriteArtist={(artist) =>
+                                  openArtistProfile({
+                                    name: artist.name,
+                                    channelId: artist.channelId,
+                                    avatarUrl: artist.avatarUrl || undefined,
+                                  })
+                                }
+                                onPlayRecommendedTrack={(track, idx) => {
+                                  activePlaylistRef.current = {
+                                    type: 'search',
+                                    tracks: recommendedTracks,
+                                  };
+                                  void handleSelectTrack(track, idx, {
+                                    preservePlaylistContext: true,
+                                  });
+                                }}
+                                onRefreshRecommendations={() =>
+                                  void loadDiscoveryHome({ forceRefreshRecommendations: true })
+                                }
+                                onAddToPlaylist={(track) => handleOpenAddToPlaylist(track)}
+                                onDownloadTrack={(track) => handleDownload(track)}
+                                onPlayNext={(track) => handlePlayNext(track)}
+                                onAddToQueue={(track) => handleAddToQueue(track)}
+                              />
                             )
                           }
                           renderItem={({ item, index }) => (
@@ -3861,7 +3950,6 @@ export default function App() {
           downloadQueueCount={downloadQueueBadgeCount}
           isDevMode={isDevMode}
           onOpenDownloadQueue={() => setIsDownloadQueueVisible(true)}
-          onOpenRecentHistory={() => showToast('Em breve no Sonary', 'info')}
           onOpenStats={() => showToast('Em breve no Sonary', 'info')}
           onOpenUpdates={() => void handleCheckUpdates(true)}
           onOpenBackup={() => setIsBackupModalVisible(true)}
@@ -3899,6 +3987,7 @@ export default function App() {
               if (activeTrack?.id) {
                 setIsCurrentFavorite(nextFavIds.has(activeTrack.id));
               }
+              await loadDiscoveryHome();
             })();
             const extra =
               result.enqueuedOfflineCount > 0
@@ -4194,11 +4283,6 @@ const styles = StyleSheet.create({
   listContent: {
     paddingBottom: 156,
   },
-  emptyContainer: {
-    paddingTop: 8,
-    width: '100%',
-    gap: 16,
-  },
   emptyDownloadsContainer: {
     paddingTop: 48,
     paddingHorizontal: 24,
@@ -4283,103 +4367,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 14,
     fontWeight: '600',
-  },
-  exploreSection: {
-    width: '100%',
-    paddingHorizontal: 16,
-    marginTop: 6,
-    marginBottom: 16,
-  },
-  exploreEyebrow: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#8E8E93',
-    letterSpacing: 0.8,
-    textTransform: 'uppercase',
-    marginBottom: 4,
-  },
-  exploreTitle: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    letterSpacing: -0.3,
-    marginBottom: 12,
-  },
-  genreChipsScroll: {
-    marginHorizontal: -16,
-  },
-  genreChipsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    gap: 8,
-  },
-  genreChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#1C1C20',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    paddingHorizontal: 13,
-    paddingVertical: 8,
-    borderRadius: 20,
-  },
-  genreChipText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#E4E4E7',
-  },
-  catalogSection: {
-    width: '100%',
-    paddingHorizontal: 16,
-    paddingBottom: 24,
-  },
-  catalogGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    rowGap: 18,
-  },
-  catalogCard: {
-    width: '48%',
-  },
-  catalogArtworkBox: {
-    width: '100%',
-    aspectRatio: 1,
-    borderRadius: 12,
-    backgroundColor: '#16161A',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    overflow: 'hidden',
-    alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-  },
-  catalogFavoritesArtworkBox: {
-    borderWidth: 0,
-  },
-  catalogArtworkImage: {
-    width: '100%',
-    height: '100%',
-  },
-  catalogCardTitle: {
-    marginTop: 8,
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#FFFFFF',
-    letterSpacing: -0.2,
-  },
-  catalogCardMeta: {
-    marginTop: 2,
-    fontSize: 12,
-    fontWeight: '400',
-    color: '#8E8E93',
-  },
-  catalogEmptyText: {
-    fontSize: 13,
-    color: '#8E8E93',
-    marginTop: 4,
   },
   trackCard: {
     flexDirection: 'row',

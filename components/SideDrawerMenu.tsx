@@ -22,7 +22,6 @@ import {
   Code2,
   HardDriveDownload,
   Heart,
-  History,
   RefreshCw,
   Settings,
 } from 'lucide-react-native';
@@ -64,7 +63,6 @@ export interface SideDrawerMenuProps {
   downloadQueueCount?: number;
   isDevMode?: boolean;
   onOpenDownloadQueue: () => void;
-  onOpenRecentHistory: () => void;
   onOpenStats: () => void;
   onOpenUpdates: () => void;
   onOpenBackup?: () => void;
@@ -84,7 +82,6 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   downloadQueueCount = 0,
   isDevMode = false,
   onOpenDownloadQueue,
-  onOpenRecentHistory,
   onOpenStats,
   onOpenUpdates,
   onOpenBackup,
@@ -308,12 +305,6 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
             Vazia
           </Text>
         ),
-    },
-    {
-      id: 'recents',
-      label: 'Histórico recente',
-      icon: <History color="#D4D4D8" size={20} strokeWidth={1.6} />,
-      onPress: () => dismissDrawer(onOpenRecentHistory),
     },
     {
       id: 'stats',

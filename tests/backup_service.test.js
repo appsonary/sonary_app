@@ -366,7 +366,6 @@ test('Backup UI: SideDrawerMenu shows "Backup e dados" and BackupModal previews 
         visible: true,
         onClose: () => {},
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenBackup: () => {
@@ -655,6 +654,9 @@ test('Backup App integration: renders a single BackupModal with local summary an
 
   const localSummary = appTree.root.findByProps({ testID: 'backup-local-summary' });
   assert.ok(localSummary, 'BackupModal must display local summary in initial state');
+  const summaryText = getAllText(localSummary);
+  assert.ok(summaryText.includes('Músicas'), 'Backup local summary must show Músicas instead of Histórico');
+  assert.strictEqual(summaryText.includes('Histórico'), false, 'Backup local summary must not show Histórico');
 
   const importBtn = appTree.root.findByProps({ testID: 'backup-import-btn' });
   await actAsync(async () => {

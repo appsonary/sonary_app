@@ -86,6 +86,7 @@ export interface SonaryBackupV1 {
 export interface LocalBackupSummary {
   userPlaylistCount: number;
   favoritesCount: number;
+  totalPlaylistTracks: number;
   playbackHistoryCount: number;
 }
 
@@ -380,6 +381,12 @@ export function validateAndNormalizeBackupJson(rawJson: string): SonaryBackupV1 
     if (!trackId || isLocalDeviceTrackId(trackId) || seenHistoryIds.has(trackId)) continue;
     seenHistoryIds.add(trackId);
 
+    const rawPlayCount = Number(hObj.playCount);
+    const playCount =
+      Number.isFinite(rawPlayCount) && rawPlayCount >= 1
+        ? Math.min(100_000, Math.floor(rawPlayCount))
+        : undefined;
+
     playbackHistory.push({
       trackId,
       title: sanitizeText(hObj.title, 200, 'Música'),
@@ -387,6 +394,7 @@ export function validateAndNormalizeBackupJson(rawJson: string): SonaryBackupV1 
       duration: sanitizeDuration(hObj.duration),
       thumbnailUrl: sanitizeHttpUrl(hObj.thumbnailUrl),
       playedAt: sanitizeTimestamp(hObj.playedAt, now),
+      ...(playCount !== undefined ? { playCount } : {}),
     });
   }
 
@@ -598,7 +606,9 @@ export async function getLocalBackupSummary(): Promise<LocalBackupSummary> {
   ]);
   let userPlaylistCount = 0;
   let favoritesCount = 0;
+  let totalPlaylistTracks = 0;
   for (const pl of playlists) {
+    totalPlaylistTracks += pl.trackCount;
     if (pl.id === FAVORITES_PLAYLIST_ID || pl.isSystem) {
       favoritesCount = pl.trackCount;
     } else {
@@ -608,6 +618,7 @@ export async function getLocalBackupSummary(): Promise<LocalBackupSummary> {
   return {
     userPlaylistCount,
     favoritesCount,
+    totalPlaylistTracks,
     playbackHistoryCount: history.length,
   };
 }

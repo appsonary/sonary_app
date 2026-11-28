@@ -322,11 +322,30 @@ export async function initDatabase(): Promise<void> {
         artist TEXT NOT NULL,
         duration INTEGER NOT NULL,
         thumbnailUrl TEXT,
-        playedAt INTEGER NOT NULL
+        playedAt INTEGER NOT NULL,
+        playCount INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_playback_history_playedAt ON playback_history(playedAt DESC);
       CREATE INDEX IF NOT EXISTS idx_playback_history_trackId ON playback_history(trackId);
     `);
+
+    // Migração aditiva segura para bancos antigos que ainda não possuem playCount
+    try {
+      const histCols = await db.getAllAsync<{ name?: string }>(
+        `PRAGMA table_info(playback_history);`
+      );
+      if (
+        Array.isArray(histCols) &&
+        histCols.length > 0 &&
+        !histCols.some((c) => c.name === 'playCount')
+      ) {
+        await db.execAsync(
+          `ALTER TABLE playback_history ADD COLUMN playCount INTEGER NOT NULL DEFAULT 1;`
+        );
+      }
+    } catch {
+      // Ignora em ambientes de mock ou se a coluna já existir
+    }
 
     // 5. Tabela de configurações e retomada de sessão
     await db.execAsync(`
@@ -1236,6 +1255,7 @@ export interface HistoryTrackItem {
   thumbnailUrl: string;
   duration: number;
   playedAt: number;
+  playCount: number;
 }
 
 let lastHistoryTimestamp = 0;
@@ -1272,7 +1292,7 @@ export async function recordPlaybackHistory(track: TrackInput): Promise<void> {
   } else {
     const id = `hist_${track.id}_${now}`;
     await db.runAsync(
-      `INSERT INTO playback_history (id, trackId, title, artist, duration, thumbnailUrl, playedAt) VALUES (?, ?, ?, ?, ?, ?, ?);`,
+      `INSERT INTO playback_history (id, trackId, title, artist, duration, thumbnailUrl, playedAt, playCount) VALUES (?, ?, ?, ?, ?, ?, ?, 1);`,
       [id, track.id, track.title, track.artist, track.duration, track.thumbnailUrl, now]
     );
   }
@@ -1284,16 +1304,33 @@ export async function recordPlaybackHistory(track: TrackInput): Promise<void> {
 }
 
 /**
+ * Incrementa o contador real de reproduções (`playCount`) de uma faixa no histórico.
+ * Chamado somente após reprodução real contínua (>= 30s) para evitar contar pulos rápidos.
+ */
+export async function incrementPlaybackHistoryPlayCount(trackId: string): Promise<void> {
+  if (!trackId) return;
+  await initDatabase();
+  const db = await getDatabase();
+  await db.runAsync(
+    `UPDATE playback_history SET playCount = COALESCE(playCount, 1) + 1 WHERE trackId = ?;`,
+    [trackId]
+  );
+}
+
+/**
  * Obtém o histórico de reprodução ordenado do mais recente para o mais antigo.
  */
 export async function getPlaybackHistory(limit: number = 50): Promise<HistoryTrackItem[]> {
   await initDatabase();
   const db = await getDatabase();
   const rows = await db.getAllAsync<HistoryTrackItem>(
-    `SELECT id, trackId, title, artist, thumbnailUrl, duration, playedAt FROM playback_history ORDER BY playedAt DESC LIMIT ?;`,
+    `SELECT id, trackId, title, artist, thumbnailUrl, duration, playedAt, COALESCE(playCount, 1) AS playCount FROM playback_history ORDER BY playedAt DESC LIMIT ?;`,
     [limit]
   );
-  return rows;
+  return rows.map((row) => ({
+    ...row,
+    playCount: Math.max(1, Number(row.playCount || 1)),
+  }));
 }
 
 /**
@@ -1882,6 +1919,7 @@ export interface DatabaseBackupHistoryItem {
   duration: number;
   thumbnailUrl: string;
   playedAt: number;
+  playCount?: number;
 }
 
 export interface DatabaseBackupOfflineRef {
@@ -1954,6 +1992,7 @@ export async function exportUserDatabaseSnapshot(): Promise<DatabaseUserSnapshot
       duration: h.duration,
       thumbnailUrl: h.thumbnailUrl || '',
       playedAt: h.playedAt,
+      playCount: Math.max(1, Number(h.playCount || 1)),
     }));
 
   const searchHistory = await getSearchHistory(MAX_SEARCH_HISTORY);
@@ -2022,6 +2061,7 @@ export async function importUserDatabaseSnapshot(
         `INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?);`,
         [SEARCH_HISTORY_KEY, '[]']
       );
+      await db.runAsync(`DELETE FROM app_settings WHERE key = ?;`, ['search_discovery_cache_v1']);
     }
 
     for (const pl of snapshot.playlists) {
@@ -2136,20 +2176,42 @@ export async function importUserDatabaseSnapshot(
     }
 
     for (const h of snapshot.playbackHistory) {
+      const incomingCount = Math.max(1, Math.floor(Number(h.playCount || 1)));
       const existing = existingHistoryByTrack.get(h.trackId);
       if (existing) {
-        if (h.playedAt > existing.playedAt) {
+        const existingCount = Math.max(1, Math.floor(Number(existing.playCount || 1)));
+        const mergedCount = Math.max(existingCount, incomingCount);
+        if (h.playedAt > existing.playedAt || mergedCount > existingCount) {
+          const nextPlayedAt = Math.max(existing.playedAt, h.playedAt);
+          const useIncomingMeta = h.playedAt >= existing.playedAt;
           await db.runAsync(
-            `UPDATE playback_history SET title = ?, artist = ?, duration = ?, thumbnailUrl = ?, playedAt = ? WHERE id = ?;`,
-            [h.title, h.artist, h.duration, h.thumbnailUrl || '', h.playedAt, existing.id]
+            `UPDATE playback_history SET title = ?, artist = ?, duration = ?, thumbnailUrl = ?, playedAt = ?, playCount = ? WHERE id = ?;`,
+            [
+              useIncomingMeta ? h.title : existing.title,
+              useIncomingMeta ? h.artist : existing.artist,
+              useIncomingMeta ? h.duration : existing.duration,
+              useIncomingMeta ? h.thumbnailUrl || '' : existing.thumbnailUrl || '',
+              nextPlayedAt,
+              mergedCount,
+              existing.id,
+            ]
           );
           stats.historyImported += 1;
         }
       } else {
         const histId = `hist_${h.trackId}_${h.playedAt}`;
         await db.runAsync(
-          `INSERT OR REPLACE INTO playback_history (id, trackId, title, artist, duration, thumbnailUrl, playedAt) VALUES (?, ?, ?, ?, ?, ?, ?);`,
-          [histId, h.trackId, h.title, h.artist, h.duration, h.thumbnailUrl || '', h.playedAt]
+          `INSERT OR REPLACE INTO playback_history (id, trackId, title, artist, duration, thumbnailUrl, playedAt, playCount) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            histId,
+            h.trackId,
+            h.title,
+            h.artist,
+            h.duration,
+            h.thumbnailUrl || '',
+            h.playedAt,
+            incomingCount,
+          ]
         );
         stats.historyImported += 1;
       }

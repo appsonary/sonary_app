@@ -863,7 +863,6 @@ test('Updater Background UI: SideDrawerMenu exibe progresso e estado pronto no r
       releaseUrl: 'https://github.com/appsonary/sonary_app/releases/latest',
     },
     onOpenDownloadQueue: () => {},
-    onOpenRecentHistory: () => {},
     onOpenStats: () => {},
     onOpenUpdates: () => {},
     onOpenSettings: () => {},

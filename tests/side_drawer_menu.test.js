@@ -22,7 +22,6 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
         visible: false,
         onClose: () => {},
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenSettings: () => {},
@@ -60,7 +59,6 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
           isDevMode: true,
           onClose: () => calls.push('close'),
           onOpenDownloadQueue: () => calls.push('downloads'),
-          onOpenRecentHistory: () => calls.push('recents'),
           onOpenStats: () => calls.push('stats'),
           onOpenUpdates: () => calls.push('updates'),
           onOpenSettings: () => calls.push('settings'),
@@ -77,7 +75,7 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
     assert.ok(text.includes('v1.0.4'), 'Must display installed version pill');
     assert.ok(text.includes('Apoiar o Sonary'));
     assert.ok(text.includes('Fila de downloads'));
-    assert.ok(text.includes('Histórico recente'));
+    assert.strictEqual(text.includes('Histórico recente'), false, 'Histórico recente must be removed from SideDrawerMenu');
     assert.ok(text.includes('Estatísticas'));
     assert.ok(text.includes('Configurações'));
     assert.ok(text.includes('Modo Desenvolvedor'));
@@ -123,12 +121,11 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
       [
         'Apoiar o Sonary',
         'Fila de downloads',
-        'Histórico recente',
         'Estatísticas',
         'Configurações',
         'Modo Desenvolvedor',
       ],
-      'Apoiar o Sonary must be the first option followed by grouped items without Novidades'
+      'Apoiar o Sonary must be the first option followed by grouped items without Novidades or Histórico recente'
     );
     assert.ok(text.includes('Ajude a manter o projeto vivo'));
     assert.ok(
@@ -138,14 +135,6 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
 
     const downloadsPill = root.find((n) => n.props && n.props.testID === 'drawer-downloads-pill');
     assert.ok(getAllText(downloadsPill).includes('4'), 'Downloads count pill must display 4');
-
-    const recentsBtn = root.find(
-      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Histórico recente'
-    );
-    assert.ok(
-      recentsBtn.find((n) => n.type === 'LucideIcon' && n.props.name === 'History'),
-      'Histórico recente must render History icon'
-    );
 
     const panelStyle = Object.assign({}, ...[].concat(panel.props.style).filter(Boolean));
     assert.strictEqual(panelStyle.backgroundColor, '#0B0B0C');
@@ -188,8 +177,7 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
           isDevMode: true,
           onClose: () => {},
           onOpenDownloadQueue: () => {},
-          onOpenRecentHistory: () => {},
-          onOpenStats: () => {},
+            onOpenStats: () => {},
           onOpenUpdates: () => {},
           onOpenSettings: () => {},
           onOpenDevMenu: () => {},
@@ -237,7 +225,6 @@ test('SideDrawerMenu: dismisses on Android Back button, scrim tap, and swipe-rig
           closeCount += 1;
         },
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenSettings: () => {},
@@ -261,7 +248,6 @@ test('SideDrawerMenu: dismisses on Android Back button, scrim tap, and swipe-rig
           closeCount += 1;
         },
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenSettings: () => {},
@@ -290,7 +276,6 @@ test('SideDrawerMenu: dismisses on Android Back button, scrim tap, and swipe-rig
           closeCount += 1;
         },
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenSettings: () => {},
@@ -319,7 +304,6 @@ test('SideDrawerMenu: dismisses on Android Back button, scrim tap, and swipe-rig
           closeCount += 1;
         },
         onOpenDownloadQueue: () => {},
-        onOpenRecentHistory: () => {},
         onOpenStats: () => {},
         onOpenUpdates: () => {},
         onOpenSettings: () => {},
@@ -445,12 +429,12 @@ test('App integration: BrandHeader opens SideDrawerMenu with 3D perspective shel
     -Dimensions.get('window').width * 0.78
   );
 
-  // Tapping Histórico recente closes drawer and shows info toast
-  const recentsBtn = root.find(
-    (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Histórico recente'
+  // Tapping Estatísticas closes drawer and shows info toast
+  const statsBtn = root.find(
+    (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Estatísticas'
   );
   await actAsync(async () => {
-    recentsBtn.props.onPress();
+    statsBtn.props.onPress();
   });
   assert.ok(getAllText(root).includes('Em breve no Sonary'));
   assert.strictEqual(

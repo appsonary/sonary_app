@@ -55,17 +55,21 @@ test('Flow 1: Initial rendering displays brand header and default search tab', a
   );
   assert.ok(gradientStops.length >= 8, 'SVG gradient must render smooth multi-stop vertical fade');
 
-  // Verify default tab is 'search' showing playlists 2-column catalog (including Músicas Curtidas)
+  // Verify default tab is 'search' showing playlists 3-column horizontal carousel (including Músicas Curtidas)
   const catalog = root.findByProps({ testID: 'search-playlists-catalog' });
   assert.ok(catalog, 'Search initial screen must render playlists catalog');
+  const playlistsCarousel = root.findByProps({ testID: 'search-playlists-carousel' });
+  assert.strictEqual(playlistsCarousel.props.horizontal, true, 'Playlists catalog must be a horizontal carousel');
   assert.ok(brandText.includes('Suas Playlists'));
   assert.ok(brandText.includes('Músicas Curtidas'));
   const favoritesCard = root.find(
     (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir playlist Músicas Curtidas'
   );
   assert.ok(favoritesCard, 'Músicas Curtidas card must be clickable in search catalog');
-  assert.strictEqual(favoritesCard.props.style?.width, '48%', 'Catalog cards must form a 2-column grid');
   const { StyleSheet } = require('react-native');
+  const cardStyle = StyleSheet.flatten(favoritesCard.props.style);
+  assert.strictEqual(typeof cardStyle.width, 'number', 'Catalog cards must have numeric 3-column carousel width');
+  assert.ok(cardStyle.width >= 92 && cardStyle.width <= 160, 'Catalog cards must fit 3-column carousel sizing');
   const favGradients = favoritesCard.findAllByType('LinearGradient');
   assert.strictEqual(favGradients.length, 1, 'Músicas Curtidas card must fill the cover directly with ruby gradient without nested box');
   assert.deepStrictEqual(favGradients[0].props.colors, ['#D91B2C', '#7A0B1B']);
