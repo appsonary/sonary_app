@@ -27,8 +27,10 @@ export const WEAK_ALERT_COOLDOWN_MS = 45_000;
 export const OFFLINE_UNAVAILABLE_OPACITY = 0.42;
 
 type NetworkListener = (snapshot: NetworkStatusSnapshot) => void;
+type ConnectionTypeListener = (connectionType: string) => void;
 
 let currentStatus: NetworkStatus = 'online';
+let currentConnectionType: string = 'unknown';
 let offlineCycleId = 0;
 let weakAlertId = 0;
 let lastWeakAlertAt = 0;
@@ -41,6 +43,7 @@ let bufferingWeakTimer: ReturnType<typeof setTimeout> | null = null;
 let slowSampleTimestamps: number[] = [];
 
 const listeners = new Set<NetworkListener>();
+const connectionTypeListeners = new Set<ConnectionTypeListener>();
 
 function unrefTimer(timer: ReturnType<typeof setTimeout> | null): void {
   if (timer && typeof (timer as any).unref === 'function') {
@@ -76,6 +79,16 @@ function notifyListeners(reconnected: boolean = false): void {
   for (const listener of Array.from(listeners)) {
     try {
       listener(snapshot);
+    } catch {
+      // Isola falhas de assinantes individuais
+    }
+  }
+}
+
+function notifyConnectionTypeListeners(connectionType: string): void {
+  for (const listener of Array.from(connectionTypeListeners)) {
+    try {
+      listener(connectionType);
     } catch {
       // Isola falhas de assinantes individuais
     }
@@ -130,6 +143,12 @@ function triggerWeakSignal(now: number = Date.now()): void {
 }
 
 function handleNetInfoState(state: NetInfoState, immediateOffline: boolean = false): void {
+  const nextType = typeof state?.type === 'string' && state.type ? state.type : 'unknown';
+  if (nextType !== currentConnectionType) {
+    currentConnectionType = nextType;
+    notifyConnectionTypeListeners(currentConnectionType);
+  }
+
   if (isNetInfoOffline(state)) {
     if (currentStatus === 'offline') return;
     if (immediateOffline) {
@@ -195,6 +214,22 @@ export function getNetworkSnapshot(): NetworkStatusSnapshot {
 
 export function isCurrentlyOffline(): boolean {
   return currentStatus === 'offline';
+}
+
+export function getConnectionType(): string {
+  return currentConnectionType;
+}
+
+export function isWifiConnection(): boolean {
+  return currentConnectionType === 'wifi';
+}
+
+export function subscribeConnectionType(listener: ConnectionTypeListener): () => void {
+  startNetworkMonitor();
+  connectionTypeListeners.add(listener);
+  return () => {
+    connectionTypeListeners.delete(listener);
+  };
 }
 
 export function subscribeNetworkStatus(listener: NetworkListener): () => void {
@@ -313,10 +348,12 @@ export function resetNetworkStatusForTest(): void {
   }
   isMonitorStarted = false;
   currentStatus = 'online';
+  currentConnectionType = 'unknown';
   offlineCycleId = 0;
   weakAlertId = 0;
   lastWeakAlertAt = 0;
   hasEverBeenOffline = false;
   slowSampleTimestamps = [];
   listeners.clear();
+  connectionTypeListeners.clear();
 }

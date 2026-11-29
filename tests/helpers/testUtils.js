@@ -11,6 +11,7 @@ const { invalidateDatabaseCaches } = require('../../services/database');
 const { clearStorageCache } = require('../../services/storage');
 const { resetBackHandlersForTest } = require('../../services/backNavigation');
 const { resetNetworkStatusForTest } = require('../../services/networkStatus');
+const { resetHeadCacheForTest } = require('../../services/headCache');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -169,6 +170,7 @@ function resetAllMocks() {
   notificationsMock.__reset();
   netInfoMock.__resetState();
   resetNetworkStatusForTest();
+  resetHeadCacheForTest();
 }
 
 module.exports = {

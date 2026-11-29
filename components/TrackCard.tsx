@@ -40,6 +40,7 @@ import { PlayingEqualizer } from './PlayingEqualizer';
 import { useBackModalLock } from '../services/backNavigation';
 import { hasLetterboxArtwork } from '../services/api';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import { prefetchOnTouch } from '../services/headCache';
 
 export interface CircularDownloadProgressProps {
   progress: number;
@@ -587,6 +588,11 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
         isActive && styles.trackCardActive,
         isHovered && !isActive && styles.trackCardHover,
       ]}
+      onPressIn={() => {
+        if (!isDownloaded && !isLocalDevice && !isOffline && !isOfflineList) {
+          prefetchOnTouch(id);
+        }
+      }}
       onPress={onPress}
       {...({
         onMouseEnter: () => setIsHovered(true),

@@ -18,6 +18,7 @@ import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { TrackContextSheet } from './TrackCard';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import { prefetchOnTouch } from '../services/headCache';
 
 export interface QuickPickItem {
   id: string;
@@ -75,6 +76,11 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         isActive && styles.trackRowActive,
         isHovered && !isActive && styles.trackRowHover,
       ]}
+      onPressIn={() => {
+        if (!isDownloaded && !isOffline) {
+          prefetchOnTouch(track.id);
+        }
+      }}
       onPress={onSelect}
       {...({
         onMouseEnter: () => setIsHovered(true),

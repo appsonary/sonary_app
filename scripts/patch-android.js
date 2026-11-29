@@ -22,6 +22,7 @@ const { applyBackgroundDownloadPatches } = require('../plugins/withBackgroundDow
 const { applyReleaseSigningPatch } = require('../plugins/withReleaseSigning');
 const { applyAppUpdaterPatches } = require('../plugins/withAppUpdater');
 const { applyLocalMediaLibraryPatches } = require('../plugins/withLocalMediaLibrary');
+const { applyStreamHeadCacheProxyPatches } = require('../plugins/withStreamHeadCacheProxy');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const ANDROID_DIR = path.join(PROJECT_ROOT, 'android');
@@ -442,6 +443,14 @@ if (applyLocalMediaLibraryPatches(PROJECT_ROOT)) {
   console.log('[SonaryPro] ✅ Local Media Library: Permissão READ_MEDIA_AUDIO e módulo nativo aplicados.');
 } else {
   console.log('[SonaryPro] ✔️ Local Media Library: Já está atualizado.');
+}
+
+// 4h-3. Patch: Micro-proxy local e cache de cabeça de stream (Genjutsu Head-Chunk Cache)
+if (applyStreamHeadCacheProxyPatches(PROJECT_ROOT)) {
+  patchesApplied++;
+  console.log('[SonaryPro] ✅ Stream Head Cache Proxy (Genjutsu): Micro-proxy Kotlin e network_security_config aplicados.');
+} else {
+  console.log('[SonaryPro] ✔️ Stream Head Cache Proxy (Genjutsu): Já está atualizado.');
 }
 
 // 4i. Patch: Limite de paralelismo Gradle/CMake/Ninja para evitar OOM do clang++ no Windows

@@ -73,6 +73,7 @@ import { scheduleNextFrame } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import { prefetchOnTouch } from '../services/headCache';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const COVER_SIZE = Math.min(SCREEN_WIDTH * 0.48, 200);
@@ -163,6 +164,11 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
     return (
       <TouchableOpacity
         style={[styles.trackCard, isActive && styles.trackCardActive]}
+        onPressIn={() => {
+          if (!isDownloaded && !item.isLocalDevice && !isOffline) {
+            prefetchOnTouch(item.trackId || item.id);
+          }
+        }}
         onPress={() => onPressTrack(item, index)}
         activeOpacity={isUnavailableOffline ? 0.5 : 0.7}
         accessibilityRole="button"

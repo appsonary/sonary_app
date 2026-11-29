@@ -50,6 +50,7 @@ export interface AudioStreamResult {
   mimeType: string;
   format: string;
   bitrate: number;
+  contentLength?: number;
   userAgent?: string;
   headers?: Record<string, string>;
 }

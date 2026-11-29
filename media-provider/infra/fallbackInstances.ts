@@ -251,6 +251,7 @@ export function createFallbackInstancesClient({
               mimeType: string;
               format: string;
               bitrate: number;
+              contentLength?: number;
             }> = [];
 
             if (instance.engine === 'piped') {
@@ -264,11 +265,14 @@ export function createFallbackInstancesClient({
               if (Array.isArray(streamData.audioStreams)) {
                 for (const s of streamData.audioStreams) {
                   if (s.url) {
+                    const parsedLen = Number(s.contentLength);
                     streamCandidates.push({
                       url: s.url,
                       mimeType: s.mimeType || 'audio/mp4',
                       format: s.format || 'm4a',
                       bitrate: s.bitrate || 128000,
+                      contentLength:
+                        Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined,
                     });
                   }
                 }
@@ -284,6 +288,7 @@ export function createFallbackInstancesClient({
                   type?: string;
                   container?: string;
                   bitrate?: string | number;
+                  clen?: string | number;
                 }>;
               };
 
@@ -300,11 +305,14 @@ export function createFallbackInstancesClient({
                       typeof f.bitrate === 'string'
                         ? parseInt(f.bitrate, 10)
                         : f.bitrate || 128000;
+                    const parsedLen = Number(f.clen);
                     streamCandidates.push({
                       url: f.url,
                       mimeType: f.type.split(';')[0] || 'audio/mp4',
                       format: f.container || 'm4a',
                       bitrate: bitrateNum,
+                      contentLength:
+                        Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined,
                     });
                   }
                 }
@@ -338,6 +346,9 @@ export function createFallbackInstancesClient({
               mimeType: selected.mimeType,
               format: selected.format,
               bitrate: selected.bitrate,
+              ...(selected.contentLength !== undefined
+                ? { contentLength: selected.contentLength }
+                : {}),
               userAgent: INNERTUBE_USER_AGENT,
               headers: { ...INNERTUBE_STREAM_HEADERS },
             };

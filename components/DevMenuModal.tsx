@@ -17,6 +17,7 @@ import {
   Info,
   Play,
   RotateCcw,
+  Trash2,
   X,
 } from 'lucide-react-native';
 import {
@@ -31,6 +32,12 @@ import {
   SupportNotificationVariant,
   triggerSupportNotificationIfEligible,
 } from '../services/supportNotifications';
+import {
+  clearGenjutsuCache,
+  GenjutsuDiagnostics,
+  getGenjutsuDiagnostics,
+  HEAD_CACHE_MAX_BYTES,
+} from '../services/headCache';
 import { useBackModalLock } from '../services/backNavigation';
 import { ToastVariant } from './ToastBanner';
 
@@ -56,14 +63,19 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
 }) => {
   const isDev = isDevMenuEnabled();
   const [notifState, setNotifState] = useState<SupportNotificationState | null>(null);
+  const [genjutsuDiag, setGenjutsuDiag] = useState<GenjutsuDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useBackModalLock(Boolean(visible && isDev));
 
   const refreshState = useCallback(async () => {
     try {
-      const next = await getSupportNotificationState();
+      const [next, diag] = await Promise.all([
+        getSupportNotificationState(),
+        getGenjutsuDiagnostics().catch(() => null),
+      ]);
       setNotifState(next);
+      if (diag) setGenjutsuDiag(diag);
       return next;
     } catch {
       return null;
@@ -142,6 +154,33 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
       setStatusMessage(msg);
       onShowToast?.(msg);
     });
+
+  const handleClearGenjutsuCache = () =>
+    runAction(async () => {
+      await clearGenjutsuCache();
+      await refreshState();
+      const msg = 'Cache Genjutsu limpo com sucesso.';
+      setStatusMessage(msg);
+      onShowToast?.(msg, 'success');
+    });
+
+  const formatLastStartLabel = (diag: GenjutsuDiagnostics | null): string => {
+    const last = diag?.lastStart;
+    if (!last) return 'Nenhum';
+    const tag =
+      last.source === 'genjutsu_hit'
+        ? 'GENJUTSU HIT'
+        : last.source === 'local'
+          ? 'LOCAL'
+          : 'MISS';
+    return `${tag} • ${last.ttfaMs} ms`;
+  };
+
+  const cachedCount = genjutsuDiag?.cachedCount ?? 0;
+  const usedMb = ((genjutsuDiag?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1);
+  const maxMb = Math.round(
+    (genjutsuDiag?.maxBytes ?? HEAD_CACHE_MAX_BYTES) / (1024 * 1024)
+  );
 
   const handleTestToast = (message: string, variant: ToastVariant) => {
     onClose();
@@ -293,6 +332,43 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
                 <Text style={styles.actionText}>Ir para aba Apoiar</Text>
               </TouchableOpacity>
             )}
+
+            <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>
+              Cache Instantâneo (Genjutsu)
+            </Text>
+
+            <View style={styles.stateBox} testID="genjutsu-dev-card">
+              <Text style={styles.stateLine}>
+                Em cache:{' '}
+                <Text style={styles.stateValue}>
+                  {`${cachedCount} ${cachedCount === 1 ? 'faixa' : 'faixas'} • ${usedMb} / ${maxMb} MB`}
+                </Text>
+              </Text>
+              <Text style={styles.stateLine}>
+                Pre-warmer:{' '}
+                <Text style={styles.stateValue}>
+                  {genjutsuDiag?.prewarmerState ?? '...'}
+                </Text>
+              </Text>
+              <Text style={styles.stateLine}>
+                Último start:{' '}
+                <Text style={styles.stateValue}>{formatLastStartLabel(genjutsuDiag)}</Text>
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              style={styles.actionBtn}
+              onPress={handleClearGenjutsuCache}
+              disabled={busy}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel="Limpar cache Genjutsu"
+            >
+              <Trash2 color="#FF8A80" size={16} />
+              <Text style={[styles.actionText, styles.resetText]}>
+                Limpar cache Genjutsu
+              </Text>
+            </TouchableOpacity>
 
             <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>Testar Toasts</Text>
 

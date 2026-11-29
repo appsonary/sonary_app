@@ -75,6 +75,13 @@ export function createInnerTubeAudioStrategy(
       }
 
       const durationSec = parseInt(pData.videoDetails?.lengthSeconds || '0', 10);
+      const parsedContentLength = selected.contentLength
+        ? Number(selected.contentLength)
+        : NaN;
+      const contentLength =
+        Number.isFinite(parsedContentLength) && parsedContentLength > 0
+          ? parsedContentLength
+          : undefined;
 
       return {
         videoId: cleanId,
@@ -94,6 +101,7 @@ export function createInnerTubeAudioStrategy(
         mimeType: (selected.mimeType || 'audio/mp4').split(';')[0],
         format: 'm4a',
         bitrate: selected.bitrate || 131072,
+        ...(contentLength !== undefined ? { contentLength } : {}),
         userAgent: INNERTUBE_USER_AGENT,
         headers: { ...INNERTUBE_STREAM_HEADERS },
       };
@@ -129,6 +137,8 @@ export function createExtractAudioStreamUseCase({
   cache,
   onInvalidate,
 }: ExtractAudioStreamDeps): ExtractAudioStreamUseCase {
+  const inFlightPromises = new Map<string, Promise<AudioStreamResult>>();
+
   return {
     async execute(mediaId: string): Promise<AudioStreamResult> {
       const cleanId = extractVideoId(mediaId);
@@ -141,44 +151,62 @@ export function createExtractAudioStreamUseCase({
         return cached;
       }
 
-      const strategyErrors: Record<string, string> = {};
-
-      for (let idx = 0; idx < strategies.length; idx++) {
-        const strategy = strategies[idx];
-        try {
-          const result = await strategy.extract(cleanId);
-          cache.set(cleanId, result);
-          return result;
-        } catch (err: unknown) {
-          const isLast = idx === strategies.length - 1;
-          if (!isLast) {
-            console.warn(
-              `[MediaProvider] Falha na estratégia "${strategy.name}" para "${cleanId}", acionando fallback:`,
-              err instanceof Error ? err.message : err
-            );
-          }
-
-          if (err instanceof MediaProviderUnavailableError) {
-            Object.assign(strategyErrors, err.instanceErrors);
-          } else {
-            strategyErrors[strategy.name] =
-              err instanceof Error ? err.message : String(err);
-          }
-        }
+      const existingInFlight = inFlightPromises.get(cleanId);
+      if (existingInFlight) {
+        return existingInFlight;
       }
 
-      throw new MediaProviderUnavailableError(strategyErrors);
+      const requestPromise = (async (): Promise<AudioStreamResult> => {
+        const strategyErrors: Record<string, string> = {};
+
+        for (let idx = 0; idx < strategies.length; idx++) {
+          const strategy = strategies[idx];
+          try {
+            const result = await strategy.extract(cleanId);
+            cache.set(cleanId, result);
+            return result;
+          } catch (err: unknown) {
+            const isLast = idx === strategies.length - 1;
+            if (!isLast) {
+              console.warn(
+                `[MediaProvider] Falha na estratégia "${strategy.name}" para "${cleanId}", acionando fallback:`,
+                err instanceof Error ? err.message : err
+              );
+            }
+
+            if (err instanceof MediaProviderUnavailableError) {
+              Object.assign(strategyErrors, err.instanceErrors);
+            } else {
+              strategyErrors[strategy.name] =
+                err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+
+        throw new MediaProviderUnavailableError(strategyErrors);
+      })();
+
+      inFlightPromises.set(cleanId, requestPromise);
+      try {
+        return await requestPromise;
+      } finally {
+        if (inFlightPromises.get(cleanId) === requestPromise) {
+          inFlightPromises.delete(cleanId);
+        }
+      }
     },
 
     invalidateCache(mediaId?: string): void {
       onInvalidate?.();
       if (!mediaId) {
         cache.clear();
+        inFlightPromises.clear();
         return;
       }
       const cleanId = extractVideoId(mediaId);
       if (cleanId) {
         cache.delete(cleanId);
+        inFlightPromises.delete(cleanId);
       }
     },
 

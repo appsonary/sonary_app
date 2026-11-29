@@ -38,6 +38,7 @@ import {
 import { DownloadQueueItem, subscribeDownloadQueue } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import { prefetchOnTouch } from '../services/headCache';
 import { AlbumDetailView } from './AlbumDetailView';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
 import { PlayingEqualizer } from './PlayingEqualizer';
@@ -119,6 +120,11 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
     return (
       <TouchableOpacity
         style={[styles.trackRow, isActive && styles.trackRowActive]}
+        onPressIn={() => {
+          if (!isDownloaded && !isOffline) {
+            prefetchOnTouch(item.id);
+          }
+        }}
         onPress={() => onPress(item, index)}
         activeOpacity={isUnavailableOffline ? 0.5 : 0.72}
         accessibilityRole="button"

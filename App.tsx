@@ -227,6 +227,19 @@ import {
   subscribeNetworkStatus,
 } from './services/networkStatus';
 import {
+  cacheHeadFromStream,
+  GenjutsuStartSource,
+  initGenjutsuProxy,
+  invalidateCachedHead,
+  notifyTrackDownloaded,
+  recordStartMetric,
+  setGenjutsuAppActive,
+  setGenjutsuHasActiveDownloads,
+  setGenjutsuPlaybackBuffering,
+  tryBuildGenjutsuPlaybackUrl,
+  updatePrewarmPriorityQueue,
+} from './services/headCache';
+import {
   ImportPlaylistResult,
   PickedPlaylistResult,
   pickPlaylistFile,
@@ -536,6 +549,12 @@ export default function App() {
   const [restoredSession, setRestoredSession] = useState<PlaybackSessionState | null>(null);
   const recoveringTrackIdRef = React.useRef<string | null>(null);
   const retriedStreamKeyRef = React.useRef<string | null>(null);
+  const pendingStartMetricRef = React.useRef<{
+    trackId: string;
+    trackTitle: string;
+    source: GenjutsuStartSource;
+    startedAt: number;
+  } | null>(null);
   const trackArtistsMapRef = React.useRef<Map<string, TrackArtistCredit[]>>(new Map());
   const rememberTrackArtists = React.useCallback((track?: PlayableTrack | null) => {
     if (!track?.id || !('artists' in track) || !Array.isArray(track.artists) || track.artists.length === 0) {
@@ -1075,16 +1094,32 @@ export default function App() {
     return unsubscribe;
   }, [showToast]);
 
-  // Telemetria passiva de buffering contínuo em streams remotos
+  // Telemetria passiva de buffering contínuo em streams remotos e pausa do pre-warmer Genjutsu
   useEffect(() => {
     const isRemoteActive =
       typeof nativeActiveTrack?.url === 'string' &&
       /^https?:\/\//i.test(nativeActiveTrack.url);
     reportRemoteBuffering(Boolean(isBuffering && isRemoteActive));
+    setGenjutsuPlaybackBuffering(isBuffering);
     return () => {
       reportRemoteBuffering(false);
     };
   }, [isBuffering, nativeActiveTrack?.url]);
+
+  // Cronometragem TTFA (Tap -> 1º Som) para observabilidade do Genjutsu
+  useEffect(() => {
+    if (!isPlaying) return;
+    const pending = pendingStartMetricRef.current;
+    if (pending && (!nativeActiveTrack?.id || nativeActiveTrack.id === pending.trackId)) {
+      pendingStartMetricRef.current = null;
+      recordStartMetric({
+        source: pending.source,
+        ttfaMs: Math.max(0, Date.now() - pending.startedAt),
+        trackId: pending.trackId,
+        trackTitle: pending.trackTitle,
+      });
+    }
+  }, [isPlaying, nativeActiveTrack?.id]);
 
   // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO) e sincronização de eventos
   useTrackPlayerEvents(
@@ -1148,6 +1183,12 @@ export default function App() {
           );
         }
         try {
+          if (
+            typeof failedTrack.url === 'string' &&
+            failedTrack.url.startsWith('http://127.0.0.1:')
+          ) {
+            invalidateCachedHead(failedTrack.id);
+          }
           invalidateStreamCache(failedTrack.id);
           const streamInfo = await getAudioStream(failedTrack.id);
           if (queueGenerationRef.current !== errorEpoch) {
@@ -1322,10 +1363,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Inicialização do Subsistema Nativo do Player e banco SQLite
+    // Inicialização do Subsistema Nativo do Player, Micro-Proxy Genjutsu e banco SQLite
     setupPlayer().catch((err) => {
       console.error('Falha ao inicializar TrackPlayer nativo:', err);
     });
+    void initGenjutsuProxy();
     void hydrateDownloadQueue()
       .then((initialQueue) => {
         for (const item of initialQueue) {
@@ -1389,6 +1431,7 @@ export default function App() {
       .catch(() => { });
 
     const appStateSub = AppState.addEventListener?.('change', (nextState) => {
+      setGenjutsuAppActive(nextState === 'active');
       if (nextState === 'active') {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
       }
@@ -2515,6 +2558,7 @@ export default function App() {
       initialShuffle?: boolean;
     }
   ) => {
+    const tapStartedAt = Date.now();
     const selectionEpoch = ++queueGenerationRef.current;
     const isPlaylistReset = Boolean(options?.resetQueueForPlaylist);
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
@@ -2567,6 +2611,12 @@ export default function App() {
         }));
 
         selectionHandledRef.current = { epoch: selectionEpoch, trackId: track.id };
+        pendingStartMetricRef.current = {
+          trackId: track.id,
+          trackTitle: track.title,
+          source: 'local',
+          startedAt: tapStartedAt,
+        };
         await playTrackList(queueTracks, Math.max(0, selectedIndex));
         if (queueGenerationRef.current !== selectionEpoch) return;
         queuedTrackIdsRef.current = new Set(queueTracks.map((t) => t.id));
@@ -2604,6 +2654,12 @@ export default function App() {
         }
 
         rememberTrackArtists(track);
+        pendingStartMetricRef.current = {
+          trackId: track.id,
+          trackTitle: track.title,
+          source: 'local',
+          startedAt: tapStartedAt,
+        };
         playbackParams = {
           id: track.id,
           url: localUri,
@@ -2631,57 +2687,103 @@ export default function App() {
           return;
         }
 
-        const streamInfo = await getAudioStream(track.id);
-        if (queueGenerationRef.current !== selectionEpoch) return;
-
-        const {
-          artist: resolvedArtist,
-          title: resolvedTitle,
-          artistChanged,
-          titleChanged,
-        } = reconcileStreamMetadata(track, streamInfo);
-        if (artistChanged) {
-          // Invalida créditos pré-reconciliação quando o provedor corrige o artista da faixa
-          trackArtistsMapRef.current.delete(track.id);
-        } else {
-          rememberTrackArtists(track);
-        }
-        if (artistChanged || titleChanged) {
-          const healTrackInList = (list: TrackSummary[]): TrackSummary[] => {
-            let changed = false;
-            const next = list.map((item) => {
-              if (item.id === track.id) {
-                const nextArtist = artistChanged ? resolvedArtist : item.artist;
-                const nextTitle = titleChanged ? resolvedTitle : item.title;
-                if (item.artist !== nextArtist || item.title !== nextTitle) {
-                  changed = true;
-                  return {
-                    ...item,
-                    artist: nextArtist,
-                    title: nextTitle,
-                    ...(artistChanged ? { artists: undefined } : {}),
-                  };
+        const reconcileAndHealTrack = (
+          streamInfo: Awaited<ReturnType<typeof getAudioStream>>
+        ) => {
+          const reconciled = reconcileStreamMetadata(track, streamInfo);
+          if (reconciled.artistChanged) {
+            // Invalida créditos pré-reconciliação quando o provedor corrige o artista da faixa
+            trackArtistsMapRef.current.delete(track.id);
+          } else {
+            rememberTrackArtists(track);
+          }
+          let healedSearch = searchResults;
+          if (reconciled.artistChanged || reconciled.titleChanged) {
+            const healTrackInList = (list: TrackSummary[]): TrackSummary[] => {
+              let changed = false;
+              const next = list.map((item) => {
+                if (item.id === track.id) {
+                  const nextArtist = reconciled.artistChanged ? reconciled.artist : item.artist;
+                  const nextTitle = reconciled.titleChanged ? reconciled.title : item.title;
+                  if (item.artist !== nextArtist || item.title !== nextTitle) {
+                    changed = true;
+                    return {
+                      ...item,
+                      artist: nextArtist,
+                      title: nextTitle,
+                      ...(reconciled.artistChanged ? { artists: undefined } : {}),
+                    };
+                  }
                 }
-              }
-              return item;
-            });
-            return changed ? next : list;
-          };
-          syncedSearchResults = healTrackInList(searchResults);
-          setSearchResults(healTrackInList);
-        }
-
-        playbackParams = {
-          id: track.id,
-          url: streamInfo.streamUrl,
-          title: resolvedTitle || streamInfo.title,
-          artist: resolvedArtist,
-          artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
-          duration: streamInfo.duration || track.duration,
-          userAgent: streamInfo.userAgent,
-          headers: streamInfo.headers,
-          contentType: streamInfo.mimeType,
+                return item;
+              });
+              return changed ? next : list;
+            };
+            healedSearch = healTrackInList(searchResults);
+            setSearchResults(healTrackInList);
+          }
+          return { ...reconciled, healedSearch };
         };
+
+        const genjutsuHit = tryBuildGenjutsuPlaybackUrl(track.id);
+        if (genjutsuHit) {
+          rememberTrackArtists(track);
+          pendingStartMetricRef.current = {
+            trackId: track.id,
+            trackTitle: track.title,
+            source: 'genjutsu_hit',
+            startedAt: tapStartedAt,
+          };
+          playbackParams = {
+            id: track.id,
+            url: genjutsuHit.proxyUrl,
+            title: track.title,
+            artist: track.artist,
+            artwork: track.thumbnailUrl,
+            duration: track.duration,
+            contentType: 'audio/mp4',
+          };
+          // Resolve e envia a URL fresca da cauda em paralelo sem bloquear o início do playback
+          void genjutsuHit
+            .resolveTailInBackground({
+              isCancelled: () => queueGenerationRef.current !== selectionEpoch,
+            })
+            .then((streamInfo) => {
+              if (streamInfo && queueGenerationRef.current === selectionEpoch) {
+                reconcileAndHealTrack(streamInfo);
+              }
+            });
+        } else {
+          const streamInfo = await getAudioStream(track.id);
+          if (queueGenerationRef.current !== selectionEpoch) return;
+
+          const {
+            artist: resolvedArtist,
+            title: resolvedTitle,
+            healedSearch,
+          } = reconcileAndHealTrack(streamInfo);
+          syncedSearchResults = healedSearch;
+
+          pendingStartMetricRef.current = {
+            trackId: track.id,
+            trackTitle: resolvedTitle || streamInfo.title,
+            source: 'network_miss',
+            startedAt: tapStartedAt,
+          };
+          cacheHeadFromStream({ ...streamInfo, videoId: track.id });
+
+          playbackParams = {
+            id: track.id,
+            url: streamInfo.streamUrl,
+            title: resolvedTitle || streamInfo.title,
+            artist: resolvedArtist,
+            artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
+            duration: streamInfo.duration || track.duration,
+            userAgent: streamInfo.userAgent,
+            headers: streamInfo.headers,
+            contentType: streamInfo.mimeType,
+          };
+        }
       }
 
       if (!isPlaylistReset && !keepPlaylistContext) {
@@ -3088,6 +3190,51 @@ export default function App() {
     [downloadQueue]
   );
 
+  // Sincroniza fila de downloads ativa e prioridades de pre-warmer do Genjutsu
+  useEffect(() => {
+    setGenjutsuHasActiveDownloads(downloadQueueBadgeCount > 0);
+  }, [downloadQueueBadgeCount]);
+
+  useEffect(() => {
+    updatePrewarmPriorityQueue({
+      recentIds: recentHistoryTracks.slice(0, 10).map((t) => t.id),
+      recommendedIds: recommendedTracks.slice(0, 10).map((t) => t.id),
+      topSearchIds: searchResults.slice(0, 3).map((t) => t.id),
+      downloadedIds,
+    });
+  }, [recentHistoryTracks, recommendedTracks, searchResults, downloadedIds]);
+
+  useEffect(() => {
+    if (playlists.length === 0) {
+      updatePrewarmPriorityQueue({ playlistTrackIds: [] });
+      return;
+    }
+    let cancelled = false;
+    const orderedPlaylists = [...playlists].sort((a, b) => {
+      if (a.id === FAVORITES_PLAYLIST_ID) return -1;
+      if (b.id === FAVORITES_PLAYLIST_ID) return 1;
+      return 0;
+    });
+    void Promise.allSettled(
+      orderedPlaylists.slice(0, 15).map((p) => getPlaylistById(p.id))
+    ).then((results) => {
+      if (cancelled) return;
+      const trackIds: string[] = [];
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value?.tracks) {
+          for (const item of res.value.tracks) {
+            const tid = item.trackId || item.id;
+            if (tid) trackIds.push(tid);
+          }
+        }
+      }
+      updatePrewarmPriorityQueue({ playlistTrackIds: trackIds });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [playlists]);
+
   // Sincroniza a fila de downloads com a UI, lista offline e erros
   useEffect(() => {
     let offlineRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3129,6 +3276,9 @@ export default function App() {
       );
       syncedCompletedIdsRef.current = new Set(completedIds);
       if (newlyCompleted.length > 0) {
+        for (const item of newlyCompleted) {
+          notifyTrackDownloaded(item.track.id);
+        }
         if (activeOrPendingCount > 0) {
           scheduleOfflineRefresh();
           if (hasHydratedQueueRef.current) {
