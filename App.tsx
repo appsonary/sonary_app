@@ -229,6 +229,7 @@ import {
 import {
   cacheHeadFromStream,
   GenjutsuStartSource,
+  hasCachedHead,
   initGenjutsuProxy,
   invalidateCachedHead,
   notifyTrackDownloaded,
@@ -546,7 +547,14 @@ export default function App() {
   // Hooks oficiais da MediaSession / TrackPlayer nativo
   const playbackState = usePlaybackState();
   const nativeActiveTrack = useActiveTrack();
+  const [optimisticTrack, setOptimisticTrack] = useState<Track | null>(null);
   const [restoredSession, setRestoredSession] = useState<PlaybackSessionState | null>(null);
+
+  useEffect(() => {
+    if (optimisticTrack && nativeActiveTrack?.id === optimisticTrack.id) {
+      setOptimisticTrack(null);
+    }
+  }, [nativeActiveTrack?.id, optimisticTrack]);
   const recoveringTrackIdRef = React.useRef<string | null>(null);
   const retriedStreamKeyRef = React.useRef<string | null>(null);
   const pendingStartMetricRef = React.useRef<{
@@ -568,6 +576,7 @@ export default function App() {
     map.set(track.id, track.artists);
   }, []);
   const activeTrack: Track | undefined =
+    optimisticTrack ??
     nativeActiveTrack ??
     (restoredSession
       ? {
@@ -2562,9 +2571,35 @@ export default function App() {
     const selectionEpoch = ++queueGenerationRef.current;
     const isPlaylistReset = Boolean(options?.resetQueueForPlaylist);
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
+    const isLocalTrack = isLocalDeviceTrackId(track.id);
+    const offlineNow = isCurrentlyOffline();
+
+    // Atualiza o player visualmente no mesmo frame do toque (0 ms) sem quebrar o invariante offline
+    const canShowOptimisticNow =
+      (!isLocalTrack && (!offlineNow || downloadedIds.has(track.id))) ||
+      (isLocalTrack && !(track as { isCorrupted?: boolean }).isCorrupted);
+    if (canShowOptimisticNow) {
+      setOptimisticTrack({
+        id: track.id,
+        url: '',
+        title: track.title,
+        artist: track.artist,
+        artwork: track.thumbnailUrl || undefined,
+        duration: track.duration,
+      });
+    }
+
+    // Fast-path: faixa online com Genjutsu HIT conhecido pula SQLite + FileSystem antes do play
+    const isKnownOnlineGenjutsuHit =
+      !isLocalTrack &&
+      !downloadedIds.has(track.id) &&
+      !('localUri' in track) &&
+      !offlineNow &&
+      hasCachedHead(track.id);
+
     // 1. Checa se o arquivo local físico realmente existe em disco e se há sequência na fila
     const [localUri, existingQueue, existingActiveIdx] = await Promise.all([
-      getLocalTrackUri(track.id),
+      isKnownOnlineGenjutsuHit ? Promise.resolve(null) : getLocalTrackUri(track.id),
       isPlaylistReset ? Promise.resolve([] as Track[]) : getQueue().catch(() => [] as Track[]),
       isPlaylistReset ? Promise.resolve(undefined) : getActiveTrackIndex().catch(() => undefined),
     ]);
@@ -2670,6 +2705,9 @@ export default function App() {
         };
       } else {
         if (isLocalDeviceTrackId(track.id)) {
+          if (queueGenerationRef.current === selectionEpoch) {
+            setOptimisticTrack(null);
+          }
           showToast(`Arquivo local corrompido ou indisponível: "${track.title}"`, 'error');
           setErrorMessage(
             `Não foi possível reproduzir "${track.title}": arquivo local corrompido ou removido.`
@@ -2683,6 +2721,9 @@ export default function App() {
         }
 
         if (isCurrentlyOffline()) {
+          if (queueGenerationRef.current === selectionEpoch) {
+            setOptimisticTrack(null);
+          }
           revealOfflineBanner();
           return;
         }
@@ -2839,6 +2880,7 @@ export default function App() {
     } catch (err: unknown) {
       if (queueGenerationRef.current === selectionEpoch) {
         selectionHandledRef.current = null;
+        setOptimisticTrack(null);
       }
       if (err instanceof AllInstancesFailedError) {
         setErrorMessage('Falha ao obter áudio: instâncias da API indisponíveis.');

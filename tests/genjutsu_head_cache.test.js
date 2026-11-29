@@ -17,6 +17,7 @@ const {
   getAllText,
   resetAllMocks,
 } = require('./helpers/testUtils');
+const FileSystem = require('expo-file-system');
 const { initDatabase } = require('../services/database');
 const api = require('../services/api');
 const {
@@ -852,6 +853,130 @@ test('Fluxo HIT no App.tsx reconcilia metadados da faixa em segundo plano quando
   assert.ok(
     getAllText(tree.root).includes('Daft Punk'),
     'Artista reconciliado deve ser atualizado em background após resolveTailInBackground'
+  );
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
+});
+
+test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite antes do play e reverte em erro', async () => {
+  const nativeMock = createMockNativeProxy(['fast_hit_01']);
+  NativeModules.SonaryStreamProxy = nativeMock;
+
+  api.searchTracksPage = async () => ({
+    tracks: [
+      {
+        id: 'fast_hit_01',
+        title: 'Instant Hit Song',
+        artist: 'Paramore',
+        duration: 215,
+        formattedDuration: '3:35',
+        thumbnailUrl: 'https://i.ytimg.com/vi/fast_hit_01/hqdefault.jpg',
+      },
+      {
+        id: 'slow_miss_02',
+        title: 'Slow Network Song',
+        artist: 'Linkin Park',
+        duration: 180,
+        formattedDuration: '3:00',
+        thumbnailUrl: 'https://i.ytimg.com/vi/slow_miss_02/hqdefault.jpg',
+      },
+    ],
+    artists: [],
+    continuationToken: null,
+  });
+
+  let rejectSlowStream;
+  api.getAudioStream = async (id) => {
+    if (id === 'fast_hit_01') {
+      return {
+        videoId: id,
+        title: 'Instant Hit Song',
+        artist: 'Paramore',
+        duration: 215,
+        thumbnailUrl: 'https://i.ytimg.com/vi/fast_hit_01/hqdefault.jpg',
+        streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?fast=1',
+        mimeType: 'audio/mp4',
+        format: 'm4a',
+        bitrate: 128000,
+        contentLength: 3_400_000,
+      };
+    }
+    await new Promise((_, rej) => {
+      rejectSlowStream = rej;
+    });
+    throw new Error('unreachable');
+  };
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+
+  const input = findInputByPlaceholder(tree.root, 'Buscar');
+  await actAsync(async () => {
+    input.props.onChangeText('paramore');
+  });
+  const searchBtn = findSearchActionButton(tree.root);
+  await actAsync(async () => {
+    await searchBtn.props.onPress();
+  });
+
+  // 1) Fast-path Genjutsu HIT: não consulta FileSystem.getInfoAsync para a faixa antes do play
+  const origGetInfo = FileSystem.getInfoAsync;
+  const fsInfoCallsForHit = [];
+  FileSystem.getInfoAsync = async (uri) => {
+    if (typeof uri === 'string' && uri.includes('fast_hit_01')) {
+      fsInfoCallsForHit.push(uri);
+    }
+    return origGetInfo(uri);
+  };
+
+  try {
+    const hitBtn = findButtonByText(tree.root, 'Instant Hit Song');
+    await actAsync(async () => {
+      await hitBtn.props.onPress();
+    });
+    assert.strictEqual(
+      fsInfoCallsForHit.length,
+      0,
+      'Fast-path Genjutsu HIT não deve consultar FileSystem antes de tocar'
+    );
+    assert.strictEqual(mockPlayer.queue[0]?.id, 'fast_hit_01');
+  } finally {
+    FileSystem.getInfoAsync = origGetInfo;
+  }
+
+  // 2) UI otimista: ao clicar na 2ª faixa (MISS ainda pendente na rede), MiniPlayer atualiza antes de getAudioStream resolver
+  const missBtn = findButtonByText(tree.root, 'Slow Network Song');
+  let pendingPress;
+  await actAsync(async () => {
+    pendingPress = missBtn.props.onPress();
+  });
+
+  const findPlayerNode = () =>
+    tree.root.find((n) => n.props && 'activeTrack' in n.props && 'onExpand' in n.props);
+
+  const playerWhilePending = findPlayerNode();
+  assert.strictEqual(
+    playerWhilePending.props.activeTrack?.id,
+    'slow_miss_02',
+    'Player/MiniPlayer deve exibir imediatamente a nova faixa otimista antes da rede responder'
+  );
+  assert.strictEqual(playerWhilePending.props.activeTrack?.title, 'Slow Network Song');
+
+  // 3) Se a rede falhar, a UI otimista reverte automaticamente para a faixa nativa anterior
+  await actAsync(async () => {
+    rejectSlowStream(new Error('Falha simulada'));
+    await pendingPress;
+  });
+
+  const playerAfterFail = findPlayerNode();
+  assert.strictEqual(
+    playerAfterFail.props.activeTrack?.id,
+    'fast_hit_01',
+    'Após erro no carregamento, Player/MiniPlayer deve reverter da faixa otimista para a faixa nativa'
   );
 
   await actAsync(async () => {
