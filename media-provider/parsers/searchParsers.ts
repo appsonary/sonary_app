@@ -10,13 +10,15 @@ import {
   TrackSummary,
 } from '../../services/mediaProvider';
 import {
-  extractPerformerFromVideoTitle,
   extractTrackMetadata,
   formatDurationSeconds,
   isValidMusicTrack,
-  KARAOKE_OR_TRIBUTE_REGEX,
   parseDurationToSeconds,
 } from '../../services/trackMetadata';
+import {
+  extractPerformerFromVideoTitle,
+  KARAOKE_OR_TRIBUTE_REGEX,
+} from './providerMetadata';
 
 export interface PipedSearchItem {
   url: string;

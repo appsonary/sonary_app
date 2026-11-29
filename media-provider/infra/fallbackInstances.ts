@@ -9,11 +9,11 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../../services/mediaProvider';
+import { parseDurationToSeconds } from '../../services/trackMetadata';
 import {
   isOfficialArtTrackDescription,
-  parseDurationToSeconds,
   resolveStreamArtist,
-} from '../../services/trackMetadata';
+} from '../parsers/providerMetadata';
 import { DEFAULT_REQUEST_TIMEOUT_MS, HttpClient } from './httpClient';
 import { INNERTUBE_STREAM_HEADERS, INNERTUBE_USER_AGENT } from './innerTubeClient';
 import {

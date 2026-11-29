@@ -27,6 +27,7 @@ import {
   isTrackDownloaded,
   PLAYLIST_COVERS_DIRECTORY,
 } from './storage';
+import { resolveFallbackArtworkUrl } from './api';
 import { formatDurationSeconds } from './trackMetadata';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -46,7 +47,6 @@ export const MAX_OFFLINE_REFS = 5000;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const YOUTUBE_VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const STRICT_BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export interface SonaryBackupTrackV1 {
@@ -207,10 +207,7 @@ function resolveHttpThumbnailForTrack(
   if (direct) return direct;
   const fromLookup = lookup.get(trackId);
   if (fromLookup) return fromLookup;
-  if (YOUTUBE_VIDEO_ID_REGEX.test(trackId)) {
-    return `https://i.ytimg.com/vi/${trackId}/hqdefault.jpg`;
-  }
-  return '';
+  return resolveFallbackArtworkUrl(trackId);
 }
 
 function sanitizeSafeId(value: unknown): string | null {

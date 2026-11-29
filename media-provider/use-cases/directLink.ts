@@ -11,8 +11,8 @@ import {
 import {
   extractTrackMetadata,
   formatDurationSeconds,
-  isGenericArtistName,
 } from '../../services/trackMetadata';
+import { isProviderGenericArtistName } from '../parsers/providerMetadata';
 import {
   InnerTubeClient,
   YTM_SONGS_SEARCH_PARAMS,
@@ -93,7 +93,7 @@ export function extractDirectMediaId(input: string): string | null {
 }
 
 function cleanArtistSeedName(raw?: string): string {
-  if (!raw || isGenericArtistName(raw)) return '';
+  if (!raw || isProviderGenericArtistName(raw)) return '';
   return raw
     .replace(/\s*-\s*Topic$/i, '')
     .replace(/\s+/g, ' ')
@@ -169,7 +169,7 @@ async function tryResolveAtvCounterpart(
   postYtmSearch?: InnerTubeClient['postYtmSearch']
 ): Promise<TrackSummary> {
   if (!postYtmSearch) return primaryTrack;
-  if (isGenericArtistName(primaryTrack.artist)) return primaryTrack;
+  if (isProviderGenericArtistName(primaryTrack.artist)) return primaryTrack;
 
   const rawTitleWithoutOfficial = (primaryTrack.title || '')
     .replace(/\s*\|\s*.*$/, '')

@@ -31,6 +31,7 @@ const {
 } = require('../services/searchDiscovery');
 const {
   getMediaProvider,
+  reconcileStreamMetadata,
   registerMediaProvider,
 } = require('../services/mediaProvider');
 const { SearchDiscoveryHome } = require('../components/SearchDiscoveryHome');
@@ -48,7 +49,7 @@ test('Database: playCount inicia em 1, preserva em replay imediato, incrementa v
     title: 'Track One',
     artist: 'Artist One',
     duration: 200,
-    thumbnailUrl: 'https://i.ytimg.com/vi/vid_001/hqdefault.jpg',
+    thumbnailUrl: 'https://cdn.example.com/covers/vid_001.jpg',
   });
 
   let history = await getPlaybackHistory(10);
@@ -61,7 +62,7 @@ test('Database: playCount inicia em 1, preserva em replay imediato, incrementa v
     title: 'Track One',
     artist: 'Artist One',
     duration: 200,
-    thumbnailUrl: 'https://i.ytimg.com/vi/vid_001/hqdefault.jpg',
+    thumbnailUrl: 'https://cdn.example.com/covers/vid_001.jpg',
   });
   history = await getPlaybackHistory(10);
   assert.strictEqual(history[0].playCount, 1);
@@ -90,7 +91,7 @@ test('Database: playCount inicia em 1, preserva em replay imediato, incrementa v
           title: 'Legacy Song',
           artist: 'Legacy Artist',
           duration: 180,
-          thumbnailUrl: 'https://i.ytimg.com/vi/vid_legacy/hqdefault.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/vid_legacy.jpg',
           playedAt: Date.now() - 5000,
         },
       ],
@@ -126,7 +127,7 @@ test('Database: playCount inicia em 1, preserva em replay imediato, incrementa v
           title: 'Track One',
           artist: 'Artist One',
           duration: 200,
-          thumbnailUrl: 'https://i.ytimg.com/vi/vid_001/hqdefault.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/vid_001.jpg',
           playedAt: Date.now() - 10_000,
           playCount: 9,
         },
@@ -150,7 +151,7 @@ test('Database: playCount inicia em 1, preserva em replay imediato, incrementa v
           title: 'Replaced Track',
           artist: 'New Artist',
           duration: 190,
-          thumbnailUrl: 'https://i.ytimg.com/vi/vid_replaced/hqdefault.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/vid_replaced.jpg',
           playedAt: Date.now(),
           playCount: 4,
         },
@@ -171,11 +172,11 @@ test('SearchDiscovery: buildRecentTracks limita a 5, inclui locais válidos e ex
   const history = [
     { id: 'h1', trackId: 'local_ok', title: 'Old Local', artist: 'Old', duration: 150, thumbnailUrl: '', playedAt: 7000, playCount: 1 },
     { id: 'h2', trackId: 'local_bad', title: 'Bad File', artist: 'Bad', duration: 150, thumbnailUrl: '', playedAt: 6000, playCount: 1 },
-    { id: 'h3', trackId: 'yt_1', title: 'Song 1', artist: 'A1', duration: 200, thumbnailUrl: 'https://ex/1.jpg', playedAt: 5000, playCount: 2 },
-    { id: 'h4', trackId: 'yt_2', title: 'Song 2', artist: 'A2', duration: 210, thumbnailUrl: 'https://ex/2.jpg', playedAt: 4000, playCount: 1 },
-    { id: 'h5', trackId: 'yt_3', title: 'Song 3', artist: 'A3', duration: 220, thumbnailUrl: 'https://ex/3.jpg', playedAt: 3000, playCount: 1 },
-    { id: 'h6', trackId: 'yt_4', title: 'Song 4', artist: 'A4', duration: 230, thumbnailUrl: 'https://ex/4.jpg', playedAt: 2000, playCount: 1 },
-    { id: 'h7', trackId: 'yt_5', title: 'Song 5', artist: 'A5', duration: 240, thumbnailUrl: 'https://ex/5.jpg', playedAt: 1000, playCount: 1 },
+    { id: 'h3', trackId: 'trk_1', title: 'Song 1', artist: 'A1', duration: 200, thumbnailUrl: 'https://ex/1.jpg', playedAt: 5000, playCount: 2 },
+    { id: 'h4', trackId: 'trk_2', title: 'Song 2', artist: 'A2', duration: 210, thumbnailUrl: 'https://ex/2.jpg', playedAt: 4000, playCount: 1 },
+    { id: 'h5', trackId: 'trk_3', title: 'Song 3', artist: 'A3', duration: 220, thumbnailUrl: 'https://ex/3.jpg', playedAt: 3000, playCount: 1 },
+    { id: 'h6', trackId: 'trk_4', title: 'Song 4', artist: 'A4', duration: 230, thumbnailUrl: 'https://ex/4.jpg', playedAt: 2000, playCount: 1 },
+    { id: 'h7', trackId: 'trk_5', title: 'Song 5', artist: 'A5', duration: 240, thumbnailUrl: 'https://ex/5.jpg', playedAt: 1000, playCount: 1 },
   ];
 
   const localDeviceTracks = [
@@ -205,7 +206,7 @@ test('SearchDiscovery: buildRecentTracks limita a 5, inclui locais válidos e ex
   assert.strictEqual(recent[0].title, 'Edited Local Title');
   assert.strictEqual(recent[0].isLocalDevice, true);
   assert.strictEqual(recent.some((t) => t.id === 'local_bad'), false);
-  assert.strictEqual(recent.some((t) => t.id === 'yt_5'), false);
+  assert.strictEqual(recent.some((t) => t.id === 'trk_5'), false);
 
   // Mesmo quando TODAS as faixas locais foram ocultadas ou o índice local está vazio, locais não vazam
   const hiddenOnlyLocals = [
@@ -230,15 +231,21 @@ test('SearchDiscovery: buildRecentTracks limita a 5, inclui locais válidos e ex
 });
 
 test('SearchDiscovery: computeFavoriteArtists pontua por playCount + Curtidas, limita a 8, aceita local_* válido e ignora Artista desconhecido', () => {
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    normalizeArtistLabel: (raw) => String(raw || '').replace(/Official$/i, '').trim(),
+  });
+  try {
   const now = 1_700_000_000_000;
   const history = [
     { id: '1', trackId: 'local_1', title: 'Lady of Bones', artist: 'Silence Tell Stories', duration: 300, thumbnailUrl: 'file:///a.jpg', playedAt: now - 1000, playCount: 5 },
     { id: '2', trackId: 'local_2', title: 'AUDIO-2026', artist: 'Artista desconhecido', duration: 10, thumbnailUrl: '', playedAt: now - 500, playCount: 20 },
-    { id: '3', trackId: 'yt_a', title: 'HEEL', artist: 'LeonThomasVEVO', duration: 236, thumbnailUrl: 'https://ex/lt.jpg', playedAt: now - 2000, playCount: 2 },
-    { id: '4', trackId: 'yt_b', title: 'Mutt', artist: 'LeonThomas', duration: 210, thumbnailUrl: 'https://ex/lt2.jpg', playedAt: now - 3000, playCount: 1 },
+    { id: '3', trackId: 'trk_a', title: 'HEEL', artist: 'LeonThomasOfficial', duration: 236, thumbnailUrl: 'https://ex/lt.jpg', playedAt: now - 2000, playCount: 2 },
+    { id: '4', trackId: 'trk_b', title: 'Mutt', artist: 'LeonThomas', duration: 210, thumbnailUrl: 'https://ex/lt2.jpg', playedAt: now - 3000, playCount: 1 },
     ...Array.from({ length: 8 }, (_, idx) => ({
       id: `extra_${idx}`,
-      trackId: `yt_extra_${idx}`,
+      trackId: `trk_extra_${idx}`,
       title: `Track ${idx}`,
       artist: `Extra Artist ${idx}`,
       duration: 200,
@@ -250,10 +257,10 @@ test('SearchDiscovery: computeFavoriteArtists pontua por playCount + Curtidas, l
   const favorites = [
     {
       playlistId: FAVORITES_PLAYLIST_ID,
-      id: 'yt_a',
-      trackId: 'yt_a',
+      id: 'trk_a',
+      trackId: 'trk_a',
       title: 'HEEL',
-      artist: 'LeonThomasVEVO',
+      artist: 'LeonThomasOfficial',
       duration: 236,
       thumbnailUrl: 'https://ex/lt.jpg',
       position: 0,
@@ -267,6 +274,9 @@ test('SearchDiscovery: computeFavoriteArtists pontua por playCount + Curtidas, l
   assert.strictEqual(artists.some((a) => a.name.toLowerCase().includes('desconhecido')), false);
   assert.strictEqual(artists[0].name, 'Silence Tell Stories');
   assert.strictEqual(artists[1].name, 'LeonThomas');
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
 });
 
 test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para local_*, deduplica/exclui recentes, respeita force/TTL/fallback e resolve avatares sem alucinação', async () => {
@@ -283,7 +293,7 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     artist,
     duration: 210,
     formattedDuration: '3:30',
-    thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    thumbnailUrl: `https://cdn.example.com/covers/${id}.jpg`,
   });
 
   registerMediaProvider({
@@ -328,15 +338,15 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     async searchArtists(query) {
       if (query === 'Silence Tell Stories') {
         return [
-          { id: 'UC_unrelated', name: 'Random Stories Channel', thumbnailUrl: 'https://lh3.googleusercontent.com/wrong' },
-          { id: 'UC_tribute', name: 'Silence Tell Stories Tribute', thumbnailUrl: 'https://lh3.googleusercontent.com/tribute' },
+          { id: 'UC_unrelated', name: 'Random Stories Channel', thumbnailUrl: 'https://cdn.example.com/avatars/wrong.jpg' },
+          { id: 'UC_tribute', name: 'Silence Tell Stories Tribute', thumbnailUrl: 'https://cdn.example.com/avatars/tribute.jpg' },
         ];
       }
       return [
         {
           id: `UC_${query}`,
           name: query,
-          thumbnailUrl: `https://lh3.googleusercontent.com/${encodeURIComponent(query)}`,
+          thumbnailUrl: `https://cdn.example.com/avatars/${encodeURIComponent(query)}.jpg`,
         },
       ];
     },
@@ -346,7 +356,7 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     const now = 1_700_000_000_000;
     const history = [
       { id: '1', trackId: 'local_fav', title: 'Lady of Bones', artist: 'Silence Tell Stories', duration: 300, thumbnailUrl: '', playedAt: now, playCount: 8 },
-      { id: '2', trackId: 'yt_seed1', title: 'HEEL', artist: 'Leon Thomas', duration: 236, thumbnailUrl: '', playedAt: now - 1000, playCount: 4 },
+      { id: '2', trackId: 'trk_seed1', title: 'HEEL', artist: 'Leon Thomas', duration: 236, thumbnailUrl: '', playedAt: now - 1000, playCount: 4 },
     ];
 
     const seeds = selectRecommendationSeeds(history, [], now);
@@ -355,7 +365,7 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
 
     const first = await fetchPersonalizedRecommendations(
       seeds,
-      new Set(['yt_seed1', 'local_fav', 'recent_excluded']),
+      new Set(['trk_seed1', 'local_fav', 'recent_excluded']),
       { nowMs: now }
     );
     assert.strictEqual(first.fromCache, false);
@@ -366,11 +376,11 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
       1,
       'Faixa repetida entre sementes deve ser deduplicada'
     );
-    assert.deepStrictEqual(relatedCalls, ['yt_seed1']);
+    assert.deepStrictEqual(relatedCalls, ['trk_seed1']);
     assert.deepStrictEqual(artistRadioCalls, ['Silence Tell Stories']);
 
     // Segunda chamada dentro do TTL usa cache SQLite sem bater na rede
-    const second = await fetchPersonalizedRecommendations(seeds, new Set(['yt_seed1']), {
+    const second = await fetchPersonalizedRecommendations(seeds, new Set(['trk_seed1']), {
       nowMs: now + 60_000,
     });
     assert.strictEqual(second.fromCache, true);
@@ -388,13 +398,13 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
 
     // force: true ignora TTL e aciona fallback getTrackRadio quando getRelatedTracks vem vazio
     returnEmptyRelated = true;
-    const forced = await fetchPersonalizedRecommendations(seeds, new Set(['yt_seed1', 'local_fav']), {
+    const forced = await fetchPersonalizedRecommendations(seeds, new Set(['trk_seed1', 'local_fav']), {
       force: true,
       nowMs: now + 120_000,
     });
     assert.strictEqual(forced.fromCache, false);
     assert.strictEqual(relatedCalls.length, 2);
-    assert.deepStrictEqual(trackRadioCalls, ['yt_seed1']);
+    assert.deepStrictEqual(trackRadioCalls, ['trk_seed1']);
     assert.ok(forced.tracks.some((t) => t.id.startsWith('tradio_')));
     returnEmptyRelated = false;
 
@@ -410,7 +420,7 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     // Resolução de avatares: aceita match legítimo e rejeita artista não relacionado / tributo
     assert.strictEqual(artistCandidateMatchesTarget('Random Stories Channel', 'Silence Tell Stories'), false);
     assert.strictEqual(artistCandidateMatchesTarget('Silence Tell Stories Tribute', 'Silence Tell Stories'), false);
-    assert.strictEqual(artistCandidateMatchesTarget('Leon Thomas - Topic', 'Leon Thomas'), true);
+    assert.strictEqual(artistCandidateMatchesTarget('Leon Thomas Official', 'Leon Thomas'), true);
 
     const enriched = await resolveFavoriteArtistAvatars(
       [
@@ -419,7 +429,7 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
       ],
       { nowMs: now }
     );
-    assert.ok(enriched[0].avatarUrl.includes('lh3.googleusercontent.com'));
+    assert.ok(enriched[0].avatarUrl.includes('cdn.example.com/avatars'));
     assert.strictEqual(enriched[0].channelId, 'UC_Leon Thomas');
     assert.strictEqual(enriched[1].avatarUrl, 'file:///local/fallback.jpg');
     assert.strictEqual(enriched[1].channelId, undefined);
@@ -505,7 +515,7 @@ test('SearchDiscoveryHome UI: oculta seções vazias no cold start e renderiza t
           artist: `Artist ${i}`,
           duration: 180,
           formattedDuration: '3:00',
-          thumbnailUrl: `https://i.ytimg.com/vi/rec_${i}/hqdefault.jpg`,
+          thumbnailUrl: `https://cdn.example.com/covers/rec_${i}.jpg`,
           isLocalDevice: false,
           playedAt: 1000 - i,
           playCount: 1,
@@ -525,7 +535,7 @@ test('SearchDiscoveryHome UI: oculta seções vazias no cold start e renderiza t
           artist: `Rec Artist ${i}`,
           duration: 200,
           formattedDuration: '3:20',
-          thumbnailUrl: `https://i.ytimg.com/vi/reco_${i}/hqdefault.jpg`,
+          thumbnailUrl: `https://cdn.example.com/covers/reco_${i}.jpg`,
         })),
         onRefreshRecommendations: () => {
           refreshed = true;
@@ -612,12 +622,12 @@ test('App integration: hidrata descoberta, não trava botão Atualizar em concor
         artist: `Reco Artist ${i}`,
         duration: 205,
         formattedDuration: '3:25',
-        thumbnailUrl: `https://i.ytimg.com/vi/app_rel_${refreshCallCount}_${i}/hqdefault.jpg`,
+        thumbnailUrl: `https://cdn.example.com/covers/app_rel_${refreshCallCount}_${i}.jpg`,
       }));
     },
     async searchArtists(query) {
       return [
-        { id: `UC_${query}`, name: query, thumbnailUrl: `https://lh3.googleusercontent.com/${encodeURIComponent(query)}` },
+        { id: `UC_${query}`, name: query, thumbnailUrl: `https://cdn.example.com/avatars/${encodeURIComponent(query)}.jpg` },
       ];
     },
     async getAudioStream(mediaId) {
@@ -626,7 +636,7 @@ test('App integration: hidrata descoberta, não trava botão Atualizar em concor
         title: `Stream ${mediaId}`,
         artist: 'Stream Artist',
         duration: 205,
-        thumbnailUrl: `https://i.ytimg.com/vi/${mediaId}/hqdefault.jpg`,
+        thumbnailUrl: `https://cdn.example.com/covers/${mediaId}.jpg`,
         mimeType: 'audio/mp4',
       };
     },
@@ -639,7 +649,7 @@ test('App integration: hidrata descoberta, não trava botão Atualizar em concor
       title: 'First Seed Song',
       artist: 'Seed Artist',
       duration: 210,
-      thumbnailUrl: 'https://i.ytimg.com/vi/seed_app_1/hqdefault.jpg',
+      thumbnailUrl: 'https://cdn.example.com/covers/seed_app_1.jpg',
     });
 
     await actAsync(async () => {
@@ -700,6 +710,48 @@ test('App integration: hidrata descoberta, não trava botão Atualizar em concor
         tree.unmount();
       });
     }
+    registerMediaProvider(prevProvider);
+  }
+});
+
+test('MediaProvider Core Fallbacks: reconcileStreamMetadata heals generic artist without provider hook and artistCandidateMatchesTarget discards synthetic labels', () => {
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    reconcileStreamMetadata: undefined,
+    normalizeArtistLabel: (raw) => (String(raw || '').trim() === 'Synthetic Label' ? '' : String(raw || '').trim()),
+  });
+
+  try {
+    // 1. Generic track artist heals from valid stream artist
+    const healed = reconcileStreamMetadata(
+      { title: 'Get Lucky', artist: 'Artista Desconhecido' },
+      { title: 'Get Lucky', artist: 'Daft Punk' }
+    );
+    assert.strictEqual(healed.artist, 'Daft Punk');
+    assert.strictEqual(healed.artistChanged, true);
+    assert.strictEqual(healed.titleChanged, false);
+
+    // 2. Valid track artist is preserved over stream artist
+    const preserved = reconcileStreamMetadata(
+      { title: 'Instant Crush', artist: 'Daft Punk' },
+      { title: 'Instant Crush (Live)', artist: 'Other Uploader' }
+    );
+    assert.strictEqual(preserved.artist, 'Daft Punk');
+    assert.strictEqual(preserved.artistChanged, false);
+
+    // 3. Empty track + empty stream resolves to placeholder with artistChanged=false
+    const placeholder = reconcileStreamMetadata(
+      { title: '', artist: '' },
+      { title: '', artist: '' }
+    );
+    assert.strictEqual(placeholder.artist, 'Artista Desconhecido');
+    assert.strictEqual(placeholder.artistChanged, false);
+    assert.strictEqual(placeholder.title, 'Faixa Desconhecida');
+
+    // 4. artistCandidateMatchesTarget does not fall back to raw label when provider strips synthetic label to empty
+    assert.strictEqual(artistCandidateMatchesTarget('Synthetic Label', 'Synthetic Label'), false);
+  } finally {
     registerMediaProvider(prevProvider);
   }
 });

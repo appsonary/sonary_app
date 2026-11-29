@@ -14,18 +14,25 @@ const {
   queryRequestsVideoVariant,
   upgradeYtmTrackThumbUrl,
 } = require('../parsers/searchParsers');
+require('../../services/providerBootstrap');
 const {
-  extractArtTrackArtistFromDescription,
-  extractPerformerFromVideoTitle,
   extractTrackMetadata,
   getTrackArtistCandidates,
   isGenericArtistName,
-  isOfficialArtTrackDescription,
-  pickPreferredTrackArtist,
-  pickPreferredTrackTitle,
-  resolveStreamArtist,
   splitArtistCollaborators,
 } = require('../../services/trackMetadata');
+const {
+  extractArtTrackArtistFromDescription,
+  extractPerformerFromVideoTitle,
+  isOfficialArtTrackDescription,
+  isProviderGenericArtistName,
+  isProviderVersionSuffix,
+  normalizeProviderArtistLabel,
+  pickPreferredTrackArtist,
+  pickPreferredTrackTitle,
+  reconcileProviderStreamMetadata,
+  resolveStreamArtist,
+} = require('../parsers/providerMetadata');
 const {
   parseAlbumBrowsePayload,
   parseArtistBrowsePayload,
@@ -34,7 +41,7 @@ const {
 } = require('../parsers/browseParsers');
 const { parsePlaylistPanelItems } = require('../parsers/radioParsers');
 const { extractDirectMediaId } = require('../use-cases/directLink');
-const { hasLetterboxArtwork } = require('../index');
+const { hasLetterboxArtwork, resolveFallbackArtworkUrl } = require('../index');
 
 test('Parsers: extractVideoId and extractDirectMediaId handle valid URLs and reject invalid input', () => {
   assert.strictEqual(extractVideoId('/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
@@ -1689,4 +1696,59 @@ test('Title Healing & Relative Video Relevance: pickPreferredTrackTitle cures Co
     'atv_bl',
     'Studio query with full ATV coverage must remain 100% Song-First'
   );
+});
+
+test('Provider Contract Helpers: resolveFallbackArtworkUrl, normalizeProviderArtistLabel, isProviderGenericArtistName, isProviderVersionSuffix and reconcileProviderStreamMetadata', () => {
+  // 1. resolveFallbackArtworkUrl
+  assert.strictEqual(
+    resolveFallbackArtworkUrl('dQw4w9WgXcQ'),
+    'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'
+  );
+  assert.strictEqual(resolveFallbackArtworkUrl('short_id'), null);
+  assert.strictEqual(resolveFallbackArtworkUrl('local_12345'), null);
+  assert.strictEqual(resolveFallbackArtworkUrl(''), null);
+  assert.strictEqual(resolveFallbackArtworkUrl(null), null);
+
+  // 2. isProviderGenericArtistName & normalizeProviderArtistLabel
+  assert.strictEqual(isProviderGenericArtistName('Release - Topic'), true);
+  assert.strictEqual(isProviderGenericArtistName('Various Artists - Topic'), true);
+  assert.strictEqual(isProviderGenericArtistName('Playboi Carti - Topic'), false);
+  assert.strictEqual(normalizeProviderArtistLabel('Release - Topic'), '');
+  assert.strictEqual(normalizeProviderArtistLabel('Playboi Carti - Topic'), 'Playboi Carti');
+  assert.strictEqual(normalizeProviderArtistLabel('AdeleVEVO'), 'Adele');
+  assert.strictEqual(normalizeProviderArtistLabel('Leon Thomas (VEVO)'), 'Leon Thomas');
+  assert.strictEqual(normalizeProviderArtistLabel('Leon Thomas [Topic]'), 'Leon Thomas');
+  assert.strictEqual(normalizeProviderArtistLabel('Topic'), 'Topic');
+
+  // 3. isProviderVersionSuffix
+  assert.strictEqual(isProviderVersionSuffix('A COLORS SHOW'), true);
+  assert.strictEqual(isProviderVersionSuffix('Tiny Desk Concert'), true);
+  assert.strictEqual(isProviderVersionSuffix('Live Lounge'), true);
+  assert.strictEqual(isProviderVersionSuffix('James Smith'), false);
+
+  // 4. reconcileProviderStreamMetadata
+  const coverReconciled = reconcileProviderStreamMetadata(
+    { title: 'Cry Me a River', artist: 'Justin Timberlake' },
+    {
+      title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+      artist: 'Jorja Smith',
+      rawAuthor: 'BBC Radio 1',
+      isOfficialArtTrack: false,
+    }
+  );
+  assert.strictEqual(coverReconciled.artist, 'Jorja Smith');
+  assert.strictEqual(coverReconciled.artistChanged, true);
+
+  const titleReconciled = reconcileProviderStreamMetadata(
+    { title: 'Blue Lights (part. Dosseh)', artist: 'Jorja Smith' },
+    {
+      title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+      artist: 'Jorja Smith',
+      rawAuthor: 'COLORS',
+      isOfficialArtTrack: false,
+    }
+  );
+  assert.strictEqual(titleReconciled.title, 'Blue Lights | A COLORS SHOW');
+  assert.strictEqual(titleReconciled.titleChanged, true);
+  assert.strictEqual(titleReconciled.artistChanged, false);
 });

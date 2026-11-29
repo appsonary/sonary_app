@@ -15,6 +15,7 @@ import {
   getRelatedTracks,
   getTrackRadio,
   isValidMusicTrack,
+  normalizeArtistLabel,
   searchArtists,
   TrackSummary,
 } from './api';
@@ -46,10 +47,14 @@ const GENERIC_ARTIST_REGEX =
 
 const TRIBUTE_OR_COVER_REGEX = /\b(?:tribute|tributo|cover|karaoke|instrumental)\b/;
 const ARTIST_HANDLE_SUFFIX_REGEX =
-  /\s*(?:[\(\[]\s*(?:official(?:\s+(?:channel|music|artist|audio|video))?|oficial|vevo|topic|music)\s*[\)\]]|-\s*topic|vevo|official(?:\s+(?:channel|music|artist|audio|video))?|oficial|music)$/i;
+  /\s*(?:[\(\[]\s*(?:official(?:\s+(?:channel|music|artist|audio|video))?|oficial|music)\s*[\)\]]|official(?:\s+(?:channel|music|artist|audio|video))?|oficial|music)$/i;
 
 function normalizeArtistForMatch(name: string): string {
-  return name
+  const trimmed = (name || '').trim();
+  if (!trimmed) return '';
+  const providerCleaned = normalizeArtistLabel(trimmed);
+  if (!providerCleaned) return '';
+  return providerCleaned
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[.,'"`’\-–—_/\\()[\]&+!?]/g, ' ')

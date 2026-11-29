@@ -543,7 +543,7 @@ test('Active track UI: NowPlayingModal Queue sheet highlights only the currently
     id: 'sw_current_1',
     url: 'https://example.com/sw1.mp4',
     title: 'Across the Stars',
-    artist: 'John Williams - Topic',
+    artist: 'John Williams',
     artwork: 'https://example.com/sw.jpg',
     duration: 330,
   };
@@ -551,7 +551,7 @@ test('Active track UI: NowPlayingModal Queue sheet highlights only the currently
     id: 'sw_next_2',
     url: 'https://example.com/sw2.mp4',
     title: 'Duel of the Fates',
-    artist: 'John Williams - Topic',
+    artist: 'John Williams',
     artwork: 'https://example.com/sw2.jpg',
     duration: 254,
   };
@@ -763,6 +763,73 @@ test('Search UI: Unified MaterialTextInput search design renders and filters acr
     dlSearchInput.props.onChangeText('NadaAqui');
   });
   assert.ok(getAllText(appTree.root).includes('Nenhuma faixa encontrada'));
+});
+
+test('QuickPicksSection: renders 3-dots menu button (MoreVertical) opening TrackContextSheet with full track actions', async () => {
+  const { QuickPicksSection } = require('../components/QuickPicksSection');
+  const calls = [];
+
+  const track = {
+    id: 'qp_menu_1',
+    title: 'Sailor Song',
+    artist: 'Gigi Perez',
+    duration: 212,
+    formattedDuration: '3:32',
+    thumbnailUrl: 'https://cdn.example.com/covers/sailor.jpg',
+  };
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(
+      React.createElement(QuickPicksSection, {
+        tracks: [track],
+        onSelectTrack: (t, idx) => calls.push(['select', t.id, idx]),
+        onAddToPlaylist: (t) => calls.push(['playlist', t.id]),
+        onDownloadTrack: (t) => calls.push(['download', t.id]),
+        onPlayNext: (t) => calls.push(['next', t.id]),
+        onAddToQueue: (t) => calls.push(['queue', t.id]),
+      })
+    );
+  });
+
+  // Deve usar o botão de 3 pontinhos ("Mais opções para ...") e não o botão direto de playlist
+  assert.strictEqual(
+    tree.root.findAllByProps({ accessibilityLabel: 'Adicionar Sailor Song à playlist' }).length,
+    0,
+    'QuickPicksSection must replace direct add-to-playlist button with 3-dots menu button'
+  );
+  const menuBtn = tree.root.findByProps({ accessibilityLabel: 'Mais opções para Sailor Song' });
+  assert.ok(menuBtn, 'QuickPicksSection must render 3-dots menu button');
+
+  // Abre o TrackContextSheet e aciona Tocar a seguir / Adicionar ao fim da fila / Adicionar à playlist / Salvar offline
+  const openAndTap = async (accessibilityLabel) => {
+    await actAsync(async () => {
+      menuBtn.props.onPress({ stopPropagation: () => {} });
+    });
+    const actionBtn = tree.root.findAll(
+      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === accessibilityLabel
+    )[0];
+    assert.ok(actionBtn, `TrackContextSheet must render "${accessibilityLabel}"`);
+    await actAsync(async () => {
+      actionBtn.props.onPress({ stopPropagation: () => {} });
+    });
+  };
+
+  await openAndTap('Tocar a seguir');
+  await openAndTap('Adicionar ao fim da fila');
+  await openAndTap('Adicionar à playlist');
+  await openAndTap('Salvar offline');
+
+  assert.deepStrictEqual(calls, [
+    ['next', 'qp_menu_1'],
+    ['queue', 'qp_menu_1'],
+    ['playlist', 'qp_menu_1'],
+    ['download', 'qp_menu_1'],
+  ]);
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
 });
 
 

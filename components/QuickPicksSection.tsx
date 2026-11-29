@@ -9,13 +9,14 @@ import {
   View,
 } from 'react-native';
 import {
-  ListPlus,
+  MoreVertical,
   Music2,
   Play,
 } from 'lucide-react-native';
 import { theme } from '../theme';
 import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { PlayingEqualizer } from './PlayingEqualizer';
+import { TrackContextSheet } from './TrackCard';
 
 export interface QuickPickItem {
   id: string;
@@ -32,8 +33,14 @@ export interface QuickPicksSectionProps {
   activeTrackId?: string;
   isPlaying?: boolean;
   downloadedTrackIds?: Set<string>;
+  downloadingTrackId?: string | null;
+  queuedDownloadIds?: Set<string>;
+  downloadProgress?: number;
   onSelectTrack: (track: QuickPickItem, index: number) => void;
   onAddToPlaylist?: (track: QuickPickItem) => void;
+  onDownloadTrack?: (track: QuickPickItem) => void;
+  onPlayNext?: (track: QuickPickItem) => void;
+  onAddToQueue?: (track: QuickPickItem) => void;
 }
 
 interface QuickPickRowProps {
@@ -42,7 +49,7 @@ interface QuickPickRowProps {
   isPlaying: boolean;
   isDownloaded: boolean;
   onSelect: () => void;
-  onAdd?: () => void;
+  onOpenMenu?: () => void;
 }
 
 const QuickPickRow: React.FC<QuickPickRowProps> = ({
@@ -51,7 +58,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
   isPlaying,
   isDownloaded,
   onSelect,
-  onAdd,
+  onOpenMenu,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
   const isWeb = Platform.OS === 'web';
@@ -118,20 +125,20 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         </Text>
       ) : null}
 
-      {/* Ação rápida com revelação progressiva sem layout shift */}
+      {/* Botão Menu Contextual (Mais Opções) sem layout shift */}
       <View style={[styles.actionContainer, { opacity: showAction ? 1 : 0 }]}>
-        {onAdd && (
+        {onOpenMenu && (
           <TouchableOpacity
-            style={styles.addBtn}
+            style={styles.menuBtn}
             onPress={(e) => {
               e.stopPropagation?.();
-              onAdd();
+              onOpenMenu();
             }}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             accessibilityRole="button"
-            accessibilityLabel={`Adicionar ${track.title} à playlist`}
+            accessibilityLabel={`Mais opções para ${track.title}`}
           >
-            <ListPlus color={theme.colors.textSecondary} size={18} />
+            <MoreVertical color={theme.colors.textSecondary} size={20} />
           </TouchableOpacity>
         )}
       </View>
@@ -144,10 +151,23 @@ export const QuickPicksSection: React.FC<QuickPicksSectionProps> = ({
   activeTrackId,
   isPlaying = false,
   downloadedTrackIds,
+  downloadingTrackId,
+  queuedDownloadIds,
+  downloadProgress = 0,
   onSelectTrack,
   onAddToPlaylist,
+  onDownloadTrack,
+  onPlayNext,
+  onAddToQueue,
 }) => {
+  const [menuSelection, setMenuSelection] = useState<{
+    track: QuickPickItem;
+    index: number;
+  } | null>(null);
+
   if (!tracks || tracks.length === 0) return null;
+
+  const hasMenu = Boolean(onAddToPlaylist || onDownloadTrack || onPlayNext || onAddToQueue);
 
   // Organiza em colunas de até 4 itens por coluna (grade horizontal de 4 linhas)
   const columns: QuickPickItem[][] = [];
@@ -183,13 +203,36 @@ export const QuickPicksSection: React.FC<QuickPicksSectionProps> = ({
                   isPlaying={isPlaying}
                   isDownloaded={Boolean(downloadedTrackIds?.has(track.id))}
                   onSelect={() => onSelectTrack(track, globalIdx)}
-                  onAdd={onAddToPlaylist ? () => onAddToPlaylist(track) : undefined}
+                  onOpenMenu={
+                    hasMenu ? () => setMenuSelection({ track, index: globalIdx }) : undefined
+                  }
                 />
               );
             })}
           </View>
         ))}
       </ScrollView>
+
+      {hasMenu && menuSelection && (
+        <TrackContextSheet
+          title={menuSelection.track.title}
+          artist={menuSelection.track.artist}
+          durationText={menuSelection.track.formattedDuration}
+          isOfflineList={false}
+          isDownloaded={Boolean(downloadedTrackIds?.has(menuSelection.track.id))}
+          isDownloading={downloadingTrackId === menuSelection.track.id}
+          isQueued={Boolean(queuedDownloadIds?.has(menuSelection.track.id))}
+          downloadProgress={downloadProgress}
+          onClose={() => setMenuSelection(null)}
+          onPress={() => onSelectTrack(menuSelection.track, menuSelection.index)}
+          onPlayNext={onPlayNext ? () => onPlayNext(menuSelection.track) : undefined}
+          onAddToQueue={onAddToQueue ? () => onAddToQueue(menuSelection.track) : undefined}
+          onAddToPlaylist={
+            onAddToPlaylist ? () => onAddToPlaylist(menuSelection.track) : undefined
+          }
+          onDownload={onDownloadTrack ? () => onDownloadTrack(menuSelection.track) : undefined}
+        />
+      )}
     </View>
   );
 };
@@ -301,7 +344,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  addBtn: {
+  menuBtn: {
     padding: 6,
   },
 });

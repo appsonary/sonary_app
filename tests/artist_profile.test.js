@@ -1243,7 +1243,7 @@ test('NowPlayingModal Artist Resolution Regression: resolves inverted "Dancing W
   }
 });
 
-test('Release - Topic Regression: App preserves valid track artist/artwork over streamInfo, self-heals legacy Release - Topic, and NowPlayingModal disables profile button for generic artist', async () => {
+test('Generic Artist Regression: App preserves valid track artist/artwork over streamInfo, self-heals generic artist, and NowPlayingModal disables profile button for generic artist', async () => {
   const NowPlayingModal = require('../components/NowPlayingModal').default;
   const originalSearchTracksPage = api.searchTracksPage;
   const originalGetAudioStream = api.getAudioStream;
@@ -1252,8 +1252,8 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
   const originalGetArtistProfile = api.getArtistProfile;
   const originalGetTrackLyrics = api.getTrackLyrics;
 
-  const ytmThumb = 'https://lh3.googleusercontent.com/carti-gta6.jpg';
-  const lowResThumb = 'https://i.ytimg.com/vi/VeXRNZNfnTk/hqdefault.jpg';
+  const highResThumb = 'https://cdn.example.com/covers/carti-gta6.jpg';
+  const lowResThumb = 'https://cdn.example.com/covers/VeXRNZNfnTk_low.jpg';
 
   api.getTrackRadio = async () => ({ seedId: 'VeXRNZNfnTk', title: 'Rádio', tracks: [] });
   api.getRelatedTracks = async () => [];
@@ -1265,8 +1265,8 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
     cachedAt: Date.now(),
   });
 
-  // Scenario 1: Track in search has valid artist ("Playboi Carti") & high-res YTM artwork,
-  // while getAudioStream returns "Release - Topic" & hqdefault.jpg -> App must preserve Playboi Carti + YTM artwork
+  // Scenario 1: Track in search has valid artist ("Playboi Carti") & high-res catalog artwork,
+  // while getAudioStream returns a generic artist & low-res artwork -> App must preserve Playboi Carti + catalog artwork
   api.searchTracksPage = async () => ({
     tracks: [
       {
@@ -1275,7 +1275,7 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
         artist: 'Playboi Carti',
         duration: 121,
         formattedDuration: '2:01',
-        thumbnailUrl: ytmThumb,
+        thumbnailUrl: highResThumb,
       },
     ],
     artists: [],
@@ -1284,7 +1284,7 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
   api.getAudioStream = async (videoId) => ({
     videoId,
     title: 'AHH YEA',
-    artist: 'Release - Topic',
+    artist: 'Artista Desconhecido',
     duration: 121,
     thumbnailUrl: lowResThumb,
     streamUrl: 'https://stream.example.com/VeXRNZNfnTk.m4a',
@@ -1317,20 +1317,20 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
     const activeQueueTrack = mockPlayer.queue[mockPlayer.activeTrackIndex];
     assert.ok(activeQueueTrack, 'TrackPlayer must have active track queued');
     assert.strictEqual(activeQueueTrack.artist, 'Playboi Carti');
-    assert.strictEqual(activeQueueTrack.artwork, ytmThumb);
+    assert.strictEqual(activeQueueTrack.artwork, highResThumb);
 
     const historyAfterPlay = await getPlaybackHistory(10);
     const savedEntry = historyAfterPlay.find((h) => h.trackId === 'VeXRNZNfnTk');
     assert.ok(savedEntry, 'Playback history must record played track');
     assert.strictEqual(savedEntry.artist, 'Playboi Carti');
 
-    // Scenario 2: Legacy track with "Release - Topic" self-heals when getAudioStream resolves "Playboi Carti"
+    // Scenario 2: Legacy track with generic artist self-heals when getAudioStream resolves "Playboi Carti"
     api.searchTracksPage = async () => ({
       tracks: [
         {
           id: 'VeXRNZNfnT2',
           title: 'AHH YEA',
-          artist: 'Release - Topic',
+          artist: 'Artista Desconhecido',
           duration: 121,
           formattedDuration: '2:01',
           thumbnailUrl: lowResThumb,
@@ -1371,7 +1371,7 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
       tree.unmount();
     });
 
-    // Scenario 3: NowPlayingModal worst-case legacy track ("Release - Topic") never calls getArtistProfile('Release')
+    // Scenario 3: NowPlayingModal worst-case legacy track with generic artist never calls getArtistProfile
     // and keeps the artist profile button disabled
     const profileCalls = [];
     const openedCalls = [];
@@ -1393,10 +1393,10 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
           visible: true,
           onClose: () => {},
           track: {
-            id: 'legacy_release_topic',
+            id: 'legacy_generic_artist',
             url: 'https://stream.example.com/legacy.m4a',
             title: 'AHH YEA',
-            artist: 'Release - Topic',
+            artist: 'Artista Desconhecido',
             duration: 121,
           },
           isPlaying: true,
@@ -1412,13 +1412,13 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
     assert.deepStrictEqual(
       profileCalls,
       [],
-      'NowPlayingModal must never call getArtistProfile for "Release - Topic"'
+      'NowPlayingModal must never call getArtistProfile for generic artist'
     );
 
     const artistBtn = modalTree.root.find(
       (n) =>
         n.type === 'TouchableOpacity' &&
-        n.props.accessibilityLabel === 'Ver perfil de Release - Topic'
+        n.props.accessibilityLabel === 'Ver perfil de Artista Desconhecido'
     );
     assert.strictEqual(artistBtn.props.disabled, true, 'Artist button must be disabled for generic artist');
     if (typeof artistBtn.props.onPress === 'function') {
@@ -1441,15 +1441,36 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
   }
 });
 
-test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin Timberlake to Jorja Smith via /player and syncs search list + TrackPlayer + NowPlayingModal profile', async () => {
+test('Stream Performer Reconciliation: App reconciles session cover from original author to Jorja Smith via provider stream metadata and syncs search list + TrackPlayer + NowPlayingModal profile', async () => {
   const originalSearchTracksPage = api.searchTracksPage;
   const originalGetAudioStream = api.getAudioStream;
   const originalGetTrackRadio = api.getTrackRadio;
   const originalGetRelatedTracks = api.getRelatedTracks;
   const originalGetArtistProfile = api.getArtistProfile;
   const originalGetTrackLyrics = api.getTrackLyrics;
+  const prevProvider = api.getMediaProvider();
 
   const profileRequests = [];
+
+  api.registerMediaProvider({
+    ...prevProvider,
+    reconcileStreamMetadata: (track, stream) => {
+      if (!stream.isOfficialArtTrack && stream.artist && stream.artist !== track.artist) {
+        return {
+          title: track.title || stream.title || 'Faixa Desconhecida',
+          artist: stream.artist,
+          artistChanged: true,
+          titleChanged: false,
+        };
+      }
+      return {
+        title: track.title || stream.title || 'Faixa Desconhecida',
+        artist: track.artist || stream.artist || 'Artista Desconhecido',
+        artistChanged: false,
+        titleChanged: false,
+      };
+    },
+  });
 
   try {
     api.searchTracksPage = async () => ({
@@ -1460,7 +1481,7 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
           artist: 'Justin Timberlake',
           duration: 218,
           formattedDuration: '3:38',
-          thumbnailUrl: 'https://i.ytimg.com/vi/-7s5pAQw9-g/hq720.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/cover_hd.jpg',
         },
       ],
       artists: [],
@@ -1468,12 +1489,12 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
     });
     api.getAudioStream = async () => ({
       videoId: '-7s5pAQw9-g',
-      title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+      title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in Acoustic Session',
       artist: 'Jorja Smith',
-      rawAuthor: 'BBC Radio 1',
+      rawAuthor: 'Radio Sessions',
       isOfficialArtTrack: false,
       duration: 217,
-      thumbnailUrl: 'https://i.ytimg.com/vi/-7s5pAQw9-g/hqdefault.jpg',
+      thumbnailUrl: 'https://cdn.example.com/covers/cover_std.jpg',
       streamUrl: 'https://cdn.example.com/jorja_cover.m4a',
       mimeType: 'audio/mp4',
       format: 'm4a',
@@ -1487,7 +1508,7 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
       return {
         name,
         channelId: 'UC_JorjaSmith',
-        avatarUrl: 'https://lh3.googleusercontent.com/jorja=w240-h240',
+        avatarUrl: 'https://cdn.example.com/avatars/jorja.jpg',
         topTracks: [],
         albums: [],
         singles: [],
@@ -1523,14 +1544,14 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
     assert.strictEqual(
       active.artist,
       'Jorja Smith',
-      'TrackPlayer must reconcile Content ID artist to real performer Jorja Smith'
+      'TrackPlayer must reconcile mismatched catalog artist to real performer Jorja Smith'
     );
 
     const renderedText = getAllText(root);
     assert.strictEqual(
       renderedText.includes('Justin Timberlake'),
       false,
-      'Search list card must sync from Content ID "Justin Timberlake" to "Jorja Smith"'
+      'Search list card must sync from catalog "Justin Timberlake" to "Jorja Smith"'
     );
     assert.ok(renderedText.includes('Jorja Smith'), 'Healed performer "Jorja Smith" must appear on screen');
 
@@ -1551,7 +1572,7 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
     assert.strictEqual(
       profileRequests.includes('Justin Timberlake'),
       false,
-      'NowPlayingModal must never fetch artist profile for Content ID author "Justin Timberlake"'
+      'NowPlayingModal must never fetch artist profile for mismatched author "Justin Timberlake"'
     );
 
     const openArtistBtn = root.find(
@@ -1570,6 +1591,7 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
       tree.unmount();
     });
   } finally {
+    api.registerMediaProvider(prevProvider);
     api.searchTracksPage = originalSearchTracksPage;
     api.getAudioStream = originalGetAudioStream;
     api.getTrackRadio = originalGetTrackRadio;
@@ -1579,7 +1601,7 @@ test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin 
   }
 });
 
-test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist picker and opens each real channel, while Henrique e Juliano opens directly', async () => {
+test('Multi-Artist Collab Picker: Kehlani e Studio Sessions shows artist picker sheet and opens each real channel, while Henrique e Juliano opens directly', async () => {
   const NowPlayingModal = require('../components/NowPlayingModal').default;
   const originalSearchTracksPage = api.searchTracksPage;
   const originalGetAudioStream = api.getAudioStream;
@@ -1602,7 +1624,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
               artists: [{ name: 'Henrique e Juliano', id: 'UC_hej_official' }],
               duration: 185,
               formattedDuration: '3:05',
-              thumbnailUrl: 'https://lh3.googleusercontent.com/hej=w544-h544',
+              thumbnailUrl: 'https://cdn.example.com/covers/hej.jpg',
             },
           ],
           artists: [],
@@ -1613,15 +1635,15 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
         tracks: [
           {
             id: 'folded_col1',
-            title: 'Folded - A COLORS SHOW',
-            artist: 'Kehlani e COLORS',
+            title: 'Folded - Live Session',
+            artist: 'Kehlani e Studio Sessions',
             artists: [
               { name: 'Kehlani', id: 'UCONwFIjhxe4MR2sY3Cv0adA' },
-              { name: 'COLORS', id: 'UCwCjP1efcw7BH7JvUgO788A' },
+              { name: 'Studio Sessions', id: 'UCwCjP1efcw7BH7JvUgO788A' },
             ],
             duration: 262,
             formattedDuration: '4:22',
-            thumbnailUrl: 'https://lh3.googleusercontent.com/folded=w544-h544',
+            thumbnailUrl: 'https://cdn.example.com/covers/folded.jpg',
           },
         ],
         artists: [],
@@ -1631,12 +1653,12 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
 
     api.getAudioStream = async (videoId) => ({
       videoId,
-      title: videoId === 'hej_track_1' ? 'Liberdade Provisória' : 'Folded - A COLORS SHOW',
-      artist: videoId === 'hej_track_1' ? 'Henrique e Juliano' : 'Kehlani e COLORS',
-      rawAuthor: videoId === 'hej_track_1' ? 'Henrique e Juliano - Topic' : 'Kehlani - Topic',
+      title: videoId === 'hej_track_1' ? 'Liberdade Provisória' : 'Folded - Live Session',
+      artist: videoId === 'hej_track_1' ? 'Henrique e Juliano' : 'Kehlani e Studio Sessions',
+      rawAuthor: videoId === 'hej_track_1' ? 'Henrique e Juliano' : 'Kehlani',
       isOfficialArtTrack: true,
       duration: 262,
-      thumbnailUrl: 'https://i.ytimg.com/vi/folded_col1/hqdefault.jpg',
+      thumbnailUrl: 'https://cdn.example.com/covers/folded_std.jpg',
       streamUrl: `https://cdn.example.com/${videoId}.m4a`,
       mimeType: 'audio/mp4',
       format: 'm4a',
@@ -1651,7 +1673,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
         channelId ||
         (name === 'Kehlani'
           ? 'UCONwFIjhxe4MR2sY3Cv0adA'
-          : name === 'COLORS'
+          : name === 'Studio Sessions'
             ? 'UCwCjP1efcw7BH7JvUgO788A'
             : name === 'Henrique e Juliano'
               ? 'UC_hej_official'
@@ -1659,7 +1681,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
       return {
         name,
         channelId: resolvedId,
-        avatarUrl: `https://lh3.googleusercontent.com/${name.replace(/\W+/g, '')}=w240-h240`,
+        avatarUrl: `https://cdn.example.com/avatars/${name.replace(/\W+/g, '')}.jpg`,
         topTracks: [],
         albums: [],
         singles: [],
@@ -1672,22 +1694,22 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
     });
     const root = tree.root;
 
-    // 1. Search and play "Folded - A COLORS SHOW" (Kehlani e COLORS)
+    // 1. Search and play "Folded - Live Session" (Kehlani e Studio Sessions)
     const input = findInputByPlaceholder(root, 'Buscar faixas');
     await actAsync(async () => {
-      input.props.onChangeText('a colors show');
+      input.props.onChangeText('folded live session');
     });
     await actAsync(async () => {
       findSearchActionButton(root).props.onPress();
     });
     const trackBtn = root.findAll(
-      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Folded - A COLORS SHOW')
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Folded - Live Session')
     )[0];
     await actAsync(async () => {
       trackBtn.props.onPress();
     });
 
-    // Expand NowPlayingModal -> preloads primary artist Kehlani with exact channelId (never "Folded" or "Kehlani e COLORS")
+    // Expand NowPlayingModal -> preloads primary artist Kehlani with exact channelId (never "Folded" or "Kehlani e Studio Sessions")
     const miniExpand = root.find(
       (n) =>
         n.type === 'TouchableOpacity' &&
@@ -1702,16 +1724,16 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
       `Must preload Kehlani using exact channelId (calls: ${JSON.stringify(profileCalls)})`
     );
     assert.strictEqual(
-      profileCalls.some((c) => c.name === 'Folded' || c.name === 'Kehlani e COLORS'),
+      profileCalls.some((c) => c.name === 'Folded' || c.name === 'Kehlani e Studio Sessions'),
       false,
-      'Must NEVER look up fake artist "Folded" or "Kehlani e COLORS"'
+      'Must NEVER look up fake artist "Folded" or "Kehlani e Studio Sessions"'
     );
 
-    // 2. Tap artist name in NowPlayingModal -> opens Spotify-style artist picker sheet
+    // 2. Tap artist name in NowPlayingModal -> opens artist picker sheet
     const artistHeaderBtn = root.find(
       (n) =>
         n.type === 'TouchableOpacity' &&
-        n.props.accessibilityLabel === 'Ver perfil de Kehlani e COLORS'
+        n.props.accessibilityLabel === 'Ver perfil de Kehlani e Studio Sessions'
     );
     await actAsync(async () => {
       artistHeaderBtn.props.onPress();
@@ -1719,7 +1741,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
     const pickerSheet = root.findByProps({ testID: 'artist-picker-sheet' });
     assert.ok(pickerSheet, 'Multi-artist collab must open artist picker sheet');
     assert.ok(getAllText(pickerSheet).includes('Kehlani'));
-    assert.ok(getAllText(pickerSheet).includes('COLORS'));
+    assert.ok(getAllText(pickerSheet).includes('Studio Sessions'));
     const dismissPanWhilePickerOpen = root.findByProps({ testID: 'player-dismiss-pan' });
     assert.strictEqual(
       dismissPanWhilePickerOpen.props.enabled,
@@ -1727,23 +1749,27 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
       'Background player dismiss gesture must be disabled while artist picker sheet is open'
     );
 
-    // 3. Choose COLORS -> opens COLORS official profile with exact channelId
-    const colorsOption = root.find(
-      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir perfil de COLORS'
+    // 3. Choose Studio Sessions -> opens Studio Sessions official profile with exact channelId
+    const studioOption = root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Abrir perfil de Studio Sessions'
     );
     await actAsync(async () => {
-      colorsOption.props.onPress();
+      studioOption.props.onPress();
     });
     assert.strictEqual(
       root.findAllByProps({ testID: 'artist-picker-sheet' }).length,
       0,
       'Picker sheet must close after selecting an artist'
     );
-    const colorsModal = root.findByProps({ testID: 'artist-profile-modal' });
-    assert.ok(getAllText(colorsModal).includes('COLORS'));
+    const studioModal = root.findByProps({ testID: 'artist-profile-modal' });
+    assert.ok(getAllText(studioModal).includes('Studio Sessions'));
     assert.ok(
-      profileCalls.some((c) => c.name === 'COLORS' && c.channelId === 'UCwCjP1efcw7BH7JvUgO788A'),
-      'Selecting COLORS from picker must fetch COLORS official channelId'
+      profileCalls.some(
+        (c) => c.name === 'Studio Sessions' && c.channelId === 'UCwCjP1efcw7BH7JvUgO788A'
+      ),
+      'Selecting Studio Sessions from picker must fetch Studio Sessions official channelId'
     );
 
     await actAsync(async () => {
@@ -1796,13 +1822,13 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
       duoModalTree.unmount();
     });
 
-    // 5. Legacy saved collab without trackArtists still falls back to Spotify-style picker when full string fails to match a single artist
+    // 5. Legacy saved collab without trackArtists still falls back to artist picker sheet when full string fails to match a single artist
     api.getArtistProfile = async (name) => {
-      if (name === 'Kehlani e COLORS') {
+      if (name === 'Kehlani e Studio Sessions') {
         return {
           name: 'Kehlani',
           channelId: 'UCONwFIjhxe4MR2sY3Cv0adA',
-          avatarUrl: 'https://lh3.googleusercontent.com/kehlani=w240-h240',
+          avatarUrl: 'https://cdn.example.com/avatars/kehlani.jpg',
           topTracks: [],
           albums: [],
           singles: [],
@@ -1824,10 +1850,10 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
           visible: true,
           onClose: () => {},
           track: {
-            id: 'legacy_colors_1',
+            id: 'legacy_session_1',
             url: 'https://cdn.example.com/folded.m4a',
-            title: 'Folded - A COLORS SHOW',
-            artist: 'Kehlani e COLORS',
+            title: 'Folded - Live Session',
+            artist: 'Kehlani e Studio Sessions',
             duration: 262,
           },
           isPlaying: true,
@@ -1842,7 +1868,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
     const legacyArtistBtn = legacyModalTree.root.find(
       (n) =>
         n.type === 'TouchableOpacity' &&
-        n.props.accessibilityLabel === 'Ver perfil de Kehlani e COLORS'
+        n.props.accessibilityLabel === 'Ver perfil de Kehlani e Studio Sessions'
     );
     await actAsync(async () => {
       legacyArtistBtn.props.onPress();
@@ -1850,7 +1876,7 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
     const legacyPicker = legacyModalTree.root.findByProps({ testID: 'artist-picker-sheet' });
     assert.ok(legacyPicker, 'Legacy collab track without trackArtists must still open artist picker');
     assert.ok(getAllText(legacyPicker).includes('Kehlani'));
-    assert.ok(getAllText(legacyPicker).includes('COLORS'));
+    assert.ok(getAllText(legacyPicker).includes('Studio Sessions'));
 
     await actAsync(async () => {
       legacyModalTree.unmount();
@@ -1865,13 +1891,35 @@ test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist pi
   }
 });
 
-test('App Integration: playing a video with Content ID masked title heals TrackPlayer and search result card via /player', async () => {
+test('App Integration: playing a track with masked catalog title heals TrackPlayer and search result card via stream reconciliation', async () => {
   const originalSearchTracksPage = api.searchTracksPage;
   const originalGetAudioStream = api.getAudioStream;
   const originalGetTrackRadio = api.getTrackRadio;
   const originalGetRelatedTracks = api.getRelatedTracks;
   const originalGetArtistProfile = api.getArtistProfile;
   const originalGetTrackLyrics = api.getTrackLyrics;
+  const prevProvider = api.getMediaProvider();
+
+  api.registerMediaProvider({
+    ...prevProvider,
+    reconcileStreamMetadata: (track, stream) => {
+      if (!stream.isOfficialArtTrack && stream.title && stream.title.includes(' - ')) {
+        const healedTitle = stream.title.split(' - ').slice(1).join(' - ').trim();
+        return {
+          title: healedTitle,
+          artist: track.artist || stream.artist || 'Artista Desconhecido',
+          artistChanged: false,
+          titleChanged: healedTitle !== track.title,
+        };
+      }
+      return {
+        title: track.title || stream.title || 'Faixa Desconhecida',
+        artist: track.artist || stream.artist || 'Artista Desconhecido',
+        artistChanged: false,
+        titleChanged: false,
+      };
+    },
+  });
 
   try {
     api.getTrackRadio = async () => ({ tracks: [], continuationToken: null });
@@ -1894,7 +1942,7 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
           artists: [{ name: 'Jorja Smith', id: 'UC2jJdNE6vzv_lv18QOfjUyQ' }],
           duration: 219,
           formattedDuration: '3:39',
-          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/blue_lights_session.jpg',
         },
       ],
       artists: [],
@@ -1902,13 +1950,13 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
     });
     api.getAudioStream = async (videoId) => ({
       videoId,
-      title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+      title: 'Jorja Smith - Blue Lights | Acoustic Session',
       artist: 'Jorja Smith',
-      rawAuthor: 'COLORS',
+      rawAuthor: 'Studio Sessions',
       isOfficialArtTrack: false,
       duration: 219,
-      thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
-      streamUrl: 'https://cdn.example.com/colors_blue_lights.m4a',
+      thumbnailUrl: 'https://cdn.example.com/covers/blue_lights_session.jpg',
+      streamUrl: 'https://cdn.example.com/session_blue_lights.m4a',
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -1922,7 +1970,7 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
 
     const input = findInputByPlaceholder(root, 'Buscar faixas');
     await actAsync(async () => {
-      input.props.onChangeText('Jorja Smith - Blue Lights | A COLORS SHOW');
+      input.props.onChangeText('Jorja Smith - Blue Lights | Acoustic Session');
     });
     await actAsync(async () => {
       findSearchActionButton(root).props.onPress();
@@ -1941,31 +1989,31 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
 
     const allTexts = getAllText(root);
     assert.ok(
-      allTexts.includes('Blue Lights | A COLORS SHOW'),
-      'Search card and player UI must heal masked title to "Blue Lights | A COLORS SHOW"'
+      allTexts.includes('Blue Lights | Acoustic Session'),
+      'Search card and player UI must heal masked title to "Blue Lights | Acoustic Session"'
     );
     assert.strictEqual(
       allTexts.includes('Blue Lights (part. Dosseh)'),
       false,
-      'Masked Content ID title must no longer appear in searchResults or player UI'
+      'Masked catalog title must no longer appear in searchResults or player UI'
     );
     const activeTrack = await mockPlayer.getActiveTrack();
     assert.strictEqual(
       activeTrack?.title,
-      'Blue Lights | A COLORS SHOW',
+      'Blue Lights | Acoustic Session',
       'TrackPlayer active track must store the healed title'
     );
 
-    // 2. Auto-enqueued radio track with Content ID masked title must also heal in TrackPlayer queue
+    // 2. Auto-enqueued radio track with masked catalog title must also heal in TrackPlayer queue
     api.getTrackRadio = async () => ({
       tracks: [
         {
-          id: 'queued_colors_1',
+          id: 'queued_session_1',
           title: 'Blue Lights (part. Dosseh)',
           artist: 'Jorja Smith',
           duration: 219,
           formattedDuration: '3:39',
-          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+          thumbnailUrl: 'https://cdn.example.com/covers/blue_lights_session.jpg',
         },
       ],
       continuationToken: null,
@@ -1985,16 +2033,16 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
       continuationToken: null,
     });
     api.getAudioStream = async (videoId) => {
-      if (videoId === 'queued_colors_1') {
+      if (videoId === 'queued_session_1') {
         return {
           videoId,
-          title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+          title: 'Jorja Smith - Blue Lights | Acoustic Session',
           artist: 'Jorja Smith',
-          rawAuthor: 'COLORS',
+          rawAuthor: 'Studio Sessions',
           isOfficialArtTrack: false,
           duration: 219,
-          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
-          streamUrl: 'https://cdn.example.com/colors_queued.m4a',
+          thumbnailUrl: 'https://cdn.example.com/covers/blue_lights_session.jpg',
+          streamUrl: 'https://cdn.example.com/session_queued.m4a',
           mimeType: 'audio/mp4',
           format: 'm4a',
           bitrate: 128000,
@@ -2004,7 +2052,7 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
         videoId,
         title: 'On My Mind',
         artist: 'Jorja Smith',
-        rawAuthor: 'Jorja Smith - Topic',
+        rawAuthor: 'Jorja Smith',
         isOfficialArtTrack: true,
         duration: 182,
         thumbnailUrl: 'https://example.com/omm.jpg',
@@ -2031,18 +2079,23 @@ test('App Integration: playing a video with Content ID masked title heals TrackP
       seedBtn.props.onPress();
     });
 
-    const queuedTrack = mockPlayer.queue.find((t) => t.id === 'queued_colors_1');
+    let queuedTrack = mockPlayer.queue.find((t) => t.id === 'queued_session_1');
+    for (let attempt = 0; attempt < 20 && !queuedTrack; attempt += 1) {
+      await actAsync(async () => {});
+      queuedTrack = mockPlayer.queue.find((t) => t.id === 'queued_session_1');
+    }
     assert.ok(queuedTrack, 'Auto-enqueued radio track must be present in TrackPlayer queue');
     assert.strictEqual(
       queuedTrack.title,
-      'Blue Lights | A COLORS SHOW',
-      'enqueueTrack must also heal Content ID masked titles via pickPreferredTrackTitle'
+      'Blue Lights | Acoustic Session',
+      'enqueueTrack must also heal masked catalog titles via reconcileStreamMetadata'
     );
 
     await actAsync(async () => {
       tree.unmount();
     });
   } finally {
+    api.registerMediaProvider(prevProvider);
     api.searchTracksPage = originalSearchTracksPage;
     api.getAudioStream = originalGetAudioStream;
     api.getTrackRadio = originalGetTrackRadio;

@@ -74,6 +74,7 @@ import {
   getTrackLyrics,
   hasLetterboxArtwork,
   LyricLine,
+  normalizeArtistLabel,
   TrackArtistCredit,
   TrackLyricsPayload,
   TrackSummary,
@@ -2531,10 +2532,7 @@ export default function NowPlayingModal({
         }
 
         let fallbackNonVerified: { name: string; profile: ArtistProfile } | null = null;
-        const rawCleaned = (track?.artist || '')
-          .replace(/\s*-\s*Topic$/i, '')
-          .replace(/VEVO$/i, '')
-          .trim();
+        const rawCleaned = normalizeArtistLabel(track?.artist);
 
         for (let i = 1; i < artistCandidates.length; i += 1) {
           const candName = artistCandidates[i];
@@ -4057,7 +4055,7 @@ export default function NowPlayingModal({
                 </Animated.View>
               )}
 
-              {/* Bottom Sheet Seletor de Artistas (colaborações com 2+ artistas, estilo Spotify) */}
+              {/* Bottom Sheet Seletor de Artistas (colaborações com 2+ artistas) */}
               {isArtistPickerVisible && selectableArtists.length >= 2 && (
                 <Animated.View
                   style={[styles.modalSheetOverlay, { opacity: artistPickerBackdropOpacity }]}

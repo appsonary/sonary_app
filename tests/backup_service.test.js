@@ -888,10 +888,18 @@ test('Backup offline artwork & queue resilience: preserves HTTP cover URLs, disc
     localUri: 'file:///data/user/0/com.sonarypro/files/tracks/trk_in_pl_1.m4a',
     downloadedAt: Date.now(),
   });
-  // YouTube 11-char ID not in any playlist/history -> must fall back to i.ytimg.com
+  const { getMediaProvider, registerMediaProvider } = require('../services/api');
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    resolveFallbackArtworkUrl: (id) =>
+      /^[a-zA-Z0-9_-]{11}$/.test(id) ? `https://cdn.example.com/fallback/${id}.jpg` : null,
+  });
+  try {
+  // 11-char media ID not in any playlist/history -> must fall back via MediaProvider.resolveFallbackArtworkUrl
   await saveDownloadedTrack({
     id: 'dQw4w9WgXcQ',
-    title: 'YT Fallback Track',
+    title: 'Fallback Cover Track',
     artist: 'Artist B',
     duration: 213,
     thumbnailUrl: 'file:///data/user/0/com.sonarypro/files/thumbnails/dQw4w9WgXcQ.jpg',
@@ -901,16 +909,16 @@ test('Backup offline artwork & queue resilience: preserves HTTP cover URLs, disc
 
   const payload = await buildBackupPayload();
   const refInPl = payload.data.offlineTrackRefs.find((r) => r.id === 'trk_in_pl_1');
-  const refYt = payload.data.offlineTrackRefs.find((r) => r.id === 'dQw4w9WgXcQ');
+  const refFallback = payload.data.offlineTrackRefs.find((r) => r.id === 'dQw4w9WgXcQ');
   assert.strictEqual(
     refInPl.thumbnailUrl,
     'https://img.example.com/in-playlist.jpg',
     'Export must recover HTTP thumbnail from playlist/history instead of dropping file:// to empty'
   );
   assert.strictEqual(
-    refYt.thumbnailUrl,
-    'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
-    'Export must fall back to YouTube hqdefault thumbnail for 11-char video IDs'
+    refFallback.thumbnailUrl,
+    'https://cdn.example.com/fallback/dQw4w9WgXcQ.jpg',
+    'Export must fall back to provider artwork URL for media IDs without HTTP thumbnail'
   );
 
   // 2. Preview discounts tracks already queued as pending/downloading & legacy backup recovers artwork on restore
@@ -968,12 +976,15 @@ test('Backup offline artwork & queue resilience: preserves HTTP cover URLs, disc
   assert.ok(queuedLegacy);
   assert.strictEqual(
     queuedLegacy.track.thumbnailUrl,
-    'https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg',
-    'Restore must recover YouTube HTTP thumbnail for legacy backups with empty thumbnailUrl'
+    'https://cdn.example.com/fallback/abcDEF12345.jpg',
+    'Restore must recover provider HTTP thumbnail for legacy backups with empty thumbnailUrl'
   );
 
   if (releaseResolver) releaseResolver();
   await cancelAllDownloads();
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
 
   // 3. DownloadQueueModal renders "Tentar novamente (2)" and triggers retryAllFailedDownloads
   let retryAllClicks = 0;

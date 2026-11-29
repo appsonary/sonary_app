@@ -356,12 +356,12 @@ test('LocalMedia: exclusão física só remove registro do SQLite se confirmada 
 
 test('Backup: NUNCA permite exportar ou importar músicas locais do dispositivo (local_*)', async () => {
   await saveDownloadedTrack({
-    id: 'ytTrack0001',
+    id: 'cloudTrack0001',
     title: 'Faixa Sonary',
     artist: 'Artista Nuvem',
     duration: 200,
-    thumbnailUrl: 'https://i.ytimg.com/vi/ytTrack0001/hqdefault.jpg',
-    localUri: 'file:///docs/tracks/ytTrack0001.m4a',
+    thumbnailUrl: 'https://cdn.example.com/covers/cloudTrack0001.jpg',
+    localUri: 'file:///docs/tracks/cloudTrack0001.m4a',
     downloadedAt: Date.now(),
   });
   await syncLocalDeviceTracks([
@@ -384,11 +384,11 @@ test('Backup: NUNCA permite exportar ou importar músicas locais do dispositivo 
 
   const pl = await createPlaylist('Mista');
   await addTrackToPlaylist(pl.id, {
-    id: 'ytTrack0001',
+    id: 'cloudTrack0001',
     title: 'Faixa Sonary',
     artist: 'Artista Nuvem',
     duration: 200,
-    thumbnailUrl: 'https://i.ytimg.com/vi/ytTrack0001/hqdefault.jpg',
+    thumbnailUrl: 'https://cdn.example.com/covers/cloudTrack0001.jpg',
   });
   await addTrackToPlaylist(pl.id, {
     id: 'local_999',
@@ -409,7 +409,7 @@ test('Backup: NUNCA permite exportar ou importar músicas locais do dispositivo 
   const backup = await buildBackupPayload();
   const exportedPl = backup.data.playlists.find((p) => p.id === pl.id);
   assert.strictEqual(exportedPl.tracks.length, 1);
-  assert.strictEqual(exportedPl.tracks[0].trackId, 'ytTrack0001');
+  assert.strictEqual(exportedPl.tracks[0].trackId, 'cloudTrack0001');
   assert.strictEqual(
     backup.data.offlineTrackRefs.some((o) => o.id.startsWith('local_')),
     false
@@ -422,7 +422,7 @@ test('Backup: NUNCA permite exportar ou importar músicas locais do dispositivo 
   // 2. Exportação de playlist individual
   const plExport = await buildPlaylistExportPayload(pl.id);
   assert.strictEqual(plExport.playlist.tracks.length, 1);
-  assert.strictEqual(plExport.playlist.tracks[0].trackId, 'ytTrack0001');
+  assert.strictEqual(plExport.playlist.tracks[0].trackId, 'cloudTrack0001');
 
   // 3. Validação de importação rejeita qualquer local_* injetado manualmente no JSON
   const injectedBackup = JSON.stringify({
@@ -1079,33 +1079,40 @@ test('LyricsViewer: exibe aviso claro para músicas locais sem botão de expandi
   });
 });
 
-test('DownloadsSection: aplica crop anti-letterbox (scale 1.35) apenas em baixadas do Sonary com capa 4:3 ou hqdefault, nunca em arquivos locais', async () => {
+test('DownloadsSection: aplica crop anti-letterbox (scale 1.35) apenas em baixadas do Sonary com capa 4:3 ou letterbox do provedor, nunca em arquivos locais', async () => {
+  const { getMediaProvider, registerMediaProvider } = require('../services/api');
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    hasLetterboxArtwork: (uri) => Boolean(uri && /letterbox\.jpg$/i.test(uri)),
+  });
+  try {
   const downloadedTracks = [
     {
-      id: 'yt_local_thumb',
+      id: 'dl_local_thumb',
       title: 'Baixada Capa 4x3',
       artist: 'Artista A',
       duration: 200,
-      thumbnailUrl: 'file:///mock/documents/thumbnails/yt_local_thumb.jpg',
-      localUri: 'file:///mock/documents/tracks/yt_local_thumb.m4a',
+      thumbnailUrl: 'file:///mock/documents/thumbnails/dl_local_thumb.jpg',
+      localUri: 'file:///mock/documents/tracks/dl_local_thumb.m4a',
       downloadedAt: 3000,
     },
     {
-      id: 'yt_square_thumb',
+      id: 'dl_square_thumb',
       title: 'Baixada Capa Quadrada',
       artist: 'Artista B',
       duration: 210,
-      thumbnailUrl: 'file:///mock/documents/thumbnails/yt_square_thumb.jpg',
-      localUri: 'file:///mock/documents/tracks/yt_square_thumb.m4a',
+      thumbnailUrl: 'file:///mock/documents/thumbnails/dl_square_thumb.jpg',
+      localUri: 'file:///mock/documents/tracks/dl_square_thumb.m4a',
       downloadedAt: 2000,
     },
     {
-      id: 'yt_remote_hq',
-      title: 'Baixada URL hqdefault',
+      id: 'dl_remote_letterbox',
+      title: 'Baixada URL Letterbox',
       artist: 'Artista C',
       duration: 190,
-      thumbnailUrl: 'https://i.ytimg.com/vi/yt_remote_hq/hqdefault.jpg',
-      localUri: 'file:///mock/documents/tracks/yt_remote_hq.m4a',
+      thumbnailUrl: 'https://cdn.example.com/covers/dl_remote_letterbox.jpg',
+      localUri: 'file:///mock/documents/tracks/dl_remote_letterbox.m4a',
       downloadedAt: 1500,
     },
   ];
@@ -1182,30 +1189,30 @@ test('DownloadsSection: aplica crop anti-letterbox (scale 1.35) apenas em baixad
   const findImgByUri = (uri) =>
     renderer.root.findAllByType('Image').find((img) => img.props.source?.uri === uri);
 
-  // 1. Baixada com URL remota hqdefault já recebe crop imediatamente
+  // 1. Baixada com URL remota letterbox já recebe crop imediatamente
   assert.strictEqual(
-    hasScale135(findImgByUri('https://i.ytimg.com/vi/yt_remote_hq/hqdefault.jpg')),
+    hasScale135(findImgByUri('https://cdn.example.com/covers/dl_remote_letterbox.jpg')),
     true
   );
 
   // 2. Baixada com capa local 4:3 (480x360) ativa crop no onLoad
-  const img4x3 = findImgByUri('file:///mock/documents/thumbnails/yt_local_thumb.jpg');
+  const img4x3 = findImgByUri('file:///mock/documents/thumbnails/dl_local_thumb.jpg');
   assert.strictEqual(hasScale135(img4x3), false);
   await TestRenderer.act(async () => {
     img4x3.props.onLoad({ nativeEvent: { source: { width: 480, height: 360 } } });
   });
   assert.strictEqual(
-    hasScale135(findImgByUri('file:///mock/documents/thumbnails/yt_local_thumb.jpg')),
+    hasScale135(findImgByUri('file:///mock/documents/thumbnails/dl_local_thumb.jpg')),
     true
   );
 
   // 3. Baixada com capa local quadrada (544x544) não sofre zoom
-  const imgSquare = findImgByUri('file:///mock/documents/thumbnails/yt_square_thumb.jpg');
+  const imgSquare = findImgByUri('file:///mock/documents/thumbnails/dl_square_thumb.jpg');
   await TestRenderer.act(async () => {
     imgSquare.props.onLoad({ nativeEvent: { source: { width: 544, height: 544 } } });
   });
   assert.strictEqual(
-    hasScale135(findImgByUri('file:///mock/documents/thumbnails/yt_square_thumb.jpg')),
+    hasScale135(findImgByUri('file:///mock/documents/thumbnails/dl_square_thumb.jpg')),
     false
   );
 
@@ -1217,4 +1224,7 @@ test('DownloadsSection: aplica crop anti-letterbox (scale 1.35) apenas em baixad
   await TestRenderer.act(async () => {
     renderer.unmount();
   });
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
 });

@@ -31,7 +31,7 @@ export interface ToastBannerProps {
 }
 
 /**
- * Faixa inferior full-width estilo Spotify/YouTube para feedback de sucesso, erro e info.
+ * Faixa inferior full-width para feedback de sucesso, erro e info.
  * Sobe suavemente na borda inferior (empurrando o menu/mini player na tela principal via `onHeightChange`)
  * e também funciona de forma consistente no rodapé de modais fullscreen.
  */

@@ -282,11 +282,11 @@ test('Flow 2: "Salvar offline" downloads track into Baixadas tab, preserves down
     });
 
     // Open 3-dots menu on first search result and tap "Salvar offline"
-    const moreBtn = root.find(
+    const moreBtn = root.findAll(
       (n) =>
         n.type === 'TouchableOpacity' &&
         n.props.accessibilityLabel === 'Mais opções para Save Me Offline'
-    );
+    )[0];
     await actAsync(async () => {
       moreBtn.props.onPress({ stopPropagation: () => {} });
     });
@@ -332,11 +332,11 @@ test('Flow 2: "Salvar offline" downloads track into Baixadas tab, preserves down
       '#2BA640'
     );
 
-    const failMoreBtn = root.find(
+    const failMoreBtn = root.findAll(
       (n) =>
         n.type === 'TouchableOpacity' &&
         n.props.accessibilityLabel === 'Mais opções para Broken Stream Track'
-    );
+    )[0];
     await actAsync(async () => {
       failMoreBtn.props.onPress({ stopPropagation: () => {} });
     });
@@ -455,11 +455,11 @@ test('Flow 2: Queuing multiple tracks shows pending state and opens DownloadQueu
     });
 
     const queueTrack = async (title) => {
-      const moreBtn = root.find(
+      const moreBtn = root.findAll(
         (n) =>
           n.type === 'TouchableOpacity' &&
           n.props.accessibilityLabel === `Mais opções para ${title}`
-      );
+      )[0];
       await actAsync(async () => {
         moreBtn.props.onPress({ stopPropagation: () => {} });
       });
@@ -481,11 +481,11 @@ test('Flow 2: Queuing multiple tracks shows pending state and opens DownloadQueu
     assert.ok(pendingBadge, 'Pending track in search results must show "Na fila" badge');
 
     // Open 3-dots menu on actively downloading track ('First Queued Song') and verify "Baixando..." state
-    const firstMoreBtn = root.find(
+    const firstMoreBtn = root.findAll(
       (n) =>
         n.type === 'TouchableOpacity' &&
         n.props.accessibilityLabel === 'Mais opções para First Queued Song'
-    );
+    )[0];
     await actAsync(async () => {
       firstMoreBtn.props.onPress({ stopPropagation: () => {} });
     });

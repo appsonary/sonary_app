@@ -99,12 +99,8 @@ import {
   getRelatedTracks,
   getTrackRadio,
   getArtistRadio,
+  reconcileStreamMetadata,
 } from './services/api';
-import {
-  isGenericArtistName,
-  pickPreferredTrackArtist,
-  pickPreferredTrackTitle,
-} from './services/trackMetadata';
 import {
   setupPlayer,
   playTrack,
@@ -674,18 +670,8 @@ export default function App() {
       if (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) {
         return false;
       }
-      const resolvedQueuedArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
-        trackTitle: track.title,
-        streamTitle: streamInfo.title,
-        streamAuthor: streamInfo.rawAuthor,
-        isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-      });
-      const resolvedQueuedTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
-        trackArtist: resolvedQueuedArtist,
-        streamAuthor: streamInfo.rawAuthor,
-        isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-      });
-      if (resolvedQueuedArtist !== track.artist) {
+      const reconciled = reconcileStreamMetadata(track, streamInfo);
+      if (reconciled.artist !== track.artist) {
         trackArtistsMapRef.current.delete(track.id);
       } else {
         rememberTrackArtists(track);
@@ -695,8 +681,8 @@ export default function App() {
         {
           id: track.id,
           url: streamInfo.streamUrl,
-          title: resolvedQueuedTitle || streamInfo.title,
-          artist: resolvedQueuedArtist,
+          title: reconciled.title,
+          artist: reconciled.artist,
           artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || track.duration,
           userAgent: streamInfo.userAgent,
@@ -1092,32 +1078,14 @@ export default function App() {
             return;
           }
 
-          const resolvedFailedArtist = pickPreferredTrackArtist(
-            failedTrack.artist,
-            streamInfo.artist,
-            {
-              trackTitle: failedTrack.title,
-              streamTitle: streamInfo.title,
-              streamAuthor: streamInfo.rawAuthor,
-              isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-            }
-          );
-          const resolvedFailedTitle = pickPreferredTrackTitle(
-            failedTrack.title,
-            streamInfo.title,
-            {
-              trackArtist: resolvedFailedArtist,
-              streamAuthor: streamInfo.rawAuthor,
-              isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-            }
-          );
+          const reconciledFailed = reconcileStreamMetadata(failedTrack, streamInfo);
 
           if (shouldAttemptStreamRetry) {
             await playTrack({
               id: failedTrack.id,
               url: streamInfo.streamUrl,
-              title: resolvedFailedTitle || streamInfo.title,
-              artist: resolvedFailedArtist,
+              title: reconciledFailed.title,
+              artist: reconciledFailed.artist,
               artwork:
                 typeof failedTrack.artwork === 'string' && failedTrack.artwork
                   ? failedTrack.artwork
@@ -1135,8 +1103,8 @@ export default function App() {
 
           const trackSummary: TrackSummary = {
             id: failedTrack.id,
-            title: resolvedFailedTitle || failedTrack.title || 'Música',
-            artist: resolvedFailedArtist || 'Artista',
+            title: reconciledFailed.title || failedTrack.title || 'Música',
+            artist: reconciledFailed.artist || 'Artista',
             duration: failedTrack.duration || 0,
             formattedDuration: formatSeconds(failedTrack.duration),
             thumbnailUrl:
@@ -2232,18 +2200,8 @@ export default function App() {
       throw new Error(`Arquivo local corrompido ou indisponível: "${track.title}"`);
     }
     const streamInfo = await getAudioStream(track.id);
-    const resolvedPlaylistArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
-      trackTitle: track.title,
-      streamTitle: streamInfo.title,
-      streamAuthor: streamInfo.rawAuthor,
-      isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-    });
-    const resolvedPlaylistTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
-      trackArtist: resolvedPlaylistArtist,
-      streamAuthor: streamInfo.rawAuthor,
-      isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-    });
-    if (resolvedPlaylistArtist !== track.artist) {
+    const reconciledPlaylist = reconcileStreamMetadata(track, streamInfo);
+    if (reconciledPlaylist.artist !== track.artist) {
       trackArtistsMapRef.current.delete(track.id);
     } else {
       rememberTrackArtists(track);
@@ -2251,8 +2209,8 @@ export default function App() {
     return {
       id: track.id,
       url: streamInfo.streamUrl,
-      title: resolvedPlaylistTitle || streamInfo.title,
-      artist: resolvedPlaylistArtist,
+      title: reconciledPlaylist.title,
+      artist: reconciledPlaylist.artist,
       artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
       duration: streamInfo.duration || track.duration,
       userAgent: streamInfo.userAgent,
@@ -2588,22 +2546,14 @@ export default function App() {
         const streamInfo = await getAudioStream(track.id);
         if (queueGenerationRef.current !== selectionEpoch) return;
 
-        const resolvedArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
-          trackTitle: track.title,
-          streamTitle: streamInfo.title,
-          streamAuthor: streamInfo.rawAuthor,
-          isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-        });
-        const resolvedTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
-          trackArtist: resolvedArtist,
-          streamAuthor: streamInfo.rawAuthor,
-          isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-        });
-        const artistChanged =
-          resolvedArtist !== track.artist && !isGenericArtistName(resolvedArtist);
-        const titleChanged = Boolean(resolvedTitle && resolvedTitle !== track.title);
+        const {
+          artist: resolvedArtist,
+          title: resolvedTitle,
+          artistChanged,
+          titleChanged,
+        } = reconcileStreamMetadata(track, streamInfo);
         if (artistChanged) {
-          // Invalida créditos pré-cura (ex: Content ID Justin Timberlake -> Jorja Smith)
+          // Invalida créditos pré-reconciliação quando o provedor corrige o artista da faixa
           trackArtistsMapRef.current.delete(track.id);
         } else {
           rememberTrackArtists(track);
@@ -2746,30 +2696,12 @@ export default function App() {
           return false;
         }
         const streamInfo = await getAudioStream(session.track.id);
-        const resolvedSessionArtist = pickPreferredTrackArtist(
-          session.track.artist,
-          streamInfo.artist,
-          {
-            trackTitle: session.track.title,
-            streamTitle: streamInfo.title,
-            streamAuthor: streamInfo.rawAuthor,
-            isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-          }
-        );
-        const resolvedSessionTitle = pickPreferredTrackTitle(
-          session.track.title,
-          streamInfo.title,
-          {
-            trackArtist: resolvedSessionArtist,
-            streamAuthor: streamInfo.rawAuthor,
-            isOfficialArtTrack: streamInfo.isOfficialArtTrack,
-          }
-        );
+        const reconciledSession = reconcileStreamMetadata(session.track, streamInfo);
         await playTrack({
           id: session.track.id,
           url: streamInfo.streamUrl,
-          title: resolvedSessionTitle || streamInfo.title,
-          artist: resolvedSessionArtist,
+          title: reconciledSession.title,
+          artist: reconciledSession.artist,
           artwork: session.track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || session.track.duration,
           userAgent: streamInfo.userAgent,
@@ -3641,6 +3573,9 @@ export default function App() {
                                       activeTrackId={activeTrack?.id}
                                       isPlaying={isPlaying}
                                       downloadedTrackIds={downloadedIds}
+                                      downloadingTrackId={downloadingId}
+                                      queuedDownloadIds={queuedDownloadIds}
+                                      downloadProgress={downloadProgress}
                                       onSelectTrack={(track, index) => {
                                         const found = displayedSearchTracks.find((r) => r.id === track.id);
                                         if (found) handleSelectTrack(found, index);
@@ -3648,6 +3583,18 @@ export default function App() {
                                       onAddToPlaylist={(track) => {
                                         const found = displayedSearchTracks.find((r) => r.id === track.id);
                                         if (found) handleOpenAddToPlaylist(found);
+                                      }}
+                                      onDownloadTrack={(track) => {
+                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
+                                        if (found) handleDownload(found);
+                                      }}
+                                      onPlayNext={(track) => {
+                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
+                                        if (found) handlePlayNext(found);
+                                      }}
+                                      onAddToQueue={(track) => {
+                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
+                                        if (found) handleAddToQueue(found);
                                       }}
                                     />
                                     <View style={styles.resultsDivider} />

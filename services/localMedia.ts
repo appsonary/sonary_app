@@ -43,7 +43,7 @@ const PLACEHOLDER_META_REGEX =
 const AUDIO_EXT_REGEX = /\.(?:mp3|m4a|aac|flac|ogg|opus|wav|wma|webm|3gp|amr|alac|aiff)$/i;
 const TRACK_NUMBER_PREFIX_REGEX = /^\s*(?:\d{1,3}\s*(?:[-.)]\s+|_+)|\[\d{1,3}\]\s*)/;
 const DOWNLOAD_JUNK_TAGS_REGEX =
-  /\s*(?:\[[^\]]*(?:kbps|mp3|flac|m4a|official|audio|video|lyric|hd|4k|hq|320k|256k|192k|128k|youtube|ytmp3|snaptube|spotidown)[^\]]*\]|\([^)]*(?:kbps|mp3|flac|m4a|official(?:\s+(?:music\s*)?(?:audio|video))?|lyric\s*video|áudio\s*oficial|vídeo\s*oficial|clipe\s*oficial|320k|256k|192k|128k|youtube|ytmp3|snaptube|mp3_\d+k)[^)]*\))/gi;
+  /\s*(?:\[[^\]]*(?:kbps|mp3|flac|m4a|official|audio|video|lyric|hd|4k|hq|320k|256k|192k|128k)[^\]]*\]|\([^)]*(?:kbps|mp3|flac|m4a|official(?:\s+(?:music\s*)?(?:audio|video))?|lyric\s*video|áudio\s*oficial|vídeo\s*oficial|clipe\s*oficial|320k|256k|192k|128k|mp3_\d+k)[^)]*\))/gi;
 
 export interface RawScannedLocalAudio {
   id: string;

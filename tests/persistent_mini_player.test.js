@@ -290,7 +290,7 @@ test('Persistent Mini Player: Extracts real artwork pixel color for PersistentMi
     const notionTrack = {
       id: 'notion_1',
       title: 'Notion',
-      artist: 'The Rare Occasions - Topic',
+      artist: 'The Rare Occasions',
       duration: 195,
       artwork: coralUri,
     };

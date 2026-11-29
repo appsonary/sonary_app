@@ -246,7 +246,7 @@ test('MarqueeText integration: active track title & artist wire MarqueeText acro
 });
 
 test('TrackMetaRow & standardized rows: artist truncates/marquees on left while duration stays fixed on right', async () => {
-  const longArtist = 'Richy Mitch & The Coal Miners - Topic Featuring Very Long Ensemble';
+  const longArtist = 'Richy Mitch & The Coal Miners Featuring Very Long Ensemble';
 
   // 1. MarqueeText inactive with containerStyle keeps flex container constraints and tail ellipsis
   let constrainedTree;
@@ -305,7 +305,7 @@ test('TrackMetaRow & standardized rows: artist truncates/marquees on left while 
       React.createElement(TrackCard, {
         id: 'search_dl_1',
         title: 'Next To You',
-        artist: 'BrysonTillerVEVO',
+        artist: 'Bryson Tiller',
         durationText: '3:10',
         isDownloaded: true,
         onPress: () => {},

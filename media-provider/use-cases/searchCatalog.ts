@@ -9,12 +9,12 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../../services/mediaProvider';
+import { inferDominantArtistFromTracks } from '../../services/trackMetadata';
 import {
-  inferDominantArtistFromTracks,
   pickPreferredTrackArtist,
   pickPreferredTrackTitle,
   resolveStreamArtist,
-} from '../../services/trackMetadata';
+} from '../parsers/providerMetadata';
 import {
   decodeFallbackCursor,
   FallbackInstancesClient,

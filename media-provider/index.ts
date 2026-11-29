@@ -22,6 +22,11 @@ import {
   INNERTUBE_USER_AGENT,
 } from './infra/innerTubeClient';
 import { createTtlCache } from './infra/ttlCache';
+import {
+  isProviderVersionSuffix,
+  normalizeProviderArtistLabel,
+  reconcileProviderStreamMetadata,
+} from './parsers/providerMetadata';
 import { createArtistAndAlbumUseCases } from './use-cases/artistAndAlbum';
 import {
   createResolveDirectLinkUseCase,
@@ -49,8 +54,17 @@ export {
   extractDirectMediaId as extractYouTubeUrlVideoId,
 };
 
+const YOUTUBE_VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+
 export function hasLetterboxArtwork(uri?: string | null): boolean {
   return Boolean(uri && /(?:hqdefault|sddefault)\.jpg/i.test(uri));
+}
+
+export function resolveFallbackArtworkUrl(mediaId?: string | null): string | null {
+  if (!mediaId || mediaId.startsWith('local_') || !YOUTUBE_VIDEO_ID_REGEX.test(mediaId)) {
+    return null;
+  }
+  return `https://i.ytimg.com/vi/${mediaId}/hqdefault.jpg`;
 }
 
 export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaProvider {
@@ -126,6 +140,10 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     id: 'default-media-provider',
     extractDirectMediaId,
     hasLetterboxArtwork,
+    resolveFallbackArtworkUrl,
+    normalizeArtistLabel: normalizeProviderArtistLabel,
+    isProviderVersionSuffix,
+    reconcileStreamMetadata: reconcileProviderStreamMetadata,
     searchTracksPage: searchCatalog.searchTracksPage,
     searchTracks: searchCatalog.searchTracks,
     searchArtists,

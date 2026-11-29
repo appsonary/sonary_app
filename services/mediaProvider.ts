@@ -161,10 +161,24 @@ export {
   InvalidMediaResponseError as InvalidApiResponseError,
 };
 
+export interface ReconciledStreamMetadata {
+  title: string;
+  artist: string;
+  artistChanged: boolean;
+  titleChanged: boolean;
+}
+
 export interface MediaProvider {
   readonly id: string;
   extractDirectMediaId(input: string): string | null;
   hasLetterboxArtwork?(uri?: string | null): boolean;
+  resolveFallbackArtworkUrl?(mediaId: string): string | null;
+  normalizeArtistLabel?(rawArtist?: string | null): string;
+  isProviderVersionSuffix?(suffix: string): boolean;
+  reconcileStreamMetadata?(
+    track: { title?: string | null; artist?: string | null },
+    stream: Pick<AudioStreamResult, 'title' | 'artist' | 'rawAuthor' | 'isOfficialArtTrack'>
+  ): ReconciledStreamMetadata;
   searchTracksPage(query: string, options?: SearchPageOptions): Promise<SearchPageResult>;
   searchTracks(query: string): Promise<TrackSummary[]>;
   searchArtists(query: string, limit?: number): Promise<ArtistSearchResult[]>;
@@ -252,17 +266,90 @@ export function getMediaProvider(): MediaProvider {
   return activeProvider;
 }
 
+function ensureProviderBootstrapped(): MediaProvider | null {
+  if (!activeProvider && lazyBootstrap) {
+    try {
+      lazyBootstrap();
+    } catch {
+      return null;
+    }
+  }
+  return activeProvider;
+}
+
 /**
  * Consulta o provedor ativo para saber se uma URI de capa precisa de crop anti-tarjas (4:3 letterbox).
  */
 export function hasLetterboxArtwork(uri?: string | null): boolean {
   if (!uri) return false;
-  if (!activeProvider && lazyBootstrap) {
-    try {
-      lazyBootstrap();
-    } catch {
-      return false;
-    }
+  return Boolean(ensureProviderBootstrapped()?.hasLetterboxArtwork?.(uri));
+}
+
+/**
+ * Resolve uma URL HTTP de capa de fallback a partir do identificador de mídia junto ao provedor ativo.
+ */
+export function resolveFallbackArtworkUrl(mediaId?: string | null): string {
+  if (!mediaId) return '';
+  return ensureProviderBootstrapped()?.resolveFallbackArtworkUrl?.(mediaId) || '';
+}
+
+/**
+ * Normaliza um rótulo de artista removendo sufixos específicos do provedor ativo.
+ */
+export function normalizeArtistLabel(rawArtist?: string | null): string {
+  const trimmed = (rawArtist || '').trim();
+  if (!trimmed) return '';
+  const provider = ensureProviderBootstrapped();
+  if (provider?.normalizeArtistLabel) {
+    return provider.normalizeArtistLabel(trimmed);
   }
-  return Boolean(activeProvider?.hasLetterboxArtwork?.(uri));
+  return trimmed;
+}
+
+const FALLBACK_GENERIC_ARTIST_REGEX =
+  /^(?:artista(?:\s+desconhecido)?|unknown(?:\s+artist)?|various artists|v[aá]rios artistas)$/i;
+
+/**
+ * Consulta o provedor ativo para identificar sufixos de sessão/versão específicos do provedor.
+ */
+export function isProviderVersionSuffix(suffix?: string | null): boolean {
+  const trimmed = (suffix || '').trim();
+  if (!trimmed) return false;
+  return Boolean(ensureProviderBootstrapped()?.isProviderVersionSuffix?.(trimmed));
+}
+
+/**
+ * Reconcilia título e artista da faixa com os metadados retornados pelo stream do provedor ativo.
+ */
+export function reconcileStreamMetadata(
+  track: { title?: string | null; artist?: string | null },
+  stream: Pick<AudioStreamResult, 'title' | 'artist' | 'rawAuthor' | 'isOfficialArtTrack'>
+): ReconciledStreamMetadata {
+  const provider = ensureProviderBootstrapped();
+  if (provider?.reconcileStreamMetadata) {
+    return provider.reconcileStreamMetadata(track, stream);
+  }
+  const trackArtist = (track.artist || '').trim();
+  const streamArtist = (stream.artist || '').trim();
+  const hasValidTrackArtist =
+    Boolean(trackArtist) && !FALLBACK_GENERIC_ARTIST_REGEX.test(trackArtist);
+  const hasValidStreamArtist =
+    Boolean(streamArtist) && !FALLBACK_GENERIC_ARTIST_REGEX.test(streamArtist);
+  const artist = hasValidTrackArtist
+    ? trackArtist
+    : hasValidStreamArtist
+      ? streamArtist
+      : trackArtist || streamArtist || 'Artista Desconhecido';
+  const trackTitle = (track.title || '').trim();
+  const streamTitle = (stream.title || '').trim();
+  const title = trackTitle || streamTitle || 'Faixa Desconhecida';
+  return {
+    title,
+    artist,
+    artistChanged:
+      Boolean(artist) &&
+      artist !== track.artist &&
+      !FALLBACK_GENERIC_ARTIST_REGEX.test(artist),
+    titleChanged: Boolean(title && title !== track.title),
+  };
 }

@@ -25,7 +25,7 @@ const originalGetRelatedTracks = api.getRelatedTracks;
 
 const sampleTracks = [
   {
-    id: 'yt_track_1',
+    id: 'cloud_track_1',
     title: 'Starboy',
     artist: 'The Weeknd',
     duration: 230,
@@ -33,7 +33,7 @@ const sampleTracks = [
     thumbnailUrl: 'https://example.com/starboy.jpg',
   },
   {
-    id: 'yt_track_2',
+    id: 'cloud_track_2',
     title: 'Blinding Lights',
     artist: 'The Weeknd',
     duration: 200,
@@ -41,7 +41,7 @@ const sampleTracks = [
     thumbnailUrl: 'https://example.com/blinding.jpg',
   },
   {
-    id: 'yt_track_3',
+    id: 'cloud_track_3',
     title: 'Save Your Tears',
     artist: 'The Weeknd',
     duration: 215,
@@ -137,7 +137,7 @@ test('Now Playing Drawer: Rapid open/close of Now Playing drawer is interruptibl
 
   // Verify audio started
   assert.strictEqual(mockPlayer.state, State.Playing);
-  assert.strictEqual(mockPlayer.getActiveTrack().id, 'yt_track_1');
+  assert.strictEqual(mockPlayer.getActiveTrack().id, 'cloud_track_1');
 
   // Find mini player card (ChevronUp button removed; card itself expands player)
   assert.strictEqual(findButtonByIcon(root, 'ChevronUp'), null, 'Mini-player must not render ChevronUp button');
@@ -171,7 +171,7 @@ test('Now Playing Drawer: Rapid open/close of Now Playing drawer is interruptibl
   }
 
   // Active track must still be Starboy
-  assert.strictEqual(mockPlayer.getActiveTrack().id, 'yt_track_1');
+  assert.strictEqual(mockPlayer.getActiveTrack().id, 'cloud_track_1');
 });
 
 test('Now Playing Drawer: Global media shortcuts (Space/K, Seek, Mute, Next/Prev, Escape)', async () => {
@@ -253,7 +253,7 @@ test('Now Playing Drawer: Global media shortcuts (Space/K, Seek, Mute, Next/Prev
   const queuedBeforeNext = await mockPlayer.getQueue();
   const expectedNextId = queuedBeforeNext[1]?.id;
   assert.ok(
-    expectedNextId === 'yt_track_2' || expectedNextId === 'yt_track_3',
+    expectedNextId === 'cloud_track_2' || expectedNextId === 'cloud_track_3',
     `expected auto-filled next track from related results, got ${expectedNextId}`
   );
   await actAsync(async () => {
@@ -265,7 +265,7 @@ test('Now Playing Drawer: Global media shortcuts (Space/K, Seek, Mute, Next/Prev
   await actAsync(async () => {
     dispatchKey('p');
   });
-  assert.strictEqual(mockPlayer.getActiveTrack().id, 'yt_track_1', 'p key should skip to previous track');
+  assert.strictEqual(mockPlayer.getActiveTrack().id, 'cloud_track_1', 'p key should skip to previous track');
 
   // 10. Escape closes Now Playing modal
   const expandBtn = root.find(
@@ -303,7 +303,7 @@ test('Now Playing Drawer: NowPlayingModal 3-Tab system (FILA, LETRAS, RELACIONAD
   let seekPosition = null;
 
   const currentTrack = {
-    id: 'yt_track_1',
+    id: 'cloud_track_1',
     title: 'Starboy',
     artist: 'The Weeknd',
     duration: 230,
@@ -312,13 +312,13 @@ test('Now Playing Drawer: NowPlayingModal 3-Tab system (FILA, LETRAS, RELACIONAD
 
   const queue = [
     {
-      id: 'yt_track_2',
+      id: 'cloud_track_2',
       title: 'Blinding Lights',
       artist: 'The Weeknd',
       duration: 200,
     },
     {
-      id: 'yt_track_3',
+      id: 'cloud_track_3',
       title: 'Save Your Tears',
       artist: 'The Weeknd',
       duration: 215,
@@ -573,7 +573,7 @@ test('Now Playing Drawer: NowPlayingModal Up Next queue remove and reorder butto
   let moveParams = null;
 
   const currentTrack = {
-    id: 'yt_track_1',
+    id: 'cloud_track_1',
     title: 'Starboy',
     artist: 'The Weeknd',
     duration: 230,
@@ -581,13 +581,13 @@ test('Now Playing Drawer: NowPlayingModal Up Next queue remove and reorder butto
 
   const queue = [
     {
-      id: 'yt_track_2',
+      id: 'cloud_track_2',
       title: 'Blinding Lights',
       artist: 'The Weeknd',
       duration: 200,
     },
     {
-      id: 'yt_track_3',
+      id: 'cloud_track_3',
       title: 'Save Your Tears',
       artist: 'The Weeknd',
       duration: 215,
@@ -954,9 +954,9 @@ test('App UI: Success feedback toast renders full-width at the bottom while lift
     starboyCard.props.onPress();
   });
 
-  const moreBtn = root.find(
+  const moreBtn = root.findAll(
     (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Mais opções para Blinding Lights'
-  );
+  )[0];
   await actAsync(async () => {
     moreBtn.props.onPress({ stopPropagation: () => {} });
   });
@@ -1532,7 +1532,7 @@ test('YT Music Morph: Single-player handoff, NavigationTabBar proportional slide
     await skipNextBtn.props.onPress({ stopPropagation: () => {} });
   });
   assert.strictEqual(getStyleNum(miniAnimWrapper, 'opacity'), 1);
-  assert.strictEqual(mockPlayer.getActiveTrack().id !== 'yt_track_1', true);
+  assert.strictEqual(mockPlayer.getActiveTrack().id !== 'cloud_track_1', true);
 
   // Desktop mode (width >= 768) leaves NavigationTabBar unmounted and sidebar intact
   const originalGet = rn.Dimensions.get;

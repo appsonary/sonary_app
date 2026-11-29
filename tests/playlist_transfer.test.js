@@ -85,34 +85,45 @@ test('Playlist export: formats safe slug filenames and serializes user playlist 
   });
   await updatePlaylist(pl.id, 'Canada', 'Viagem de inverno', coverUri);
 
-  await addTrackToPlaylist(pl.id, {
-    id: 'dQw4w9WgXcQ',
-    title: 'Wet Socks',
-    artist: 'Richy Mitch & The Coal Miners',
-    duration: 195,
-    thumbnailUrl: 'file:///local/thumb.jpg', // local URI should fallback to YouTube HTTPS thumb
+  const { getMediaProvider, registerMediaProvider } = require('../services/api');
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    resolveFallbackArtworkUrl: (id) =>
+      /^[a-zA-Z0-9_-]{11}$/.test(id) ? `https://cdn.example.com/fallback/${id}.jpg` : null,
   });
-  await addTrackToPlaylist(pl.id, {
-    id: 'trk_second',
-    title: 'Northern Wind',
-    artist: 'City and Colour',
-    duration: 242,
-    thumbnailUrl: 'https://img.example.com/northern.jpg',
-  });
+  try {
+    await addTrackToPlaylist(pl.id, {
+      id: 'dQw4w9WgXcQ',
+      title: 'Wet Socks',
+      artist: 'Richy Mitch & The Coal Miners',
+      duration: 195,
+      thumbnailUrl: 'file:///local/thumb.jpg', // local URI should fallback to provider HTTPS thumb
+    });
+    await addTrackToPlaylist(pl.id, {
+      id: 'trk_second',
+      title: 'Northern Wind',
+      artist: 'City and Colour',
+      duration: 242,
+      thumbnailUrl: 'https://img.example.com/northern.jpg',
+    });
 
-  const payload = await buildPlaylistExportPayload(pl.id);
-  assert.strictEqual(payload.app, BACKUP_APP_ID);
-  assert.strictEqual(payload.type, PLAYLIST_EXPORT_TYPE);
-  assert.strictEqual(payload.schemaVersion, PLAYLIST_EXPORT_SCHEMA_VERSION);
-  assert.strictEqual(payload.playlist.name, 'Canada');
-  assert.strictEqual(payload.playlist.description, 'Viagem de inverno');
-  assert.strictEqual(payload.playlist.customCoverBase64, VALID_JPEG_B64);
-  assert.strictEqual(payload.playlist.tracks.length, 2);
-  assert.strictEqual(
-    payload.playlist.tracks[0].thumbnailUrl,
-    'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'
-  );
-  assert.strictEqual(payload.playlist.tracks[1].position, 1);
+    const payload = await buildPlaylistExportPayload(pl.id);
+    assert.strictEqual(payload.app, BACKUP_APP_ID);
+    assert.strictEqual(payload.type, PLAYLIST_EXPORT_TYPE);
+    assert.strictEqual(payload.schemaVersion, PLAYLIST_EXPORT_SCHEMA_VERSION);
+    assert.strictEqual(payload.playlist.name, 'Canada');
+    assert.strictEqual(payload.playlist.description, 'Viagem de inverno');
+    assert.strictEqual(payload.playlist.customCoverBase64, VALID_JPEG_B64);
+    assert.strictEqual(payload.playlist.tracks.length, 2);
+    assert.strictEqual(
+      payload.playlist.tracks[0].thumbnailUrl,
+      'https://cdn.example.com/fallback/dQw4w9WgXcQ.jpg'
+    );
+    assert.strictEqual(payload.playlist.tracks[1].position, 1);
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
 });
 
 test('Playlist export: supports exporting system playlist Músicas Curtidas without custom cover', async () => {

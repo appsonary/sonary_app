@@ -10,7 +10,7 @@ import {
 import {
   isOfficialArtTrackDescription,
   resolveStreamArtist,
-} from '../../services/trackMetadata';
+} from '../parsers/providerMetadata';
 import { FallbackInstancesClient } from '../infra/fallbackInstances';
 import {
   INNERTUBE_STREAM_HEADERS,
