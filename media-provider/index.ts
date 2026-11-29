@@ -99,6 +99,7 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     getRelatedTracks: resolveRelatedTracks,
     searchArtists: resolveSearchArtists,
     postYtmBrowse: innerTube.postYtmBrowse,
+    postYtmSearch: innerTube.postYtmSearch,
   });
 
   const searchCatalog = createSearchCatalogUseCases({

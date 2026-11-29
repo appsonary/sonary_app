@@ -5,12 +5,14 @@
 import {
   ArtistAlbumSummary,
   ArtistSearchResult,
+  TrackArtistCredit,
   TrackSummary,
 } from '../../services/mediaProvider';
 import {
   isValidMusicTrack,
   parseDurationToSeconds,
 } from '../../services/trackMetadata';
+import { upgradeYtmTrackThumbUrl } from './searchParsers';
 
 export function pickBestThumbnail(
   thumbnails: unknown,
@@ -67,6 +69,8 @@ export function parseMusicListTrackItem(
   if (!title) return null;
 
   let artistText: string | undefined;
+  const artistCredits: TrackArtistCredit[] = [];
+  const seenCreditKeys = new Set<string>();
   let albumText: string | undefined = options?.fallbackAlbum;
   const flexCols = Array.isArray(renderer?.flexColumns) ? renderer.flexColumns : [];
 
@@ -90,11 +94,22 @@ export function parseMusicListTrackItem(
       }
 
       if (
-        !artistText &&
-        (pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
-          (typeof browseId === 'string' && browseId.startsWith('UC')))
+        pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
+        (typeof browseId === 'string' &&
+          browseId.startsWith('UC') &&
+          pageType !== 'MUSIC_PAGE_TYPE_USER_CHANNEL')
       ) {
-        artistText = text;
+        if (!artistText) {
+          artistText = text;
+        }
+        const key = `${text.toLowerCase()}::${typeof browseId === 'string' ? browseId : ''}`;
+        if (!seenCreditKeys.has(key)) {
+          seenCreditKeys.add(key);
+          artistCredits.push({
+            name: text,
+            ...(typeof browseId === 'string' && browseId.startsWith('UC') ? { id: browseId } : {}),
+          });
+        }
       }
     }
   }
@@ -136,7 +151,7 @@ export function parseMusicListTrackItem(
   const formattedDuration = durationText || '';
   const duration = formattedDuration ? parseDurationToSeconds(formattedDuration) : 0;
   const thumbs = renderer?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
-  const parsedThumb = pickBestThumbnail(thumbs, 544);
+  const parsedThumb = upgradeYtmTrackThumbUrl(pickBestThumbnail(thumbs, 544));
   const thumbnailUrl =
     parsedThumb ||
     options?.fallbackThumbnail ||
@@ -146,6 +161,7 @@ export function parseMusicListTrackItem(
     id: videoId,
     title,
     artist: artistText || fallbackArtist,
+    ...(artistCredits.length > 0 ? { artists: artistCredits } : {}),
     ...(albumText ? { album: albumText } : {}),
     duration,
     formattedDuration,
@@ -253,7 +269,7 @@ export function parseArtistBrowsePayload(
 
       const subtitleText = joinRunsText(card?.subtitle?.runs);
       const thumbs = card?.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails;
-      const thumbnailUrl = pickBestThumbnail(thumbs, 544);
+      const thumbnailUrl = upgradeYtmTrackThumbUrl(pickBestThumbnail(thumbs, 544));
 
       if (isRelatedArtistsShelf) {
         if (
@@ -355,10 +371,12 @@ export function parseAlbumBrowsePayload(
     else if (/\bsingle\b/i.test(subtitle)) type = 'single';
     else if (/(?:á|a)lbum|\balbum\b/i.test(subtitle)) type = 'album';
 
-    const headerThumb = pickBestThumbnail(
-      header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
-        header?.thumbnail?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails,
-      544
+    const headerThumb = upgradeYtmTrackThumbUrl(
+      pickBestThumbnail(
+        header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+          header?.thumbnail?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails,
+        544
+      )
     );
     if (headerThumb) thumbnailUrl = headerThumb;
   }

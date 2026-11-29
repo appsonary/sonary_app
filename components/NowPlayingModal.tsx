@@ -59,11 +59,12 @@ import {
   Music2,
   Radio,
   Sparkles,
+  User,
   X,
 } from 'lucide-react-native';
 import { RepeatMode, seekTo } from '../services/player';
 import { isLocalDeviceTrackId } from '../services/database';
-import { isGenericArtistName } from '../services/trackMetadata';
+import { isGenericArtistName, splitArtistCollaborators } from '../services/trackMetadata';
 import {
   ArtistProfile,
   extractTrackMetadata,
@@ -73,6 +74,7 @@ import {
   getTrackLyrics,
   hasLetterboxArtwork,
   LyricLine,
+  TrackArtistCredit,
   TrackLyricsPayload,
   TrackSummary,
 } from '../services/api';
@@ -102,6 +104,7 @@ export interface NowPlayingModalProps {
   visible: boolean;
   onClose: () => void;
   track: Track | null | undefined;
+  trackArtists?: TrackArtistCredit[];
   isPlaying: boolean;
   isBuffering: boolean;
   onTogglePlay: () => void;
@@ -861,6 +864,7 @@ export default function NowPlayingModal({
   visible,
   onClose,
   track,
+  trackArtists,
   isPlaying,
   isBuffering,
   onTogglePlay,
@@ -935,11 +939,16 @@ export default function NowPlayingModal({
     profile: ArtistProfile | null;
   } | null>(null);
   const [isArtistModalVisible, setIsArtistModalVisible] = useState<boolean>(false);
+  const [isArtistPickerVisible, setIsArtistPickerVisible] = useState<boolean>(false);
+  const [selectedPickerArtist, setSelectedPickerArtist] = useState<TrackArtistCredit | null>(null);
   const [showContextMenu, setShowContextMenu] = useState(false);
   const sheetTranslateY = useRef(new Animated.Value(360)).current;
   const sheetBackdropOpacity = useRef(new Animated.Value(0)).current;
   const queueSheetTranslateY = useRef(new Animated.Value(400)).current;
   const queueBackdropOpacity = useRef(new Animated.Value(0)).current;
+  const artistPickerTranslateY = useRef(new Animated.Value(360)).current;
+  const artistPickerBackdropOpacity = useRef(new Animated.Value(0)).current;
+  const isDismissingArtistPickerRef = useRef(false);
   const lyricsOverlayAnim = useRef(new Animated.Value(0)).current;
   const lyricsScrubberPanRef = useRef<any>(null);
   const draggingQueueIdxRef = useRef<number | null>(null);
@@ -1503,12 +1512,76 @@ export default function NowPlayingModal({
       },
     });
 
+  const openArtistPickerSheet = () => {
+    isDismissingArtistPickerRef.current = false;
+    artistPickerTranslateY.setValue(360);
+    artistPickerBackdropOpacity.setValue(0);
+    setIsArtistPickerVisible(true);
+  };
+
+  useEffect(() => {
+    if (!isArtistPickerVisible) return;
+    artistPickerTranslateY.setValue(360);
+    artistPickerBackdropOpacity.setValue(0);
+    let anim: Animated.CompositeAnimation | null = null;
+    const cancel = scheduleNextFrame(() => {
+      anim = Animated.parallel([
+        Animated.timing(artistPickerTranslateY, {
+          toValue: 0,
+          duration: SHEET_ENTER_MS,
+          easing: sheetEaseOut,
+          useNativeDriver: true,
+        }),
+        Animated.timing(artistPickerBackdropOpacity, {
+          toValue: 1,
+          duration: SHEET_ENTER_MS,
+          easing: sheetEaseOut,
+          useNativeDriver: true,
+        }),
+      ]);
+      anim.start();
+    });
+    return () => {
+      cancel();
+      anim?.stop();
+    };
+  }, [isArtistPickerVisible, artistPickerTranslateY, artistPickerBackdropOpacity]);
+
+  const dismissArtistPickerSheet = () => {
+    if (isDismissingArtistPickerRef.current) return;
+    isDismissingArtistPickerRef.current = true;
+    Animated.parallel([
+      Animated.timing(artistPickerTranslateY, {
+        toValue: 600,
+        duration: SHEET_EXIT_MS,
+        easing: sheetEaseOut,
+        useNativeDriver: true,
+      }),
+      Animated.timing(artistPickerBackdropOpacity, {
+        toValue: 0,
+        duration: SHEET_EXIT_MS,
+        easing: sheetEaseOut,
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      isDismissingArtistPickerRef.current = false;
+      if (finished) {
+        setIsArtistPickerVisible(false);
+        artistPickerTranslateY.setValue(0);
+      }
+    });
+  };
+
   const sheetPanResponder = useMemo(
     () => createSheetPanResponder(sheetTranslateY, dismissMenuSheet),
     []
   );
   const queueSheetPanResponder = useMemo(
     () => createSheetPanResponder(queueSheetTranslateY, dismissQueueSheet),
+    []
+  );
+  const artistPickerPanResponder = useMemo(
+    () => createSheetPanResponder(artistPickerTranslateY, dismissArtistPickerSheet),
     []
   );
 
@@ -1957,6 +2030,10 @@ export default function NowPlayingModal({
       setIsArtistModalVisible(false);
       return;
     }
+    if (isArtistPickerVisible) {
+      dismissArtistPickerSheet();
+      return;
+    }
     if (showContextMenu) {
       dismissMenuSheet();
       return;
@@ -1976,6 +2053,7 @@ export default function NowPlayingModal({
     closeWithSlide();
   }, [
     isArtistModalVisible,
+    isArtistPickerVisible,
     showContextMenu,
     isQueueSheetVisible,
     isEditingQueue,
@@ -2087,6 +2165,7 @@ export default function NowPlayingModal({
             !isScrubbingRef.current &&
             !showContextMenu &&
             !isQueueSheetVisible &&
+            !isArtistPickerVisible &&
             !isLyricsExpanded &&
             !isArtistModalVisible &&
             scrollYRef.current <= 14 &&
@@ -2131,6 +2210,7 @@ export default function NowPlayingModal({
       isRngHandlerAttached,
       showContextMenu,
       isQueueSheetVisible,
+      isArtistPickerVisible,
       isLyricsExpanded,
       isArtistModalVisible,
       updateDragTranslate,
@@ -2152,6 +2232,7 @@ export default function NowPlayingModal({
             !isNativePanActiveRef.current &&
             !showContextMenu &&
             !isQueueSheetVisible &&
+            !isArtistPickerVisible &&
             !isLyricsExpanded &&
             !isArtistModalVisible &&
             gestureState.dy > 4 &&
@@ -2164,6 +2245,7 @@ export default function NowPlayingModal({
             !isNativePanActiveRef.current &&
             !showContextMenu &&
             !isQueueSheetVisible &&
+            !isArtistPickerVisible &&
             !isLyricsExpanded &&
             !isArtistModalVisible &&
             gestureState.dy > 8 &&
@@ -2211,6 +2293,7 @@ export default function NowPlayingModal({
       isRngHandlerAttached,
       showContextMenu,
       isQueueSheetVisible,
+      isArtistPickerVisible,
       isLyricsExpanded,
       isArtistModalVisible,
       updateDragTranslate,
@@ -2259,12 +2342,29 @@ export default function NowPlayingModal({
     return loadLyrics(false);
   }, [loadLyrics]);
 
+  const validTrackArtists = useMemo<TrackArtistCredit[]>(() => {
+    if (!Array.isArray(trackArtists) || trackArtists.length === 0) return [];
+    const seen = new Set<string>();
+    const list: TrackArtistCredit[] = [];
+    for (const credit of trackArtists) {
+      const name = (credit?.name || '').trim();
+      if (!name || isGenericArtistName(name)) continue;
+      const key = `${name.toLowerCase()}::${credit.id || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ name, ...(credit.id ? { id: credit.id } : {}) });
+    }
+    return list;
+  }, [trackArtists]);
+
+  const primaryTrackArtistCredit = validTrackArtists[0];
+
   const resolvedTrackMeta = useMemo(
     () => extractTrackMetadata(track?.title, track?.artist),
     [track?.title, track?.artist]
   );
 
-  const currentTrackArtistKey = `${track?.id || ''}::${track?.title || ''}::${track?.artist || ''}`;
+  const currentTrackArtistKey = `${track?.id || ''}::${track?.title || ''}::${track?.artist || ''}::${primaryTrackArtistCredit?.id || primaryTrackArtistCredit?.name || ''}`;
 
   const artistCandidates = useMemo(
     () => getTrackArtistCandidates(track?.title, track?.artist),
@@ -2278,11 +2378,69 @@ export default function NowPlayingModal({
   const artistProfile = currentArtistEntry?.profile ?? null;
   const effectiveArtistName =
     currentArtistEntry?.artistName ||
+    primaryTrackArtistCredit?.name ||
     resolvedTrackMeta.primaryArtist ||
     track?.artist ||
     'Artista';
   const canOpenArtistProfile = Boolean(
     effectiveArtistName && !isGenericArtistName(effectiveArtistName)
+  );
+
+  const selectableArtists = useMemo<TrackArtistCredit[]>(() => {
+    if (validTrackArtists.length >= 2) {
+      return validTrackArtists;
+    }
+    if (validTrackArtists.length === 1) {
+      return [];
+    }
+    // Fallback para faixas legadas/restauradas sem trackArtists estruturado:
+    // só oferece seletor quando a resolução confirmou que o texto completo não é um único artista/dupla (ex: "Kehlani e COLORS" -> "Kehlani")
+    const rawArtist = (track?.artist || '').trim();
+    if (!rawArtist || !artistProfile?.channelId) return [];
+    const parts = splitArtistCollaborators(rawArtist);
+    if (parts.length < 2) return [];
+    const resolvedNorm = (artistProfile.name || effectiveArtistName || '').trim().toLowerCase();
+    if (!resolvedNorm || resolvedNorm === rawArtist.toLowerCase()) {
+      return [];
+    }
+    return parts.map((name) => ({
+      name,
+      ...(name.toLowerCase() === resolvedNorm ? { id: artistProfile.channelId } : {}),
+    }));
+  }, [validTrackArtists, track?.artist, artistProfile?.channelId, artistProfile?.name, effectiveArtistName]);
+
+  useEffect(() => {
+    setIsArtistPickerVisible(false);
+    setSelectedPickerArtist(null);
+  }, [track?.id, effectiveModalActive]);
+
+  const openArtistCredit = useCallback(
+    (credit: TrackArtistCredit) => {
+      const targetName = (credit.name || '').trim();
+      if (!targetName || isGenericArtistName(targetName)) return;
+      const matchesPreloaded = Boolean(
+        artistProfile &&
+          ((credit.id && artistProfile.channelId && credit.id === artistProfile.channelId) ||
+            targetName.toLowerCase() === (artistProfile.name || '').trim().toLowerCase() ||
+            targetName.toLowerCase() === effectiveArtistName.trim().toLowerCase())
+      );
+      setIsArtistPickerVisible(false);
+      if (onOpenArtistProfile) {
+        onClose();
+        onOpenArtistProfile({
+          artistName: targetName,
+          channelId: credit.id || (matchesPreloaded ? artistProfile?.channelId : undefined),
+          initialProfile: matchesPreloaded ? artistProfile : null,
+        });
+      } else {
+        setSelectedPickerArtist({
+          name: targetName,
+          id: credit.id || (matchesPreloaded ? artistProfile?.channelId : undefined),
+        });
+        setIsArtistModalVisible(true);
+      }
+    },
+    [artistProfile, effectiveArtistName, onOpenArtistProfile, onClose]
   );
 
   // Busca automática de faixas relacionadas (isolada do perfil do artista para não cancelar fetches em voo)
@@ -2326,7 +2484,7 @@ export default function NowPlayingModal({
   // Pré-carregamento e resolução estrita do perfil do artista (cacheado por trackKey)
   useEffect(() => {
     let isCancelled = false;
-    if (artistCandidates.length === 0) {
+    if (!primaryTrackArtistCredit && artistCandidates.length === 0) {
       lastFetchedArtistTrackKeyRef.current = null;
       setResolvedArtistState(null);
       return;
@@ -2341,6 +2499,23 @@ export default function NowPlayingModal({
 
     (async () => {
       try {
+        if (primaryTrackArtistCredit) {
+          const directProf = await getArtistProfile(
+            primaryTrackArtistCredit.name,
+            primaryTrackArtistCredit.id
+          );
+          if (isCancelled) return;
+          if (directProf?.channelId || artistCandidates.length === 0) {
+            completed = true;
+            setResolvedArtistState({
+              trackKey: currentTrackArtistKey,
+              artistName: directProf?.name || primaryTrackArtistCredit.name,
+              profile: directProf,
+            });
+            return;
+          }
+        }
+
         const firstName = artistCandidates[0];
         const firstProf = await getArtistProfile(firstName);
         if (isCancelled) return;
@@ -2349,7 +2524,7 @@ export default function NowPlayingModal({
           completed = true;
           setResolvedArtistState({
             trackKey: currentTrackArtistKey,
-            artistName: firstName,
+            artistName: firstProf?.channelId && firstProf.name ? firstProf.name : firstName,
             profile: firstProf,
           });
           return;
@@ -2412,7 +2587,7 @@ export default function NowPlayingModal({
         lastFetchedArtistTrackKeyRef.current = null;
       }
     };
-  }, [currentTrackArtistKey, artistCandidates, track?.artist]);
+  }, [currentTrackArtistKey, artistCandidates, primaryTrackArtistCredit, track?.artist]);
 
   const effectiveRelatedTracks = useMemo(() => {
     if (relatedTracks && relatedTracks.length > 0) return relatedTracks;
@@ -2522,6 +2697,7 @@ export default function NowPlayingModal({
               isAtTop &&
               !showContextMenu &&
               !isQueueSheetVisible &&
+              !isArtistPickerVisible &&
               !isLyricsExpanded &&
               !isArtistModalVisible &&
               !isScrubbing
@@ -2573,7 +2749,9 @@ export default function NowPlayingModal({
               ]}
             >
               <Animated.View
-                renderToHardwareTextureAndroid={!isQueueSheetVisible && !showContextMenu}
+                renderToHardwareTextureAndroid={
+                  !isQueueSheetVisible && !showContextMenu && !isArtistPickerVisible
+                }
                 style={[
                   styles.modalContentWrapper,
                   {
@@ -2653,7 +2831,7 @@ export default function NowPlayingModal({
           <PanGestureHandler
             ref={attachRefs ? horizontalPanRef : undefined}
             testID="player-horizontal-pan"
-            enabled={attachRefs && !showContextMenu && !isQueueSheetVisible && !isLyricsExpanded && !isArtistModalVisible && !isScrubbing}
+            enabled={attachRefs && !showContextMenu && !isQueueSheetVisible && !isArtistPickerVisible && !isLyricsExpanded && !isArtistModalVisible && !isScrubbing}
             activeOffsetX={[-15, 15]}
             failOffsetY={[-12, 12]}
             simultaneousHandlers={dismissPanRef}
@@ -2869,16 +3047,14 @@ export default function NowPlayingModal({
                                 disabled={!canOpenArtistProfile}
                                 onPress={() => {
                                   if (!canOpenArtistProfile) return;
-                                  if (onOpenArtistProfile) {
-                                    onClose();
-                                    onOpenArtistProfile({
-                                      artistName: effectiveArtistName,
-                                      channelId: artistProfile?.channelId,
-                                      initialProfile: artistProfile,
-                                    });
-                                  } else {
-                                    setIsArtistModalVisible(true);
+                                  if (selectableArtists.length >= 2) {
+                                    openArtistPickerSheet();
+                                    return;
                                   }
+                                  openArtistCredit({
+                                    name: effectiveArtistName,
+                                    id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
+                                  });
                                 }}
                                 activeOpacity={canOpenArtistProfile ? 0.75 : 1}
                                 accessibilityRole="button"
@@ -3085,21 +3261,18 @@ export default function NowPlayingModal({
 
                         <TouchableOpacity
                           style={styles.cardDeckArtistHero}
+                          disabled={!canOpenArtistProfile}
                           onPress={() => {
-                            if (onOpenArtistProfile) {
-                              onClose();
-                              onOpenArtistProfile({
-                                artistName: effectiveArtistName,
-                                channelId: artistProfile?.channelId,
-                                initialProfile: artistProfile,
-                              });
-                            } else {
-                              setIsArtistModalVisible(true);
-                            }
+                            if (!canOpenArtistProfile) return;
+                            openArtistCredit({
+                              name: artistProfile?.name || effectiveArtistName,
+                              id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
+                            });
                           }}
-                          activeOpacity={0.8}
+                          activeOpacity={canOpenArtistProfile ? 0.8 : 1}
                           accessibilityRole="button"
                           accessibilityLabel="Abrir perfil do artista"
+                          accessibilityState={{ disabled: !canOpenArtistProfile }}
                         >
                           <View style={styles.cardDeckArtistAvatar}>
                             {artistProfile?.avatarUrl ? (
@@ -3884,6 +4057,77 @@ export default function NowPlayingModal({
                 </Animated.View>
               )}
 
+              {/* Bottom Sheet Seletor de Artistas (colaborações com 2+ artistas, estilo Spotify) */}
+              {isArtistPickerVisible && selectableArtists.length >= 2 && (
+                <Animated.View
+                  style={[styles.modalSheetOverlay, { opacity: artistPickerBackdropOpacity }]}
+                  testID="artist-picker-sheet"
+                >
+                  <TouchableOpacity
+                    style={styles.sheetBackdrop}
+                    activeOpacity={1}
+                    onPress={dismissArtistPickerSheet}
+                    accessibilityRole="button"
+                    accessibilityLabel="Fechar seletor de artistas"
+                  >
+                    <Animated.View
+                      style={[
+                        styles.sheetContainer,
+                        { transform: [{ translateY: artistPickerTranslateY }] },
+                      ]}
+                      onStartShouldSetResponder={() => true}
+                      onTouchEnd={(e) => e?.stopPropagation?.()}
+                    >
+                      <View
+                        style={styles.sheetDragArea}
+                        {...artistPickerPanResponder.panHandlers}
+                        accessibilityRole="adjustable"
+                        accessibilityLabel="Arraste para baixo para fechar o seletor de artistas"
+                      >
+                        <View style={styles.sheetDragHandle} />
+                      </View>
+                      <View style={styles.sheetHeader} {...artistPickerPanResponder.panHandlers}>
+                        <View style={styles.sheetHeaderInfo}>
+                          <Text style={styles.queueSheetTitle}>Artistas</Text>
+                          <Text style={styles.queueSheetSubtitle} numberOfLines={1}>
+                            Escolha o perfil que deseja visitar
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          style={styles.sheetCloseButton}
+                          onPress={dismissArtistPickerSheet}
+                          accessibilityRole="button"
+                          accessibilityLabel="Fechar seletor de artistas"
+                        >
+                          <X color="#AAAAAA" size={20} />
+                        </TouchableOpacity>
+                      </View>
+                      <View style={styles.sheetDivider} />
+                      <View style={styles.sheetActionsList}>
+                        {selectableArtists.map((credit) => (
+                          <TouchableOpacity
+                            key={`${credit.id || credit.name}`}
+                            style={styles.sheetActionRow}
+                            onPress={(e) => {
+                              e?.stopPropagation?.();
+                              openArtistCredit(credit);
+                            }}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Abrir perfil de ${credit.name}`}
+                          >
+                            <User color="#FFFFFF" size={20} />
+                            <Text style={[styles.sheetActionText, { flex: 1 }]} numberOfLines={1}>
+                              {credit.name}
+                            </Text>
+                            <ChevronRight color="#AAAAAA" size={18} />
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    </Animated.View>
+                  </TouchableOpacity>
+                </Animated.View>
+              )}
+
               {/* Faixa inferior de feedback dentro do Modal fullscreen */}
               <ToastBanner
                 message={effectiveModalActive && !isArtistModalVisible ? toastMessage : null}
@@ -3894,10 +4138,19 @@ export default function NowPlayingModal({
               {/* Modal Dedicado de Perfil do Artista */}
               <ArtistProfileModal
                 visible={isArtistModalVisible}
-                onClose={() => setIsArtistModalVisible(false)}
-                artistName={effectiveArtistName}
-                channelId={artistProfile?.channelId}
-                initialProfile={artistProfile}
+                onClose={() => {
+                  setIsArtistModalVisible(false);
+                  setSelectedPickerArtist(null);
+                }}
+                artistName={selectedPickerArtist?.name || effectiveArtistName}
+                channelId={selectedPickerArtist?.id || artistProfile?.channelId}
+                initialProfile={
+                  selectedPickerArtist &&
+                  selectedPickerArtist.name.toLowerCase() !==
+                    (artistProfile?.name || effectiveArtistName).toLowerCase()
+                    ? null
+                    : artistProfile
+                }
                 onPlayTrack={(relTrack) => {
                   if (onPlayRelatedTrack) {
                     onPlayRelatedTrack(relTrack);
@@ -3998,8 +4251,6 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     overflow: 'hidden',
     backgroundColor: '#161616',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
     zIndex: 25,
   },
   compactMiniBar: {
@@ -4160,8 +4411,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.45,
     shadowRadius: 20,
     elevation: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
     position: 'relative',
   },
   artwork: {

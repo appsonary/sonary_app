@@ -766,3 +766,113 @@ test('Artist API Regression: getArtistProfile rejects unrelated YTM matches (e.g
   }
 });
 
+test('Artist API Collab Fallback: resolves "Kehlani e COLORS" to Kehlani without splitting official duos like "Henrique e Juliano" or "Tyler, The Creator"', async () => {
+  const originalFetch = global.fetch;
+  const originalSearchArtists = api.searchArtists;
+  const originalSearchTracks = api.searchTracks;
+  api.clearArtistAndAlbumCaches();
+
+  const searchedQueries = [];
+  const makeBrowseProfile = (title) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      header: {
+        musicImmersiveHeaderRenderer: {
+          title: { runs: [{ text: title }] },
+          thumbnail: {
+            musicThumbnailRenderer: {
+              thumbnail: { thumbnails: [{ url: `https://lh3.googleusercontent.com/${title.replace(/\W+/g, '')}=w1920`, width: 1920, height: 1080 }] },
+            },
+          },
+          monthlyListenerCount: { runs: [{ text: '10 mi ouvintes mensais' }] },
+        },
+      },
+      contents: {
+        singleColumnBrowseResultsRenderer: {
+          tabs: [
+            {
+              tabRenderer: {
+                content: {
+                  sectionListRenderer: {
+                    contents: [
+                      {
+                        musicShelfRenderer: {
+                          title: { runs: [{ text: 'Músicas' }] },
+                          contents: [
+                            {
+                              musicResponsiveListItemRenderer: {
+                                playlistItemData: { videoId: 'track_00001' },
+                                flexColumns: [
+                                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Hit Song' }] } } },
+                                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+                                ],
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    }),
+  });
+
+  try {
+    api.searchTracks = async () => [];
+    api.searchArtists = async (query) => {
+      searchedQueries.push(query);
+      if (query === 'Henrique e Juliano') {
+        return [{ id: 'UC_hej_official', name: 'Henrique e Juliano', thumbnailUrl: 'https://lh3.googleusercontent.com/hej=w240-h240' }];
+      }
+      if (query === 'Tyler, The Creator') {
+        return [{ id: 'UC_tyler_official', name: 'Tyler, The Creator', thumbnailUrl: 'https://lh3.googleusercontent.com/tyler=w240-h240' }];
+      }
+      if (query === 'Kehlani e COLORS') {
+        return [];
+      }
+      if (query === 'Kehlani') {
+        return [{ id: 'UCONwFIjhxe4MR2sY3Cv0adA', name: 'Kehlani', thumbnailUrl: 'https://lh3.googleusercontent.com/kehlani=w240-h240' }];
+      }
+      return [];
+    };
+
+    global.fetch = async (url, init) => {
+      const body = JSON.parse(init?.body || '{}');
+      if (String(url).includes('/youtubei/v1/browse')) {
+        if (body.browseId === 'UC_hej_official') return makeBrowseProfile('Henrique e Juliano');
+        if (body.browseId === 'UC_tyler_official') return makeBrowseProfile('Tyler, The Creator');
+        if (body.browseId === 'UCONwFIjhxe4MR2sY3Cv0adA') return makeBrowseProfile('Kehlani');
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    // 1. Official duo with "e" must resolve directly without splitting
+    const hej = await api.getArtistProfile('Henrique e Juliano');
+    assert.strictEqual(hej.channelId, 'UC_hej_official');
+    assert.strictEqual(hej.name, 'Henrique e Juliano');
+    assert.strictEqual(searchedQueries.includes('Henrique'), false);
+
+    // 2. Official artist with comma must resolve directly without splitting
+    const tyler = await api.getArtistProfile('Tyler, The Creator');
+    assert.strictEqual(tyler.channelId, 'UC_tyler_official');
+    assert.strictEqual(tyler.name, 'Tyler, The Creator');
+    assert.strictEqual(searchedQueries.includes('Tyler'), false);
+
+    // 3. Multi-artist PT-BR collab ("Kehlani e COLORS") falls back to Kehlani's real channel
+    const kehlani = await api.getArtistProfile('Kehlani e COLORS');
+    assert.strictEqual(kehlani.channelId, 'UCONwFIjhxe4MR2sY3Cv0adA');
+    assert.strictEqual(kehlani.name, 'Kehlani');
+  } finally {
+    global.fetch = originalFetch;
+    api.searchArtists = originalSearchArtists;
+    api.searchTracks = originalSearchTracks;
+    api.clearArtistAndAlbumCaches();
+  }
+});
+

@@ -6,10 +6,15 @@
 import {
   ArtistSearchResult,
   SearchPageResult,
+  TrackArtistCredit,
   TrackSummary,
 } from '../../services/mediaProvider';
 import {
+  extractPerformerFromVideoTitle,
+  extractTrackMetadata,
   formatDurationSeconds,
+  isValidMusicTrack,
+  KARAOKE_OR_TRIBUTE_REGEX,
   parseDurationToSeconds,
 } from '../../services/trackMetadata';
 
@@ -50,7 +55,7 @@ export function normalizeArtistForMatch(name: string): string {
   return name
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[.,'"`’\-–—_/\\()[\]&+!?]/g, ' ')
+    .replace(/[.,'"`’\-–—_/\\()[\]&+!?|:]/g, ' ')
     .trim()
     .replace(/\s+/g, ' ')
     .toLowerCase();
@@ -110,6 +115,13 @@ export function artistCandidateMatchesQuery(
     return true;
   }
 
+  // Equivalência de conectores em duplas/bandas ("Henrique & Juliano" === "Henrique e Juliano", "Simon & Garfunkel" === "Simon and Garfunkel")
+  const candNoJoiner = strippedCandNorm.replace(/\s+(?:e|and)\s+/g, ' ').trim();
+  const queryNoJoiner = strippedQueryNorm.replace(/\s+(?:e|and)\s+/g, ' ').trim();
+  if (candNoJoiner.includes(' ') && candNoJoiner === queryNoJoiner) {
+    return true;
+  }
+
   // Contenção parcial exige >= 2 palavras cobrindo >= 65% do nome maior para evitar sequestro por palavra única (ex: "Bruno" -> "Bruno Mars").
   const [shorter, longer] =
     strippedCandNorm.length <= strippedQueryNorm.length
@@ -125,6 +137,450 @@ export function artistCandidateMatchesQuery(
 export function upgradeArtistThumbUrl(rawUrl: string): string {
   if (!rawUrl) return '';
   return rawUrl.replace(/=w\d+-h\d+/i, '=w240-h240');
+}
+
+export function upgradeYtmTrackThumbUrl(rawUrl: string): string {
+  if (!rawUrl) return '';
+  if (!/(?:yt3|lh\d+)\.googleusercontent\.com/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  return rawUrl.replace(/=w\d+-h\d+/i, '=w544-h544');
+}
+
+const YTM_DURATION_REGEX = /^\d+:\d{2}(?::\d{2})?$/;
+const YTM_TYPE_LABEL_REGEX = /^(?:m[úu]sica|song|v[íi]deo|video|ep|single|[áa]lbum|album)$/i;
+const YTM_STATS_LABEL_REGEX =
+  /^(?:tocou\s|\d[\d.,\s]*(?:mil|mi|bi|k|m|b)?\s*(?:de\s+)?(?:plays?|visualizaç(?:ões|ão)|reproduç(?:ões|ão)|views?|ouvintes|listeners?))/i;
+
+const VIDEO_VARIANT_QUERY_REGEX =
+  /\b(?:slowed|reverb|sped\s*up|nightcore|8d|remix|cover|karaoke|instrumental|live|ao\s*vivo|acoustic|ac[uú]stico|unreleased|mashup|edit|lyric\s*video|official\s*video|clipe)\b/i;
+
+const VIDEO_VARIANT_TOKEN_REGEX =
+  /\b(?:slowed|reverb|sped\s*up|nightcore|8d|remix|cover|karaoke|instrumental|live|ao\s*vivo|acoustic|ac[uú]stico|unreleased|mashup|edit|lyric\s*video|official\s*video|clipe)\b/gi;
+
+export function queryRequestsVideoVariant(query: string): boolean {
+  return VIDEO_VARIANT_QUERY_REGEX.test(query || '');
+}
+
+function normalizeVariantText(value: string): string {
+  return (value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function extractRequestedVariantTokens(query: string): string[] {
+  const matches = (query || '').match(VIDEO_VARIANT_TOKEN_REGEX);
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const raw of matches) {
+    const norm = normalizeVariantText(raw);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      tokens.push(norm);
+    }
+  }
+  return tokens;
+}
+
+function titleMatchesRequestedVariants(title: string, tokens: string[]): boolean {
+  if (tokens.length === 0) return false;
+  const normTitle = normalizeVariantText(title);
+  if (!normTitle) return false;
+  return tokens.some((token) => {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(normTitle);
+  });
+}
+
+function buildSongSignature(track: TrackSummary): string {
+  const meta = extractTrackMetadata(track.title, track.artist);
+  const titleNorm = normalizeArtistForMatch(meta.cleanTitle || track.title);
+  const artistNorm = normalizeArtistForMatch(meta.primaryArtist || track.artist);
+  return titleNorm && artistNorm ? `${titleNorm}::${artistNorm}` : '';
+}
+
+function getYtmRunPageType(run: any): string | undefined {
+  return run?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs
+    ?.browseEndpointContextMusicConfig?.pageType;
+}
+
+function parseYtmSearchTrackItem(
+  renderer: any,
+  options?: { kind?: 'song' | 'video' }
+): TrackSummary | null {
+  if (!renderer) return null;
+
+  const videoId =
+    renderer?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+      ?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+    renderer?.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+      ?.navigationEndpoint?.watchEndpoint?.videoId ||
+    renderer?.playlistItemData?.videoId;
+  if (!videoId || typeof videoId !== 'string') return null;
+
+  const flexCols = Array.isArray(renderer?.flexColumns) ? renderer.flexColumns : [];
+  const titleRuns = flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs;
+  const title = Array.isArray(titleRuns)
+    ? titleRuns.map((r: any) => (typeof r?.text === 'string' ? r.text : '')).join('').trim()
+    : '';
+  if (!title) return null;
+
+  let artistText: string | undefined;
+  let artistCredits: TrackArtistCredit[] = [];
+  let isUserChannelUploader = false;
+  let albumText: string | undefined;
+  let durationText =
+    renderer?.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text?.runs?.[0]?.text?.trim() ||
+    '';
+
+  const secondRuns = flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs;
+  if (Array.isArray(secondRuns)) {
+    const segments: Array<{ runs: any[]; text: string }> = [];
+    let currentRuns: any[] = [];
+    const flushSegment = () => {
+      const text = currentRuns
+        .map((r: any) => (typeof r?.text === 'string' ? r.text : ''))
+        .join('')
+        .trim();
+      if (text) {
+        segments.push({ runs: currentRuns, text });
+      }
+      currentRuns = [];
+    };
+
+    for (const run of secondRuns) {
+      const rawText = typeof run?.text === 'string' ? run.text : '';
+      const trimmed = rawText.trim();
+      if (trimmed === '•' || trimmed === '·') {
+        flushSegment();
+        continue;
+      }
+      currentRuns.push(run);
+    }
+    flushSegment();
+
+    const unclassified: string[] = [];
+    for (const seg of segments) {
+      if (YTM_DURATION_REGEX.test(seg.text)) {
+        durationText = seg.text;
+        continue;
+      }
+      if (YTM_TYPE_LABEL_REGEX.test(seg.text) || YTM_STATS_LABEL_REGEX.test(seg.text)) {
+        continue;
+      }
+
+      const hasAlbumLink = seg.runs.some((r) => {
+        const browseId = r?.navigationEndpoint?.browseEndpoint?.browseId;
+        const pageType = getYtmRunPageType(r);
+        return (
+          pageType === 'MUSIC_PAGE_TYPE_ALBUM' ||
+          (typeof browseId === 'string' && browseId.startsWith('MPREb_'))
+        );
+      });
+      if (!albumText && hasAlbumLink) {
+        albumText = seg.text;
+        continue;
+      }
+
+      const hasVerifiedArtistLink = seg.runs.some(
+        (r) => getYtmRunPageType(r) === 'MUSIC_PAGE_TYPE_ARTIST'
+      );
+      const hasUserChannelLink = seg.runs.some(
+        (r) => getYtmRunPageType(r) === 'MUSIC_PAGE_TYPE_USER_CHANNEL'
+      );
+      const hasArtistLink =
+        hasVerifiedArtistLink ||
+        hasUserChannelLink ||
+        seg.runs.some((r) => {
+          const browseId = r?.navigationEndpoint?.browseEndpoint?.browseId;
+          return typeof browseId === 'string' && browseId.startsWith('UC');
+        });
+      if (!artistText && hasArtistLink) {
+        artistText = seg.text;
+        isUserChannelUploader = hasUserChannelLink && !hasVerifiedArtistLink;
+        if (!isUserChannelUploader) {
+          const seenCredits = new Set<string>();
+          for (const r of seg.runs) {
+            const runText = typeof r?.text === 'string' ? r.text.trim() : '';
+            const browseId = r?.navigationEndpoint?.browseEndpoint?.browseId;
+            const pageType = getYtmRunPageType(r);
+            const isArtistRun =
+              pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
+              (typeof browseId === 'string' &&
+                browseId.startsWith('UC') &&
+                pageType !== 'MUSIC_PAGE_TYPE_USER_CHANNEL');
+            if (!runText || !isArtistRun) continue;
+            const key = `${runText.toLowerCase()}::${typeof browseId === 'string' ? browseId : ''}`;
+            if (seenCredits.has(key)) continue;
+            seenCredits.add(key);
+            artistCredits.push({
+              name: runText,
+              ...(typeof browseId === 'string' && browseId.startsWith('UC')
+                ? { id: browseId }
+                : {}),
+            });
+          }
+        }
+        continue;
+      }
+
+      unclassified.push(seg.text);
+    }
+
+    if (!artistText && unclassified.length > 0) {
+      artistText = unclassified.shift();
+    }
+    if (!albumText && options?.kind === 'song' && unclassified.length > 0) {
+      albumText = unclassified.shift();
+    }
+  }
+
+  if (options?.kind === 'video' && isUserChannelUploader && artistText) {
+    const extractedPerformer = extractPerformerFromVideoTitle(title, artistText);
+    if (extractedPerformer) {
+      artistText = extractedPerformer;
+    }
+  }
+
+  const duration = durationText ? parseDurationToSeconds(durationText) : 0;
+  const formattedDuration = durationText || formatDurationSeconds(duration);
+  const thumbs = renderer?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+  const rawThumb =
+    Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url || '' : '';
+  const thumbnailUrl =
+    upgradeYtmTrackThumbUrl(rawThumb) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  const candidate: TrackSummary = {
+    id: videoId,
+    title,
+    artist: artistText || 'Artista Desconhecido',
+    ...(artistCredits.length > 0 ? { artists: artistCredits } : {}),
+    ...(albumText ? { album: albumText } : {}),
+    duration,
+    formattedDuration,
+    thumbnailUrl,
+  };
+
+  return isValidMusicTrack(candidate) ? candidate : null;
+}
+
+export function parseYtmSearchTracksResponse(
+  data: any,
+  seenIds: Set<string>,
+  options?: { kind?: 'song' | 'video' }
+): SearchPageResult {
+  const shelves: any[] = [];
+
+  const tabs = data?.contents?.tabbedSearchResultsRenderer?.tabs;
+  const firstTab = Array.isArray(tabs) ? tabs[0]?.tabRenderer?.content : undefined;
+  const sections = firstTab?.sectionListRenderer?.contents;
+  if (Array.isArray(sections)) {
+    for (const section of sections) {
+      if (section?.musicShelfRenderer) {
+        shelves.push(section.musicShelfRenderer);
+      }
+    }
+  }
+
+  if (data?.continuationContents?.musicShelfContinuation) {
+    shelves.push(data.continuationContents.musicShelfContinuation);
+  }
+
+  const tracks: TrackSummary[] = [];
+  let continuationToken: string | null = null;
+
+  for (const shelf of shelves) {
+    const nextCont = extractNextContinuation(shelf?.continuations);
+    if (nextCont) {
+      continuationToken = nextCont;
+    }
+
+    const items = Array.isArray(shelf?.contents) ? shelf.contents : [];
+    for (const entry of items) {
+      const track = parseYtmSearchTrackItem(entry?.musicResponsiveListItemRenderer, options);
+      if (track && !seenIds.has(track.id)) {
+        seenIds.add(track.id);
+        tracks.push(track);
+      }
+    }
+  }
+
+  return { tracks, continuationToken };
+}
+
+const QUERY_STOPWORDS = new Set(['de', 'do', 'da', 'dos', 'das', 'the', 'by', 'ft', 'feat', 'part']);
+
+export function extractQueryTokens(query: string): string[] {
+  const normalized = normalizeArtistForMatch(query || '');
+  if (!normalized) return [];
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const tok of normalized.split(/\s+/)) {
+    if (tok.length < 2 || QUERY_STOPWORDS.has(tok) || seen.has(tok)) continue;
+    seen.add(tok);
+    tokens.push(tok);
+  }
+  return tokens;
+}
+
+export function computeTrackQueryCoverage(queryTokens: string[], track: TrackSummary): number {
+  if (queryTokens.length === 0) return 0;
+  const haystack = ` ${normalizeArtistForMatch(`${track.title || ''} ${track.artist || ''}`)} `;
+  let matched = 0;
+  for (const tok of queryTokens) {
+    // Tokens curtos (< 4 chars, ex: "me", "no") exigem palavra inteira para evitar falso positivo por prefixo ("memories", "not")
+    const hits =
+      tok.length < 4 ? haystack.includes(` ${tok} `) : haystack.includes(` ${tok}`);
+    if (hits) {
+      matched += 1;
+    }
+  }
+  return matched / queryTokens.length;
+}
+
+function isKaraokeOrTributeTrack(track: TrackSummary): boolean {
+  return (
+    KARAOKE_OR_TRIBUTE_REGEX.test(track.title || '') ||
+    KARAOKE_OR_TRIBUTE_REGEX.test(track.artist || '')
+  );
+}
+
+export function mergeSongFirstResults(
+  query: string,
+  songs: TrackSummary[],
+  videos: TrackSummary[]
+): TrackSummary[] {
+  const requestedVariants = extractRequestedVariantTokens(query);
+  const anySongMatchesVariant =
+    requestedVariants.length > 0 &&
+    songs.slice(0, 5).some((song) => titleMatchesRequestedVariants(song.title, requestedVariants));
+  const promoteByVariant = requestedVariants.length > 0 && !anySongMatchesVariant;
+
+  const queryTokens = extractQueryTokens(query);
+  const queryAllowsKaraoke = KARAOKE_OR_TRIBUTE_REGEX.test(query || '');
+  const bestTopSongCoverage =
+    !promoteByVariant && queryTokens.length >= 3 && songs.length > 0
+      ? Math.max(...songs.slice(0, 5).map((s) => computeTrackQueryCoverage(queryTokens, s)))
+      : 1;
+  const topSongCoverage =
+    !promoteByVariant && queryTokens.length >= 3 && songs.length > 0
+      ? computeTrackQueryCoverage(queryTokens, songs[0])
+      : 1;
+  const bestTopVideoCoverage =
+    !promoteByVariant && queryTokens.length >= 3 && videos.length > 0
+      ? Math.max(
+          0,
+          ...videos
+            .slice(0, 5)
+            .filter((v) => queryAllowsKaraoke || !isKaraokeOrTributeTrack(v))
+            .map((v) => computeTrackQueryCoverage(queryTokens, v))
+        )
+      : 0;
+  const topVideoCoverage =
+    !promoteByVariant &&
+    queryTokens.length >= 3 &&
+    videos.length > 0 &&
+    (queryAllowsKaraoke || !isKaraokeOrTributeTrack(videos[0]))
+      ? computeTrackQueryCoverage(queryTokens, videos[0])
+      : 0;
+  const hasStrongAbsoluteVideoRelevance =
+    bestTopSongCoverage < 0.75 && bestTopVideoCoverage >= 0.75;
+  const hasClearRelativeVideoLead =
+    bestTopSongCoverage < 0.75 &&
+    topSongCoverage < 0.5 &&
+    topVideoCoverage >= 0.6 &&
+    topVideoCoverage - topSongCoverage >= 0.25;
+  const promoteByRelevance =
+    !promoteByVariant &&
+    queryTokens.length >= 3 &&
+    songs.length > 0 &&
+    videos.length > 0 &&
+    (hasStrongAbsoluteVideoRelevance || hasClearRelativeVideoLead);
+
+  const merged: TrackSummary[] = [];
+  const seenIds = new Set<string>();
+  const songSignatures = new Set<string>();
+
+  const pushUnique = (track: TrackSummary, recordSignature: boolean) => {
+    if (!track?.id || seenIds.has(track.id)) return;
+    seenIds.add(track.id);
+    if (recordSignature) {
+      const sig = buildSongSignature(track);
+      if (sig) songSignatures.add(sig);
+    }
+    merged.push(track);
+  };
+
+  if (promoteByVariant) {
+    const matchingVideos: TrackSummary[] = [];
+    const otherVideos: TrackSummary[] = [];
+    for (const video of videos) {
+      if (titleMatchesRequestedVariants(video.title, requestedVariants)) {
+        matchingVideos.push(video);
+      } else {
+        otherVideos.push(video);
+      }
+    }
+
+    for (const video of matchingVideos) {
+      pushUnique(video, false);
+    }
+    for (const song of songs) {
+      pushUnique(song, true);
+    }
+    for (const video of otherVideos) {
+      if (!video?.id || seenIds.has(video.id)) continue;
+      const sig = buildSongSignature(video);
+      if (sig && songSignatures.has(sig)) continue;
+      pushUnique(video, false);
+    }
+    return merged;
+  }
+
+  if (promoteByRelevance) {
+    const promotedVideos: TrackSummary[] = [];
+    const otherVideos: TrackSummary[] = [];
+    const minVideoCov = hasStrongAbsoluteVideoRelevance ? 0.75 : 0.6;
+    videos.forEach((video, idx) => {
+      const cov = computeTrackQueryCoverage(queryTokens, video);
+      const blockedKaraoke = !queryAllowsKaraoke && isKaraokeOrTributeTrack(video);
+      if (!blockedKaraoke && (cov >= minVideoCov || (idx === 0 && cov >= 0.5))) {
+        promotedVideos.push(video);
+      } else {
+        otherVideos.push(video);
+      }
+    });
+
+    for (const video of promotedVideos) {
+      pushUnique(video, false);
+    }
+    for (const song of songs) {
+      pushUnique(song, true);
+    }
+    for (const video of otherVideos) {
+      if (!video?.id || seenIds.has(video.id)) continue;
+      const sig = buildSongSignature(video);
+      if (sig && songSignatures.has(sig)) continue;
+      pushUnique(video, false);
+    }
+    return merged;
+  }
+
+  for (const song of songs) {
+    pushUnique(song, true);
+  }
+  for (const video of videos) {
+    if (!video?.id || seenIds.has(video.id)) continue;
+    const sig = buildSongSignature(video);
+    if (sig && songSignatures.has(sig)) continue;
+    pushUnique(video, false);
+  }
+
+  return merged;
 }
 
 export function parseYouTubeMusicArtistsResponse(

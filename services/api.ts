@@ -12,6 +12,7 @@ import {
   resetMediaProvider,
   hasRegisteredMediaProvider,
   MediaProvider,
+  TrackArtistCredit,
   TrackSummary,
   ArtistSearchResult,
   SearchPageResult,
@@ -49,6 +50,7 @@ import {
 
 export type {
   MediaProvider,
+  TrackArtistCredit,
   TrackSummary,
   ArtistSearchResult,
   SearchPageResult,

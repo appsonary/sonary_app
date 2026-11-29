@@ -9,7 +9,11 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../../services/mediaProvider';
-import { parseDurationToSeconds, resolveStreamArtist } from '../../services/trackMetadata';
+import {
+  isOfficialArtTrackDescription,
+  parseDurationToSeconds,
+  resolveStreamArtist,
+} from '../../services/trackMetadata';
 import { DEFAULT_REQUEST_TIMEOUT_MS, HttpClient } from './httpClient';
 import { INNERTUBE_STREAM_HEADERS, INNERTUBE_USER_AGENT } from './innerTubeClient';
 import {
@@ -238,6 +242,8 @@ export function createFallbackInstancesClient({
             const rawData: unknown = await response.json();
             let title = 'Faixa Desconhecida';
             let artist = 'Artista Desconhecido';
+            let rawAuthor: string | undefined;
+            let isOfficialArtTrack = false;
             let durationSeconds = 0;
             const thumbnailUrl = `https://i.ytimg.com/vi/${cleanId}/hqdefault.jpg`;
             const streamCandidates: Array<{
@@ -250,6 +256,8 @@ export function createFallbackInstancesClient({
             if (instance.engine === 'piped') {
               const streamData = rawData as StreamResponse;
               title = streamData.title || title;
+              rawAuthor = streamData.uploader;
+              isOfficialArtTrack = isOfficialArtTrackDescription(streamData.description);
               artist = resolveStreamArtist(streamData.uploader, title, streamData.description);
               durationSeconds = parseDurationToSeconds(streamData.duration);
 
@@ -280,6 +288,8 @@ export function createFallbackInstancesClient({
               };
 
               title = invData.title || title;
+              rawAuthor = invData.author;
+              isOfficialArtTrack = isOfficialArtTrackDescription(invData.description);
               artist = resolveStreamArtist(invData.author, title, invData.description);
               durationSeconds = invData.lengthSeconds || 0;
 
@@ -320,6 +330,8 @@ export function createFallbackInstancesClient({
               videoId: cleanId,
               title,
               artist,
+              rawAuthor,
+              isOfficialArtTrack,
               duration: durationSeconds,
               thumbnailUrl,
               streamUrl: selected.url,

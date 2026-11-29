@@ -215,7 +215,9 @@ test('Animation UI-thread audit: zero useNativeDriver: false, isolated useProgre
     'Queue drop must commit basePositionsSV atomically on UI thread in onEnd and keep React DOM order fixed'
   );
   assert.ok(
-    nowPlayingSrc.includes('renderToHardwareTextureAndroid={!isQueueSheetVisible && !showContextMenu}'),
+    /renderToHardwareTextureAndroid=\{\s*!isQueueSheetVisible\s*&&\s*!showContextMenu(?:\s*&&\s*!isArtistPickerVisible)?\s*\}/.test(
+      nowPlayingSrc
+    ),
     'NowPlayingModal must disable outer hardware texture layer when queue or context sheet is open'
   );
   const queueSheetSnippet = nowPlayingSrc.slice(

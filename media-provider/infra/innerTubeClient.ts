@@ -25,6 +25,8 @@ export const YTM_WEB_REMIX_CONTEXT = {
 } as const;
 
 export const YTM_ARTIST_SEARCH_PARAMS = 'EgWKAQIgAWoKEAkQChADEAUQBA%3D%3D';
+export const YTM_SONGS_SEARCH_PARAMS = 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D';
+export const YTM_VIDEOS_SEARCH_PARAMS = 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D';
 
 const VISITOR_CACHE_KEY = 'default';
 
@@ -33,9 +35,18 @@ export interface InnerTubeClient {
   clearVisitorCache(): void;
   postPlayer(videoId: string): Promise<any>;
   postSearch(query: string, continuationToken?: string | null): Promise<any>;
-  postYtmSearch(query: string, params?: string, timeoutMs?: number): Promise<any | null>;
+  postYtmSearch(
+    query: string,
+    params?: string,
+    timeoutMs?: number,
+    continuationToken?: string | null
+  ): Promise<any | null>;
   postYtmNext(videoId: string, continuationToken?: string): Promise<any | null>;
   postYtmBrowse(browseId: string, params?: string, timeoutMs?: number): Promise<any | null>;
+  fetchOEmbed?(
+    videoId: string,
+    timeoutMs?: number
+  ): Promise<{ title?: string; author_name?: string } | null>;
 }
 
 export interface InnerTubeClientDeps {
@@ -189,8 +200,21 @@ export function createInnerTubeClient({
     async postYtmSearch(
       query: string,
       params: string = YTM_ARTIST_SEARCH_PARAMS,
-      timeoutMs: number = 6000
+      timeoutMs: number = 6000,
+      continuationToken?: string | null
     ): Promise<any | null> {
+      const payload: Record<string, unknown> = {
+        context: YTM_WEB_REMIX_CONTEXT,
+      };
+      if (continuationToken) {
+        payload.continuation = continuationToken;
+      } else {
+        payload.query = query;
+        if (params) {
+          payload.params = params;
+        }
+      }
+
       const response = await http.fetch(
         'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
         {
@@ -199,11 +223,7 @@ export function createInnerTubeClient({
             'Content-Type': 'application/json',
             'User-Agent': INNERTUBE_USER_AGENT,
           },
-          body: JSON.stringify({
-            context: YTM_WEB_REMIX_CONTEXT,
-            query,
-            params,
-          }),
+          body: JSON.stringify(payload),
         },
         timeoutMs
       );
@@ -269,6 +289,28 @@ export function createInnerTubeClient({
 
       if (!response.ok) return null;
       return response.json();
+    },
+
+    async fetchOEmbed(
+      videoId: string,
+      timeoutMs: number = 2500
+    ): Promise<{ title?: string; author_name?: string } | null> {
+      if (!videoId) return null;
+      try {
+        const target = encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`);
+        const response = await http.fetch(
+          `https://www.youtube.com/oembed?url=${target}&format=json`,
+          {
+            method: 'GET',
+            headers: { 'User-Agent': INNERTUBE_USER_AGENT },
+          },
+          timeoutMs
+        );
+        if (!response.ok) return null;
+        return (await response.json()) as { title?: string; author_name?: string };
+      } catch {
+        return null;
+      }
     },
   };
 }

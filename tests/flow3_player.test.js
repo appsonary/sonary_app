@@ -15,7 +15,7 @@ const {
   getAllText,
   resetAllMocks,
 } = require('./helpers/testUtils');
-const { mockPlayer, State, RepeatMode } = require('./mocks/trackPlayerMock');
+const { mockPlayer, State, RepeatMode, Event } = require('./mocks/trackPlayerMock');
 const {
   initDatabase,
   savePlaybackSession,
@@ -76,6 +76,115 @@ test.afterEach(() => {
   api.getAudioStream = originalGetAudioStream;
   api.getTrackRadio = originalGetTrackRadio;
   api.getRelatedTracks = originalGetRelatedTracks;
+});
+
+test('Flow 3: PlaybackError retries fresh stream first and aborts stale recovery when user switches tracks', async () => {
+  const origSearchTracks = api.searchTracks;
+  const origGetAudioStream = api.getAudioStream;
+  const origGetTrackRadio = api.getTrackRadio;
+  const origGetRelatedTracks = api.getRelatedTracks;
+
+  let resolveSlowRetry = null;
+  let trackAStreamCalls = 0;
+  let tree;
+
+  try {
+    api.searchTracks = async () => [
+      { id: 'err_track_a', title: 'Track A', artist: 'Artist A', duration: 200, formattedDuration: '3:20', thumbnailUrl: 'https://example.com/a.jpg' },
+      { id: 'err_track_b', title: 'Track B', artist: 'Artist B', duration: 210, formattedDuration: '3:30', thumbnailUrl: 'https://example.com/b.jpg' },
+    ];
+    api.getTrackRadio = async () => ({ tracks: [], continuationToken: null });
+    api.getRelatedTracks = async () => [];
+    api.getAudioStream = async (id) => {
+      if (id === 'err_track_a') {
+        trackAStreamCalls += 1;
+        if (trackAStreamCalls === 2) {
+          return new Promise((resolve) => {
+            resolveSlowRetry = () =>
+              resolve({
+                videoId: 'err_track_a',
+                title: 'Track A',
+                artist: 'Artist A',
+                duration: 200,
+                thumbnailUrl: 'https://example.com/a.jpg',
+                streamUrl: 'https://cdn.example.com/err_track_a_fresh.m4a',
+                mimeType: 'audio/mp4',
+                format: 'm4a',
+                bitrate: 128000,
+              });
+          });
+        }
+      }
+      return {
+        videoId: id,
+        title: id === 'err_track_a' ? 'Track A' : 'Track B',
+        artist: id === 'err_track_a' ? 'Artist A' : 'Artist B',
+        duration: 200,
+        thumbnailUrl: `https://example.com/${id}.jpg`,
+        streamUrl: `https://cdn.example.com/${id}_v${trackAStreamCalls}.m4a`,
+        mimeType: 'audio/mp4',
+        format: 'm4a',
+        bitrate: 128000,
+      };
+    };
+
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+
+    await actAsync(async () => {
+      findInputByPlaceholder(root, 'Buscar faixas').props.onChangeText('err test');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+
+    const trackACard = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Track A')
+    )[0];
+    await actAsync(async () => {
+      trackACard.props.onPress();
+    });
+    assert.strictEqual(mockPlayer.getActiveTrack().id, 'err_track_a');
+
+    mockPlayer.emit(Event.PlaybackError, {
+      code: 'android-io-bad-http-status',
+      message: 'Source error',
+    });
+    await actAsync(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.ok(typeof resolveSlowRetry === 'function', 'PlaybackError must trigger fresh stream retry');
+
+    const trackBCard = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Track B')
+    )[0];
+    await actAsync(async () => {
+      trackBCard.props.onPress();
+    });
+    assert.strictEqual(mockPlayer.getActiveTrack().id, 'err_track_b');
+
+    await actAsync(async () => {
+      resolveSlowRetry();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.strictEqual(
+      mockPlayer.getActiveTrack().id,
+      'err_track_b',
+      'Stale PlaybackError recovery must never hijack playback after user selected another track'
+    );
+  } finally {
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
+    api.searchTracks = origSearchTracks;
+    api.getAudioStream = origGetAudioStream;
+    api.getTrackRadio = origGetTrackRadio;
+    api.getRelatedTracks = origGetRelatedTracks;
+  }
 });
 
 test('Flow 3: Clicking a track in search list starts playback and renders Mini Player', async () => {

@@ -2,11 +2,12 @@
  * Parser puro para painéis de rádio e faixas relacionadas (/youtubei/v1/next).
  */
 
-import { TrackSummary } from '../../services/mediaProvider';
+import { TrackArtistCredit, TrackSummary } from '../../services/mediaProvider';
 import {
   isValidMusicTrack,
   parseDurationToSeconds,
 } from '../../services/trackMetadata';
+import { upgradeYtmTrackThumbUrl } from './searchParsers';
 
 export interface ParsedPlaylistPanel {
   tracks: TrackSummary[];
@@ -60,15 +61,45 @@ export function parsePlaylistPanelItems(
       '3:30';
     const duration = parseDurationToSeconds(lengthText);
     const thumbs = renderer.thumbnail?.thumbnails;
+    const rawThumb =
+      Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url || '' : '';
     const thumbnailUrl =
-      Array.isArray(thumbs) && thumbs.length > 0
-        ? thumbs[thumbs.length - 1].url
-        : `https://i.ytimg.com/vi/${renderer.videoId}/hqdefault.jpg`;
+      upgradeYtmTrackThumbUrl(rawThumb) ||
+      `https://i.ytimg.com/vi/${renderer.videoId}/hqdefault.jpg`;
+
+    const bylineRuns = Array.isArray(renderer.shortBylineText?.runs)
+      ? renderer.shortBylineText.runs
+      : Array.isArray(renderer.longBylineText?.runs)
+        ? renderer.longBylineText.runs
+        : [];
+    const artistCredits: TrackArtistCredit[] = [];
+    const seenCreditKeys = new Set<string>();
+    for (const run of bylineRuns) {
+      const runText = typeof run?.text === 'string' ? run.text.trim() : '';
+      const browseId = run?.navigationEndpoint?.browseEndpoint?.browseId;
+      const pageType =
+        run?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs
+          ?.browseEndpointContextMusicConfig?.pageType;
+      const isArtistRun =
+        pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
+        (typeof browseId === 'string' &&
+          browseId.startsWith('UC') &&
+          pageType !== 'MUSIC_PAGE_TYPE_USER_CHANNEL');
+      if (!runText || !isArtistRun) continue;
+      const key = `${runText.toLowerCase()}::${typeof browseId === 'string' ? browseId : ''}`;
+      if (seenCreditKeys.has(key)) continue;
+      seenCreditKeys.add(key);
+      artistCredits.push({
+        name: runText,
+        ...(typeof browseId === 'string' && browseId.startsWith('UC') ? { id: browseId } : {}),
+      });
+    }
 
     const candidate: TrackSummary = {
       id: renderer.videoId,
       title,
       artist,
+      ...(artistCredits.length > 0 ? { artists: artistCredits } : {}),
       duration,
       formattedDuration: lengthText,
       thumbnailUrl,

@@ -13,13 +13,20 @@ import {
   formatDurationSeconds,
   isGenericArtistName,
 } from '../../services/trackMetadata';
-import { InnerTubeClient } from '../infra/innerTubeClient';
+import {
+  InnerTubeClient,
+  YTM_SONGS_SEARCH_PARAMS,
+} from '../infra/innerTubeClient';
 import { parseArtistBrowsePayload } from '../parsers/browseParsers';
 import {
+  artistCandidateMatchesQuery,
   artistMatchesInferred,
   DEFAULT_ARTIST_SEARCH_LIMIT,
   GENERIC_ARTIST_NAME_REGEX,
+  normalizeArtistForMatch,
   normalizeArtistKey,
+  parseYtmSearchTracksResponse,
+  queryRequestsVideoVariant,
   TITLE_DASH_SEPARATOR_REGEX,
   TRIBUTE_OR_COVER_REGEX,
 } from '../parsers/searchParsers';
@@ -152,6 +159,70 @@ export async function expandSingleArtistWithSimilar(
   }
 }
 
+const OFFICIAL_VIDEO_TAG_STRIP_REGEX =
+  /\s*(?:\((?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyric\s*video|visualizer|audio|hd|4k|hq|clipe\s*oficial|v[íi]deo\s*oficial|[áa]udio\s*oficial)\)|\[(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyric\s*video|visualizer|audio|hd|4k|hq|clipe\s*oficial|v[íi]deo\s*oficial|[áa]udio\s*oficial)\])/gi;
+
+const MAX_ATV_DURATION_DIFF_SEC = 15;
+
+async function tryResolveAtvCounterpart(
+  primaryTrack: TrackSummary,
+  postYtmSearch?: InnerTubeClient['postYtmSearch']
+): Promise<TrackSummary> {
+  if (!postYtmSearch) return primaryTrack;
+  if (isGenericArtistName(primaryTrack.artist)) return primaryTrack;
+
+  const rawTitleWithoutOfficial = (primaryTrack.title || '')
+    .replace(/\s*\|\s*.*$/, '')
+    .replace(OFFICIAL_VIDEO_TAG_STRIP_REGEX, '')
+    .trim();
+  if (!rawTitleWithoutOfficial || queryRequestsVideoVariant(rawTitleWithoutOfficial)) {
+    return primaryTrack;
+  }
+
+  const meta = extractTrackMetadata(primaryTrack.title, primaryTrack.artist);
+  const targetTitleNorm = normalizeArtistForMatch(meta.cleanTitle || '');
+  const targetArtist = cleanArtistSeedName(meta.primaryArtist || primaryTrack.artist);
+  if (!targetTitleNorm || !targetArtist) return primaryTrack;
+
+  try {
+    const data = await postYtmSearch(
+      `${targetArtist} ${meta.cleanTitle}`,
+      YTM_SONGS_SEARCH_PARAMS,
+      4000
+    );
+    if (!data) return primaryTrack;
+
+    const candidates = parseYtmSearchTracksResponse(data, new Set<string>(), {
+      kind: 'song',
+    }).tracks.slice(0, 5);
+
+    for (const atv of candidates) {
+      const atvMeta = extractTrackMetadata(atv.title, atv.artist);
+      const atvTitleNorm = normalizeArtistForMatch(atvMeta.cleanTitle || atv.title);
+      if (atvTitleNorm !== targetTitleNorm) continue;
+
+      const artistMatched =
+        artistCandidateMatchesQuery(atv.artist, targetArtist) ||
+        artistCandidateMatchesQuery(atvMeta.primaryArtist || '', targetArtist);
+      if (!artistMatched) continue;
+
+      if (
+        atv.duration > 0 &&
+        primaryTrack.duration > 0 &&
+        Math.abs(atv.duration - primaryTrack.duration) > MAX_ATV_DURATION_DIFF_SEC
+      ) {
+        continue;
+      }
+
+      return atv;
+    }
+  } catch {
+    // Fallback silencioso para manter o videoId exato do link
+  }
+
+  return primaryTrack;
+}
+
 export interface ResolveDirectLinkDeps {
   getAudioStream: (mediaId: string) => Promise<AudioStreamResult>;
   getRelatedTracks: (
@@ -161,6 +232,7 @@ export interface ResolveDirectLinkDeps {
   ) => Promise<TrackSummary[]>;
   searchArtists: (query: string, limit?: number) => Promise<ArtistSearchResult[]>;
   postYtmBrowse: InnerTubeClient['postYtmBrowse'];
+  postYtmSearch?: InnerTubeClient['postYtmSearch'];
 }
 
 export function createResolveDirectLinkUseCase({
@@ -168,6 +240,7 @@ export function createResolveDirectLinkUseCase({
   getRelatedTracks,
   searchArtists,
   postYtmBrowse,
+  postYtmSearch,
 }: ResolveDirectLinkDeps) {
   return async function resolveDirectLink(videoId: string): Promise<SearchPageResult> {
     let stream: AudioStreamResult;
@@ -179,17 +252,20 @@ export function createResolveDirectLinkUseCase({
       );
     }
 
-    const resolvedId = stream.videoId || videoId;
+    const initialId = stream.videoId || videoId;
     const duration = Math.max(0, Math.floor(stream.duration || 0));
-    const primaryTrack: TrackSummary = {
-      id: resolvedId,
+    const initialTrack: TrackSummary = {
+      id: initialId,
       title: stream.title || 'Faixa Desconhecida',
       artist: stream.artist || 'Artista Desconhecido',
       duration,
       formattedDuration: formatDurationSeconds(duration),
       thumbnailUrl:
-        stream.thumbnailUrl || `https://i.ytimg.com/vi/${resolvedId}/hqdefault.jpg`,
+        stream.thumbnailUrl || `https://i.ytimg.com/vi/${initialId}/hqdefault.jpg`,
     };
+
+    const primaryTrack = await tryResolveAtvCounterpart(initialTrack, postYtmSearch);
+    const resolvedId = primaryTrack.id;
 
     const extractedMeta = extractTrackMetadata(primaryTrack.title, primaryTrack.artist);
     const titleDashParts = (primaryTrack.title || '').split(TITLE_DASH_SEPARATOR_REGEX);

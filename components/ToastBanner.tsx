@@ -9,13 +9,12 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { AlertCircle, CheckCircle2, Info } from 'lucide-react-native';
 import { getEaseOutCubic } from '../theme';
 
 export type ToastVariant = 'success' | 'error' | 'info';
 
 export const TOAST_ANIMATION_MS = 220;
-export const DEFAULT_TOAST_HEIGHT = 38;
+export const DEFAULT_TOAST_HEIGHT = 30;
 
 export const TOAST_VARIANT_COLORS: Record<ToastVariant, string> = {
   success: '#1F8A3B',
@@ -151,13 +150,6 @@ export function ToastBanner({
                 : 'Fechar notificação de sucesso'
           }
         >
-          {isError ? (
-            <AlertCircle color="#FFFFFF" size={15} strokeWidth={2.2} />
-          ) : isInfo ? (
-            <Info color="#FFFFFF" size={15} strokeWidth={2.2} />
-          ) : (
-            <CheckCircle2 color="#FFFFFF" size={15} strokeWidth={2.2} />
-          )}
           <Text style={styles.toastText} numberOfLines={2} ellipsizeMode="tail">
             {rendered.message}
           </Text>
@@ -184,18 +176,16 @@ const styles = StyleSheet.create({
   toastTouchable: {
     width: '100%',
     minHeight: DEFAULT_TOAST_HEIGHT,
-    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
     paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingVertical: 5,
   },
   toastText: {
     color: '#FFFFFF',
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '600',
-    lineHeight: 17,
+    lineHeight: 16,
     textAlign: 'center',
     flexShrink: 1,
   },

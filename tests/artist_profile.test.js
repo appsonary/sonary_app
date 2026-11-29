@@ -1441,3 +1441,614 @@ test('Release - Topic Regression: App preserves valid track artist/artwork over 
   }
 });
 
+test('Content ID Cover Regression: App reconciles Live Lounge cover from Justin Timberlake to Jorja Smith via /player and syncs search list + TrackPlayer + NowPlayingModal profile', async () => {
+  const originalSearchTracksPage = api.searchTracksPage;
+  const originalGetAudioStream = api.getAudioStream;
+  const originalGetTrackRadio = api.getTrackRadio;
+  const originalGetRelatedTracks = api.getRelatedTracks;
+  const originalGetArtistProfile = api.getArtistProfile;
+  const originalGetTrackLyrics = api.getTrackLyrics;
+
+  const profileRequests = [];
+
+  try {
+    api.searchTracksPage = async () => ({
+      tracks: [
+        {
+          id: '-7s5pAQw9-g',
+          title: 'Cry Me a River',
+          artist: 'Justin Timberlake',
+          duration: 218,
+          formattedDuration: '3:38',
+          thumbnailUrl: 'https://i.ytimg.com/vi/-7s5pAQw9-g/hq720.jpg',
+        },
+      ],
+      artists: [],
+      continuationToken: null,
+    });
+    api.getAudioStream = async () => ({
+      videoId: '-7s5pAQw9-g',
+      title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+      artist: 'Jorja Smith',
+      rawAuthor: 'BBC Radio 1',
+      isOfficialArtTrack: false,
+      duration: 217,
+      thumbnailUrl: 'https://i.ytimg.com/vi/-7s5pAQw9-g/hqdefault.jpg',
+      streamUrl: 'https://cdn.example.com/jorja_cover.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    api.getTrackRadio = async () => ({ tracks: [], continuationToken: null });
+    api.getRelatedTracks = async () => [];
+    api.getTrackLyrics = async () => null;
+    api.getArtistProfile = async (name) => {
+      profileRequests.push(name);
+      return {
+        name,
+        channelId: 'UC_JorjaSmith',
+        avatarUrl: 'https://lh3.googleusercontent.com/jorja=w240-h240',
+        topTracks: [],
+        albums: [],
+        singles: [],
+      };
+    };
+
+    let tree;
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+
+    const input = findInputByPlaceholder(root, 'Buscar faixas');
+    await actAsync(async () => {
+      input.props.onChangeText('jorja smith cry me a river');
+    });
+    const searchBtn = findSearchActionButton(root);
+    await actAsync(async () => {
+      searchBtn.props.onPress();
+    });
+
+    const trackBtn = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Cry Me a River')
+    )[0];
+    await actAsync(async () => {
+      trackBtn.props.onPress();
+    });
+
+    const active = mockPlayer.getActiveTrack();
+    assert.ok(active, 'Track must be active in TrackPlayer');
+    assert.strictEqual(active.id, '-7s5pAQw9-g');
+    assert.strictEqual(active.title, 'Cry Me a River');
+    assert.strictEqual(
+      active.artist,
+      'Jorja Smith',
+      'TrackPlayer must reconcile Content ID artist to real performer Jorja Smith'
+    );
+
+    const renderedText = getAllText(root);
+    assert.strictEqual(
+      renderedText.includes('Justin Timberlake'),
+      false,
+      'Search list card must sync from Content ID "Justin Timberlake" to "Jorja Smith"'
+    );
+    assert.ok(renderedText.includes('Jorja Smith'), 'Healed performer "Jorja Smith" must appear on screen');
+
+    // Expand NowPlayingModal from MiniPlayer and verify it fetches + opens Jorja Smith's profile (not Justin Timberlake)
+    const miniExpand = root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        typeof n.props.accessibilityLabel === 'string' &&
+        n.props.accessibilityLabel.includes('Toque para expandir player')
+    );
+    await actAsync(async () => {
+      miniExpand.props.onPress();
+    });
+    assert.ok(
+      profileRequests.includes('Jorja Smith'),
+      `NowPlayingModal must fetch artist profile for "Jorja Smith" (got: ${JSON.stringify(profileRequests)})`
+    );
+    assert.strictEqual(
+      profileRequests.includes('Justin Timberlake'),
+      false,
+      'NowPlayingModal must never fetch artist profile for Content ID author "Justin Timberlake"'
+    );
+
+    const openArtistBtn = root.find(
+      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir perfil do artista'
+    );
+    await actAsync(async () => {
+      openArtistBtn.props.onPress();
+    });
+    const profileModal = root.findByProps({ testID: 'artist-profile-modal' });
+    assert.ok(
+      getAllText(profileModal).includes('Jorja Smith'),
+      'Opening artist profile from NowPlayingModal must display "Jorja Smith"'
+    );
+
+    await actAsync(async () => {
+      tree.unmount();
+    });
+  } finally {
+    api.searchTracksPage = originalSearchTracksPage;
+    api.getAudioStream = originalGetAudioStream;
+    api.getTrackRadio = originalGetTrackRadio;
+    api.getRelatedTracks = originalGetRelatedTracks;
+    api.getArtistProfile = originalGetArtistProfile;
+    api.getTrackLyrics = originalGetTrackLyrics;
+  }
+});
+
+test('Multi-Artist Collab Picker: Kehlani e COLORS shows Spotify-style artist picker and opens each real channel, while Henrique e Juliano opens directly', async () => {
+  const NowPlayingModal = require('../components/NowPlayingModal').default;
+  const originalSearchTracksPage = api.searchTracksPage;
+  const originalGetAudioStream = api.getAudioStream;
+  const originalGetTrackRadio = api.getTrackRadio;
+  const originalGetRelatedTracks = api.getRelatedTracks;
+  const originalGetArtistProfile = api.getArtistProfile;
+  const originalGetTrackLyrics = api.getTrackLyrics;
+
+  const profileCalls = [];
+
+  try {
+    api.searchTracksPage = async (query) => {
+      if (query === 'henrique e juliano') {
+        return {
+          tracks: [
+            {
+              id: 'hej_track_1',
+              title: 'Liberdade Provisória',
+              artist: 'Henrique e Juliano',
+              artists: [{ name: 'Henrique e Juliano', id: 'UC_hej_official' }],
+              duration: 185,
+              formattedDuration: '3:05',
+              thumbnailUrl: 'https://lh3.googleusercontent.com/hej=w544-h544',
+            },
+          ],
+          artists: [],
+          continuationToken: null,
+        };
+      }
+      return {
+        tracks: [
+          {
+            id: 'folded_col1',
+            title: 'Folded - A COLORS SHOW',
+            artist: 'Kehlani e COLORS',
+            artists: [
+              { name: 'Kehlani', id: 'UCONwFIjhxe4MR2sY3Cv0adA' },
+              { name: 'COLORS', id: 'UCwCjP1efcw7BH7JvUgO788A' },
+            ],
+            duration: 262,
+            formattedDuration: '4:22',
+            thumbnailUrl: 'https://lh3.googleusercontent.com/folded=w544-h544',
+          },
+        ],
+        artists: [],
+        continuationToken: null,
+      };
+    };
+
+    api.getAudioStream = async (videoId) => ({
+      videoId,
+      title: videoId === 'hej_track_1' ? 'Liberdade Provisória' : 'Folded - A COLORS SHOW',
+      artist: videoId === 'hej_track_1' ? 'Henrique e Juliano' : 'Kehlani e COLORS',
+      rawAuthor: videoId === 'hej_track_1' ? 'Henrique e Juliano - Topic' : 'Kehlani - Topic',
+      isOfficialArtTrack: true,
+      duration: 262,
+      thumbnailUrl: 'https://i.ytimg.com/vi/folded_col1/hqdefault.jpg',
+      streamUrl: `https://cdn.example.com/${videoId}.m4a`,
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    api.getTrackRadio = async () => ({ tracks: [], continuationToken: null });
+    api.getRelatedTracks = async () => [];
+    api.getTrackLyrics = async () => null;
+    api.getArtistProfile = async (name, channelId) => {
+      profileCalls.push({ name, channelId });
+      const resolvedId =
+        channelId ||
+        (name === 'Kehlani'
+          ? 'UCONwFIjhxe4MR2sY3Cv0adA'
+          : name === 'COLORS'
+            ? 'UCwCjP1efcw7BH7JvUgO788A'
+            : name === 'Henrique e Juliano'
+              ? 'UC_hej_official'
+              : undefined);
+      return {
+        name,
+        channelId: resolvedId,
+        avatarUrl: `https://lh3.googleusercontent.com/${name.replace(/\W+/g, '')}=w240-h240`,
+        topTracks: [],
+        albums: [],
+        singles: [],
+      };
+    };
+
+    let tree;
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+
+    // 1. Search and play "Folded - A COLORS SHOW" (Kehlani e COLORS)
+    const input = findInputByPlaceholder(root, 'Buscar faixas');
+    await actAsync(async () => {
+      input.props.onChangeText('a colors show');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+    const trackBtn = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Folded - A COLORS SHOW')
+    )[0];
+    await actAsync(async () => {
+      trackBtn.props.onPress();
+    });
+
+    // Expand NowPlayingModal -> preloads primary artist Kehlani with exact channelId (never "Folded" or "Kehlani e COLORS")
+    const miniExpand = root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        typeof n.props.accessibilityLabel === 'string' &&
+        n.props.accessibilityLabel.includes('Toque para expandir player')
+    );
+    await actAsync(async () => {
+      miniExpand.props.onPress();
+    });
+    assert.ok(
+      profileCalls.some((c) => c.name === 'Kehlani' && c.channelId === 'UCONwFIjhxe4MR2sY3Cv0adA'),
+      `Must preload Kehlani using exact channelId (calls: ${JSON.stringify(profileCalls)})`
+    );
+    assert.strictEqual(
+      profileCalls.some((c) => c.name === 'Folded' || c.name === 'Kehlani e COLORS'),
+      false,
+      'Must NEVER look up fake artist "Folded" or "Kehlani e COLORS"'
+    );
+
+    // 2. Tap artist name in NowPlayingModal -> opens Spotify-style artist picker sheet
+    const artistHeaderBtn = root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Ver perfil de Kehlani e COLORS'
+    );
+    await actAsync(async () => {
+      artistHeaderBtn.props.onPress();
+    });
+    const pickerSheet = root.findByProps({ testID: 'artist-picker-sheet' });
+    assert.ok(pickerSheet, 'Multi-artist collab must open artist picker sheet');
+    assert.ok(getAllText(pickerSheet).includes('Kehlani'));
+    assert.ok(getAllText(pickerSheet).includes('COLORS'));
+    const dismissPanWhilePickerOpen = root.findByProps({ testID: 'player-dismiss-pan' });
+    assert.strictEqual(
+      dismissPanWhilePickerOpen.props.enabled,
+      false,
+      'Background player dismiss gesture must be disabled while artist picker sheet is open'
+    );
+
+    // 3. Choose COLORS -> opens COLORS official profile with exact channelId
+    const colorsOption = root.find(
+      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir perfil de COLORS'
+    );
+    await actAsync(async () => {
+      colorsOption.props.onPress();
+    });
+    assert.strictEqual(
+      root.findAllByProps({ testID: 'artist-picker-sheet' }).length,
+      0,
+      'Picker sheet must close after selecting an artist'
+    );
+    const colorsModal = root.findByProps({ testID: 'artist-profile-modal' });
+    assert.ok(getAllText(colorsModal).includes('COLORS'));
+    assert.ok(
+      profileCalls.some((c) => c.name === 'COLORS' && c.channelId === 'UCwCjP1efcw7BH7JvUgO788A'),
+      'Selecting COLORS from picker must fetch COLORS official channelId'
+    );
+
+    await actAsync(async () => {
+      tree.unmount();
+    });
+
+    // 4. Single duo ("Henrique e Juliano") must NEVER open artist picker and opens profile directly
+    const openedDuoCalls = [];
+    let duoModalTree;
+    await actAsync(async () => {
+      duoModalTree = renderer.create(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          onClose: () => {},
+          track: {
+            id: 'hej_track_1',
+            url: 'https://cdn.example.com/hej.m4a',
+            title: 'Liberdade Provisória',
+            artist: 'Henrique e Juliano',
+            duration: 185,
+          },
+          trackArtists: [{ name: 'Henrique e Juliano', id: 'UC_hej_official' }],
+          isPlaying: true,
+          isBuffering: false,
+          onTogglePlay: () => {},
+          onSkipNext: () => {},
+          onSkipPrevious: () => {},
+          onOpenArtistProfile: (params) => openedDuoCalls.push(params),
+        })
+      );
+    });
+    const duoArtistBtn = duoModalTree.root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Ver perfil de Henrique e Juliano'
+    );
+    await actAsync(async () => {
+      duoArtistBtn.props.onPress();
+    });
+    assert.strictEqual(
+      duoModalTree.root.findAllByProps({ testID: 'artist-picker-sheet' }).length,
+      0,
+      'Single duo "Henrique e Juliano" must NOT open artist picker sheet'
+    );
+    assert.strictEqual(openedDuoCalls.length, 1);
+    assert.strictEqual(openedDuoCalls[0].artistName, 'Henrique e Juliano');
+    assert.strictEqual(openedDuoCalls[0].channelId, 'UC_hej_official');
+
+    await actAsync(async () => {
+      duoModalTree.unmount();
+    });
+
+    // 5. Legacy saved collab without trackArtists still falls back to Spotify-style picker when full string fails to match a single artist
+    api.getArtistProfile = async (name) => {
+      if (name === 'Kehlani e COLORS') {
+        return {
+          name: 'Kehlani',
+          channelId: 'UCONwFIjhxe4MR2sY3Cv0adA',
+          avatarUrl: 'https://lh3.googleusercontent.com/kehlani=w240-h240',
+          topTracks: [],
+          albums: [],
+          singles: [],
+        };
+      }
+      return {
+        name,
+        channelId: 'UC_other',
+        avatarUrl: '',
+        topTracks: [],
+        albums: [],
+        singles: [],
+      };
+    };
+    let legacyModalTree;
+    await actAsync(async () => {
+      legacyModalTree = renderer.create(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          onClose: () => {},
+          track: {
+            id: 'legacy_colors_1',
+            url: 'https://cdn.example.com/folded.m4a',
+            title: 'Folded - A COLORS SHOW',
+            artist: 'Kehlani e COLORS',
+            duration: 262,
+          },
+          isPlaying: true,
+          isBuffering: false,
+          onTogglePlay: () => {},
+          onSkipNext: () => {},
+          onSkipPrevious: () => {},
+          onOpenArtistProfile: () => {},
+        })
+      );
+    });
+    const legacyArtistBtn = legacyModalTree.root.find(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Ver perfil de Kehlani e COLORS'
+    );
+    await actAsync(async () => {
+      legacyArtistBtn.props.onPress();
+    });
+    const legacyPicker = legacyModalTree.root.findByProps({ testID: 'artist-picker-sheet' });
+    assert.ok(legacyPicker, 'Legacy collab track without trackArtists must still open artist picker');
+    assert.ok(getAllText(legacyPicker).includes('Kehlani'));
+    assert.ok(getAllText(legacyPicker).includes('COLORS'));
+
+    await actAsync(async () => {
+      legacyModalTree.unmount();
+    });
+  } finally {
+    api.searchTracksPage = originalSearchTracksPage;
+    api.getAudioStream = originalGetAudioStream;
+    api.getTrackRadio = originalGetTrackRadio;
+    api.getRelatedTracks = originalGetRelatedTracks;
+    api.getArtistProfile = originalGetArtistProfile;
+    api.getTrackLyrics = originalGetTrackLyrics;
+  }
+});
+
+test('App Integration: playing a video with Content ID masked title heals TrackPlayer and search result card via /player', async () => {
+  const originalSearchTracksPage = api.searchTracksPage;
+  const originalGetAudioStream = api.getAudioStream;
+  const originalGetTrackRadio = api.getTrackRadio;
+  const originalGetRelatedTracks = api.getRelatedTracks;
+  const originalGetArtistProfile = api.getArtistProfile;
+  const originalGetTrackLyrics = api.getTrackLyrics;
+
+  try {
+    api.getTrackRadio = async () => ({ tracks: [], continuationToken: null });
+    api.getRelatedTracks = async () => [];
+    api.getTrackLyrics = async () => null;
+    api.getArtistProfile = async (name, channelId) => ({
+      name,
+      channelId: channelId || 'UC_JorjaSmith',
+      avatarUrl: '',
+      topTracks: [],
+      albums: [],
+      singles: [],
+    });
+    api.searchTracksPage = async () => ({
+      tracks: [
+        {
+          id: 'fYwRsJAPfec',
+          title: 'Blue Lights (part. Dosseh)',
+          artist: 'Jorja Smith',
+          artists: [{ name: 'Jorja Smith', id: 'UC2jJdNE6vzv_lv18QOfjUyQ' }],
+          duration: 219,
+          formattedDuration: '3:39',
+          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+        },
+      ],
+      artists: [],
+      continuationToken: null,
+    });
+    api.getAudioStream = async (videoId) => ({
+      videoId,
+      title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+      artist: 'Jorja Smith',
+      rawAuthor: 'COLORS',
+      isOfficialArtTrack: false,
+      duration: 219,
+      thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+      streamUrl: 'https://cdn.example.com/colors_blue_lights.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+
+    let tree;
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+
+    const input = findInputByPlaceholder(root, 'Buscar faixas');
+    await actAsync(async () => {
+      input.props.onChangeText('Jorja Smith - Blue Lights | A COLORS SHOW');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+
+    const trackBtn = root.findAll(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Tocar Blue Lights (part. Dosseh) de Jorja Smith'
+    )[0];
+    assert.ok(trackBtn, 'Initial search result card must render before playback');
+
+    await actAsync(async () => {
+      trackBtn.props.onPress();
+    });
+
+    const allTexts = getAllText(root);
+    assert.ok(
+      allTexts.includes('Blue Lights | A COLORS SHOW'),
+      'Search card and player UI must heal masked title to "Blue Lights | A COLORS SHOW"'
+    );
+    assert.strictEqual(
+      allTexts.includes('Blue Lights (part. Dosseh)'),
+      false,
+      'Masked Content ID title must no longer appear in searchResults or player UI'
+    );
+    const activeTrack = await mockPlayer.getActiveTrack();
+    assert.strictEqual(
+      activeTrack?.title,
+      'Blue Lights | A COLORS SHOW',
+      'TrackPlayer active track must store the healed title'
+    );
+
+    // 2. Auto-enqueued radio track with Content ID masked title must also heal in TrackPlayer queue
+    api.getTrackRadio = async () => ({
+      tracks: [
+        {
+          id: 'queued_colors_1',
+          title: 'Blue Lights (part. Dosseh)',
+          artist: 'Jorja Smith',
+          duration: 219,
+          formattedDuration: '3:39',
+          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+        },
+      ],
+      continuationToken: null,
+    });
+    api.searchTracksPage = async () => ({
+      tracks: [
+        {
+          id: 'seed_clean_1',
+          title: 'On My Mind',
+          artist: 'Jorja Smith',
+          duration: 182,
+          formattedDuration: '3:02',
+          thumbnailUrl: 'https://example.com/omm.jpg',
+        },
+      ],
+      artists: [],
+      continuationToken: null,
+    });
+    api.getAudioStream = async (videoId) => {
+      if (videoId === 'queued_colors_1') {
+        return {
+          videoId,
+          title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+          artist: 'Jorja Smith',
+          rawAuthor: 'COLORS',
+          isOfficialArtTrack: false,
+          duration: 219,
+          thumbnailUrl: 'https://i.ytimg.com/vi/fYwRsJAPfec/hqdefault.jpg',
+          streamUrl: 'https://cdn.example.com/colors_queued.m4a',
+          mimeType: 'audio/mp4',
+          format: 'm4a',
+          bitrate: 128000,
+        };
+      }
+      return {
+        videoId,
+        title: 'On My Mind',
+        artist: 'Jorja Smith',
+        rawAuthor: 'Jorja Smith - Topic',
+        isOfficialArtTrack: true,
+        duration: 182,
+        thumbnailUrl: 'https://example.com/omm.jpg',
+        streamUrl: 'https://cdn.example.com/omm.m4a',
+        mimeType: 'audio/mp4',
+        format: 'm4a',
+        bitrate: 128000,
+      };
+    };
+
+    await actAsync(async () => {
+      input.props.onChangeText('On My Mind Jorja Smith');
+    });
+    await actAsync(async () => {
+      findSearchActionButton(root).props.onPress();
+    });
+    const seedBtn = root.findAll(
+      (n) =>
+        n.type === 'TouchableOpacity' &&
+        n.props.accessibilityLabel === 'Tocar On My Mind de Jorja Smith'
+    )[0];
+    assert.ok(seedBtn);
+    await actAsync(async () => {
+      seedBtn.props.onPress();
+    });
+
+    const queuedTrack = mockPlayer.queue.find((t) => t.id === 'queued_colors_1');
+    assert.ok(queuedTrack, 'Auto-enqueued radio track must be present in TrackPlayer queue');
+    assert.strictEqual(
+      queuedTrack.title,
+      'Blue Lights | A COLORS SHOW',
+      'enqueueTrack must also heal Content ID masked titles via pickPreferredTrackTitle'
+    );
+
+    await actAsync(async () => {
+      tree.unmount();
+    });
+  } finally {
+    api.searchTracksPage = originalSearchTracksPage;
+    api.getAudioStream = originalGetAudioStream;
+    api.getTrackRadio = originalGetTrackRadio;
+    api.getRelatedTracks = originalGetRelatedTracks;
+    api.getArtistProfile = originalGetArtistProfile;
+    api.getTrackLyrics = originalGetTrackLyrics;
+  }
+});
+

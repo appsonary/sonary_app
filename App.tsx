@@ -89,6 +89,7 @@ import {
 import {
   ArtistProfile,
   ArtistSearchResult,
+  TrackArtistCredit,
   TrackSummary,
   extractDirectMediaId,
   searchTracksPage,
@@ -99,7 +100,11 @@ import {
   getTrackRadio,
   getArtistRadio,
 } from './services/api';
-import { pickPreferredTrackArtist } from './services/trackMetadata';
+import {
+  isGenericArtistName,
+  pickPreferredTrackArtist,
+  pickPreferredTrackTitle,
+} from './services/trackMetadata';
 import {
   setupPlayer,
   playTrack,
@@ -134,6 +139,7 @@ import {
 } from './services/player';
 import {
   downloadTrackFile,
+  DownloadCancelledError,
   isTrackDownloaded,
   getLocalTrackUri,
   deleteDownloadedTrack,
@@ -524,6 +530,19 @@ export default function App() {
   const nativeActiveTrack = useActiveTrack();
   const [restoredSession, setRestoredSession] = useState<PlaybackSessionState | null>(null);
   const recoveringTrackIdRef = React.useRef<string | null>(null);
+  const retriedStreamKeyRef = React.useRef<string | null>(null);
+  const trackArtistsMapRef = React.useRef<Map<string, TrackArtistCredit[]>>(new Map());
+  const rememberTrackArtists = React.useCallback((track?: PlayableTrack | null) => {
+    if (!track?.id || !('artists' in track) || !Array.isArray(track.artists) || track.artists.length === 0) {
+      return;
+    }
+    const map = trackArtistsMapRef.current;
+    if (map.size >= 300 && !map.has(track.id)) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey) map.delete(oldestKey);
+    }
+    map.set(track.id, track.artists);
+  }, []);
   const activeTrack: Track | undefined =
     nativeActiveTrack ??
     (restoredSession
@@ -655,13 +674,29 @@ export default function App() {
       if (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) {
         return false;
       }
+      const resolvedQueuedArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
+        trackTitle: track.title,
+        streamTitle: streamInfo.title,
+        streamAuthor: streamInfo.rawAuthor,
+        isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+      });
+      const resolvedQueuedTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
+        trackArtist: resolvedQueuedArtist,
+        streamAuthor: streamInfo.rawAuthor,
+        isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+      });
+      if (resolvedQueuedArtist !== track.artist) {
+        trackArtistsMapRef.current.delete(track.id);
+      } else {
+        rememberTrackArtists(track);
+      }
       queuedTrackIdsRef.current.add(track.id);
       await addTracksToQueue([
         {
           id: track.id,
           url: streamInfo.streamUrl,
-          title: track.title || streamInfo.title,
-          artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+          title: resolvedQueuedTitle || streamInfo.title,
+          artist: resolvedQueuedArtist,
           artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || track.duration,
           userAgent: streamInfo.userAgent,
@@ -1006,9 +1041,14 @@ export default function App() {
       }
 
       console.warn('[App] PlaybackError capturado:', event);
+      const errorEpoch = queueGenerationRef.current;
       setIsLoadingAudio(false);
 
-      const failedTrack = nativeActiveTrack ?? (await getActiveTrack().catch(() => undefined));
+      const failedTrack =
+        (await getActiveTrack().catch(() => undefined)) ?? nativeActiveTrack;
+      if (queueGenerationRef.current !== errorEpoch) {
+        return;
+      }
 
       // Arquivo local do dispositivo corrompido ou incompatível em tempo de execução:
       // marca no SQLite para destacar na tela e nunca tenta fallback HTTP/MediaProvider
@@ -1016,33 +1056,87 @@ export default function App() {
         const reason = 'Arquivo corrompido ou formato incompatível';
         await markLocalTrackCorrupted(failedTrack.id, true, reason).catch(() => {});
         await loadOfflineTracks().catch(() => {});
+        if (queueGenerationRef.current !== errorEpoch) {
+          return;
+        }
         showToast(`Arquivo corrompido: "${failedTrack.title || 'Áudio local'}"`, 'error');
         setErrorMessage(
           `Arquivo local corrompido ou incompatível: "${failedTrack.title || 'Áudio local'}".`
         );
         const advanced = await skipToNext().catch(() => false);
-        if (!advanced) {
+        if (!advanced && queueGenerationRef.current === errorEpoch) {
           await resetPlayer().catch(() => {});
         }
         return;
       }
 
-      // Se o player encontrou erro em um stream remoto, aciona fallback resiliente via download local
+      // Recuperação em 2 estágios para stream remoto: 1) novo stream com visitorData limpo; 2) fallback offline via OkHttp
       if (failedTrack && !downloadedIds.has(failedTrack.id)) {
-        if (recoveringTrackIdRef.current === failedTrack.id) {
+        const recoveryKey = `${errorEpoch}:${failedTrack.id}`;
+        if (recoveringTrackIdRef.current === recoveryKey) {
           return;
         }
-        recoveringTrackIdRef.current = failedTrack.id;
-        setErrorMessage(
-          'Stream bloqueado pelo servidor. Sincronizando faixa para reprodução offline direta...'
-        );
+        recoveringTrackIdRef.current = recoveryKey;
+        const shouldAttemptStreamRetry = retriedStreamKeyRef.current !== recoveryKey;
+        if (shouldAttemptStreamRetry) {
+          retriedStreamKeyRef.current = recoveryKey;
+        } else {
+          setErrorMessage(
+            'Stream bloqueado pelo servidor. Sincronizando faixa para reprodução offline direta...'
+          );
+        }
         try {
           invalidateStreamCache(failedTrack.id);
           const streamInfo = await getAudioStream(failedTrack.id);
+          if (queueGenerationRef.current !== errorEpoch) {
+            return;
+          }
+
+          const resolvedFailedArtist = pickPreferredTrackArtist(
+            failedTrack.artist,
+            streamInfo.artist,
+            {
+              trackTitle: failedTrack.title,
+              streamTitle: streamInfo.title,
+              streamAuthor: streamInfo.rawAuthor,
+              isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+            }
+          );
+          const resolvedFailedTitle = pickPreferredTrackTitle(
+            failedTrack.title,
+            streamInfo.title,
+            {
+              trackArtist: resolvedFailedArtist,
+              streamAuthor: streamInfo.rawAuthor,
+              isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+            }
+          );
+
+          if (shouldAttemptStreamRetry) {
+            await playTrack({
+              id: failedTrack.id,
+              url: streamInfo.streamUrl,
+              title: resolvedFailedTitle || streamInfo.title,
+              artist: resolvedFailedArtist,
+              artwork:
+                typeof failedTrack.artwork === 'string' && failedTrack.artwork
+                  ? failedTrack.artwork
+                  : streamInfo.thumbnailUrl,
+              duration: streamInfo.duration || failedTrack.duration,
+              userAgent: streamInfo.userAgent,
+              headers: streamInfo.headers,
+              contentType: streamInfo.mimeType,
+            });
+            if (queueGenerationRef.current === errorEpoch) {
+              setErrorMessage(null);
+            }
+            return;
+          }
+
           const trackSummary: TrackSummary = {
             id: failedTrack.id,
-            title: failedTrack.title || 'Música',
-            artist: failedTrack.artist || 'Artista',
+            title: resolvedFailedTitle || failedTrack.title || 'Música',
+            artist: resolvedFailedArtist || 'Artista',
             duration: failedTrack.duration || 0,
             formattedDuration: formatSeconds(failedTrack.duration),
             thumbnailUrl:
@@ -1057,9 +1151,16 @@ export default function App() {
             trackSummary,
             streamInfo.streamUrl,
             undefined,
-            fallbackHeaders
+            fallbackHeaders,
+            { shouldAbort: () => queueGenerationRef.current !== errorEpoch }
           );
+          if (queueGenerationRef.current !== errorEpoch) {
+            return;
+          }
           await loadOfflineTracks();
+          if (queueGenerationRef.current !== errorEpoch) {
+            return;
+          }
           await playTrack({
             id: downloaded.id,
             url: downloaded.localAudioUri,
@@ -1068,15 +1169,25 @@ export default function App() {
             artwork: downloaded.localArtworkUri,
             duration: downloaded.duration,
           });
-          setErrorMessage(null);
+          if (queueGenerationRef.current === errorEpoch) {
+            setErrorMessage(null);
+          }
         } catch (fallbackErr) {
-          console.warn('[App] Falha no fallback offline após PlaybackError:', fallbackErr);
+          if (
+            fallbackErr instanceof DownloadCancelledError ||
+            queueGenerationRef.current !== errorEpoch
+          ) {
+            return;
+          }
+          console.warn('[App] Falha na recuperação após PlaybackError:', fallbackErr);
           setErrorMessage(
             'Não foi possível reproduzir a faixa selecionada. Tente novamente mais tarde.'
           );
           await resetPlayer();
         } finally {
-          recoveringTrackIdRef.current = null;
+          if (recoveringTrackIdRef.current === recoveryKey) {
+            recoveringTrackIdRef.current = null;
+          }
         }
       } else {
         setErrorMessage(
@@ -2121,11 +2232,27 @@ export default function App() {
       throw new Error(`Arquivo local corrompido ou indisponível: "${track.title}"`);
     }
     const streamInfo = await getAudioStream(track.id);
+    const resolvedPlaylistArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
+      trackTitle: track.title,
+      streamTitle: streamInfo.title,
+      streamAuthor: streamInfo.rawAuthor,
+      isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+    });
+    const resolvedPlaylistTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
+      trackArtist: resolvedPlaylistArtist,
+      streamAuthor: streamInfo.rawAuthor,
+      isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+    });
+    if (resolvedPlaylistArtist !== track.artist) {
+      trackArtistsMapRef.current.delete(track.id);
+    } else {
+      rememberTrackArtists(track);
+    }
     return {
       id: track.id,
       url: streamInfo.streamUrl,
-      title: track.title || streamInfo.title,
-      artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+      title: resolvedPlaylistTitle || streamInfo.title,
+      artist: resolvedPlaylistArtist,
       artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
       duration: streamInfo.duration || track.duration,
       userAgent: streamInfo.userAgent,
@@ -2412,6 +2539,7 @@ export default function App() {
 
       // Garante registro offline local quando o arquivo existe em disco; se foi apagado externamente, limpa SQLite
       let playbackParams: Parameters<typeof playTrackPreservingQueue>[0];
+      let syncedSearchResults = searchResults;
       if (localUri) {
         if (!isLocalDeviceTrackId(track.id)) {
           const alreadyInDb = downloadedIds.has(track.id) || (await isDownloaded(track.id));
@@ -2434,6 +2562,7 @@ export default function App() {
           }
         }
 
+        rememberTrackArtists(track);
         playbackParams = {
           id: track.id,
           url: localUri,
@@ -2459,11 +2588,56 @@ export default function App() {
         const streamInfo = await getAudioStream(track.id);
         if (queueGenerationRef.current !== selectionEpoch) return;
 
+        const resolvedArtist = pickPreferredTrackArtist(track.artist, streamInfo.artist, {
+          trackTitle: track.title,
+          streamTitle: streamInfo.title,
+          streamAuthor: streamInfo.rawAuthor,
+          isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+        });
+        const resolvedTitle = pickPreferredTrackTitle(track.title, streamInfo.title, {
+          trackArtist: resolvedArtist,
+          streamAuthor: streamInfo.rawAuthor,
+          isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+        });
+        const artistChanged =
+          resolvedArtist !== track.artist && !isGenericArtistName(resolvedArtist);
+        const titleChanged = Boolean(resolvedTitle && resolvedTitle !== track.title);
+        if (artistChanged) {
+          // Invalida créditos pré-cura (ex: Content ID Justin Timberlake -> Jorja Smith)
+          trackArtistsMapRef.current.delete(track.id);
+        } else {
+          rememberTrackArtists(track);
+        }
+        if (artistChanged || titleChanged) {
+          const healTrackInList = (list: TrackSummary[]): TrackSummary[] => {
+            let changed = false;
+            const next = list.map((item) => {
+              if (item.id === track.id) {
+                const nextArtist = artistChanged ? resolvedArtist : item.artist;
+                const nextTitle = titleChanged ? resolvedTitle : item.title;
+                if (item.artist !== nextArtist || item.title !== nextTitle) {
+                  changed = true;
+                  return {
+                    ...item,
+                    artist: nextArtist,
+                    title: nextTitle,
+                    ...(artistChanged ? { artists: undefined } : {}),
+                  };
+                }
+              }
+              return item;
+            });
+            return changed ? next : list;
+          };
+          syncedSearchResults = healTrackInList(searchResults);
+          setSearchResults(healTrackInList);
+        }
+
         playbackParams = {
           id: track.id,
           url: streamInfo.streamUrl,
-          title: track.title || streamInfo.title,
-          artist: pickPreferredTrackArtist(track.artist, streamInfo.artist),
+          title: resolvedTitle || streamInfo.title,
+          artist: resolvedArtist,
           artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || track.duration,
           userAgent: streamInfo.userAgent,
@@ -2475,7 +2649,7 @@ export default function App() {
       if (!isPlaylistReset && !keepPlaylistContext) {
         activePlaylistRef.current = {
           type: 'search',
-          tracks: searchResults,
+          tracks: syncedSearchResults,
         };
       }
 
@@ -2572,11 +2746,30 @@ export default function App() {
           return false;
         }
         const streamInfo = await getAudioStream(session.track.id);
+        const resolvedSessionArtist = pickPreferredTrackArtist(
+          session.track.artist,
+          streamInfo.artist,
+          {
+            trackTitle: session.track.title,
+            streamTitle: streamInfo.title,
+            streamAuthor: streamInfo.rawAuthor,
+            isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+          }
+        );
+        const resolvedSessionTitle = pickPreferredTrackTitle(
+          session.track.title,
+          streamInfo.title,
+          {
+            trackArtist: resolvedSessionArtist,
+            streamAuthor: streamInfo.rawAuthor,
+            isOfficialArtTrack: streamInfo.isOfficialArtTrack,
+          }
+        );
         await playTrack({
           id: session.track.id,
           url: streamInfo.streamUrl,
-          title: session.track.title || streamInfo.title,
-          artist: pickPreferredTrackArtist(session.track.artist, streamInfo.artist),
+          title: resolvedSessionTitle || streamInfo.title,
+          artist: resolvedSessionArtist,
           artwork: session.track.thumbnailUrl || streamInfo.thumbnailUrl,
           duration: streamInfo.duration || session.track.duration,
           userAgent: streamInfo.userAgent,
@@ -3837,6 +4030,7 @@ export default function App() {
             morphAnimRef={activeMorphAnimRef}
             morphEpoch={morphEpoch}
             track={activeTrack}
+            trackArtists={activeTrack?.id ? trackArtistsMapRef.current.get(activeTrack.id) : undefined}
             isPlaying={isPlaying}
             isBuffering={isBuffering || isLoadingAudio}
             onTogglePlay={handleTogglePlay}

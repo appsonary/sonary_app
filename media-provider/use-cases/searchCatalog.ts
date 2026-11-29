@@ -9,18 +9,33 @@ import {
   SearchPageResult,
   TrackSummary,
 } from '../../services/mediaProvider';
-import { inferDominantArtistFromTracks } from '../../services/trackMetadata';
+import {
+  inferDominantArtistFromTracks,
+  pickPreferredTrackArtist,
+  pickPreferredTrackTitle,
+  resolveStreamArtist,
+} from '../../services/trackMetadata';
 import {
   decodeFallbackCursor,
   FallbackInstancesClient,
 } from '../infra/fallbackInstances';
-import { InnerTubeClient } from '../infra/innerTubeClient';
+import {
+  InnerTubeClient,
+  YTM_SONGS_SEARCH_PARAMS,
+  YTM_VIDEOS_SEARCH_PARAMS,
+} from '../infra/innerTubeClient';
 import {
   artistMatchesInferred,
+  computeTrackQueryCoverage,
   DEFAULT_ARTIST_SEARCH_LIMIT,
+  extractQueryTokens,
+  mergeSongFirstResults,
+  normalizeArtistForMatch,
   normalizeArtistKey,
   parseInnerTubeSearchResponse,
   parseYouTubeMusicArtistsResponse,
+  parseYtmSearchTracksResponse,
+  TITLE_DASH_SEPARATOR_REGEX,
 } from '../parsers/searchParsers';
 import {
   expandSingleArtistWithSimilar,
@@ -29,8 +44,36 @@ import {
 
 const DEFAULT_SEARCH_TARGET_COUNT = 30;
 const MAX_SEARCH_PAGES_PER_BATCH = 4;
+const MAX_YTM_HOPS = 2;
+const YTM_CURSOR_PREFIX = '__ytm__:';
 const STRONG_DIVERGENCE_MIN_COUNT = 4;
 const STRONG_DIVERGENCE_MIN_RATIO = 0.5;
+
+interface YtmSearchCursor {
+  songsToken: string | null;
+  videosToken: string | null;
+}
+
+function encodeYtmCursor(cursor: YtmSearchCursor): string | null {
+  if (!cursor.songsToken && !cursor.videosToken) return null;
+  return `${YTM_CURSOR_PREFIX}${JSON.stringify({
+    songsToken: cursor.songsToken || null,
+    videosToken: cursor.videosToken || null,
+  })}`;
+}
+
+function decodeYtmCursor(token?: string | null): YtmSearchCursor | null {
+  if (!token || !token.startsWith(YTM_CURSOR_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(token.slice(YTM_CURSOR_PREFIX.length)) as Partial<YtmSearchCursor>;
+    const songsToken = typeof parsed?.songsToken === 'string' && parsed.songsToken ? parsed.songsToken : null;
+    const videosToken = typeof parsed?.videosToken === 'string' && parsed.videosToken ? parsed.videosToken : null;
+    if (!songsToken && !videosToken) return null;
+    return { songsToken, videosToken };
+  } catch {
+    return null;
+  }
+}
 
 async function enrichArtistsFromTracks(
   query: string,
@@ -114,7 +157,10 @@ export function createSearchArtistsUseCase(
 }
 
 export interface SearchTracksPageDeps {
-  innerTube: Pick<InnerTubeClient, 'postSearch' | 'postYtmBrowse'>;
+  innerTube: Pick<
+    InnerTubeClient,
+    'postSearch' | 'postYtmSearch' | 'postYtmBrowse' | 'fetchOEmbed'
+  >;
   fallback: Pick<FallbackInstancesClient, 'fetchSearchBatch'>;
   searchArtists: (query: string, limit?: number) => Promise<ArtistSearchResult[]>;
   resolveDirectLink: (mediaId: string) => Promise<SearchPageResult>;
@@ -128,6 +174,135 @@ export function createSearchCatalogUseCases({
   resolveDirectLink,
   hooks,
 }: SearchTracksPageDeps) {
+  async function searchYtmSongFirstBatch(
+    query: string,
+    targetCount: number,
+    startCursor: YtmSearchCursor | null,
+    seenIds: Set<string>
+  ): Promise<SearchPageResult> {
+    const collected: TrackSummary[] = [];
+    let songsToken: string | null = startCursor?.songsToken ?? null;
+    let videosToken: string | null = startCursor?.videosToken ?? null;
+    let hops = 0;
+
+    if (!startCursor) {
+      const [songsRaw, videosRaw] = await Promise.all([
+        innerTube.postYtmSearch(query, YTM_SONGS_SEARCH_PARAMS, 6000).catch(() => null),
+        innerTube.postYtmSearch(query, YTM_VIDEOS_SEARCH_PARAMS, 6000).catch(() => null),
+      ]);
+
+      const songsPage = songsRaw
+        ? parseYtmSearchTracksResponse(songsRaw, new Set(seenIds), { kind: 'song' })
+        : { tracks: [], continuationToken: null };
+      const videosPage = videosRaw
+        ? parseYtmSearchTracksResponse(videosRaw, new Set(seenIds), { kind: 'video' })
+        : { tracks: [], continuationToken: null };
+
+      const merged = mergeSongFirstResults(query, songsPage.tracks, videosPage.tracks);
+
+      // Cura imediata via oEmbed apenas quando um vídeo foi promovido ao topo (#1) e artista ou cobertura divergem da busca
+      const fetchOEmbed = innerTube.fetchOEmbed;
+      if (fetchOEmbed && videosPage.tracks.length > 0 && merged.length > 0) {
+        const videoIdSet = new Set(videosPage.tracks.map((v) => v.id));
+        const queryTokens = extractQueryTokens(query);
+        if (videoIdSet.has(merged[0].id) && queryTokens.length >= 2) {
+          const candidatesToCure = merged
+            .slice(0, 3)
+            .filter((track) => {
+              if (!videoIdSet.has(track.id)) return false;
+              if (TITLE_DASH_SEPARATOR_REGEX.test(track.title)) return false;
+              const artistNorm = ` ${normalizeArtistForMatch(track.artist || '')} `;
+              const artistMatchesQuery = queryTokens.some((tok) => artistNorm.includes(` ${tok}`));
+              const hasLowQueryCoverage = computeTrackQueryCoverage(queryTokens, track) < 0.85;
+              return !artistMatchesQuery || hasLowQueryCoverage;
+            })
+            .slice(0, 2);
+
+          if (candidatesToCure.length > 0) {
+            await Promise.all(
+              candidatesToCure.map(async (track) => {
+                const oembed = await fetchOEmbed(track.id, 2500).catch(() => null);
+                if (!oembed?.title || !oembed?.author_name) return;
+                const streamArtist = resolveStreamArtist(oembed.author_name, oembed.title, null);
+                const curedArtist = pickPreferredTrackArtist(track.artist, streamArtist, {
+                  trackTitle: track.title,
+                  streamTitle: oembed.title,
+                  streamAuthor: oembed.author_name,
+                  isOfficialArtTrack: false,
+                });
+                if (curedArtist && curedArtist !== track.artist) {
+                  track.artist = curedArtist;
+                  delete track.artists;
+                }
+                const curedTitle = pickPreferredTrackTitle(track.title, oembed.title, {
+                  trackArtist: track.artist,
+                  streamAuthor: oembed.author_name,
+                  isOfficialArtTrack: false,
+                  query,
+                });
+                if (curedTitle && curedTitle !== track.title) {
+                  track.title = curedTitle;
+                }
+              })
+            );
+          }
+        }
+      }
+
+      for (const track of merged) {
+        if (!seenIds.has(track.id)) {
+          seenIds.add(track.id);
+          collected.push(track);
+        }
+      }
+
+      songsToken = songsPage.continuationToken;
+      videosToken = videosPage.continuationToken;
+      hops = 1;
+
+      if (collected.length === 0) {
+        return { tracks: [], continuationToken: null };
+      }
+    }
+
+    while (collected.length < targetCount && hops < MAX_YTM_HOPS) {
+      if (songsToken) {
+        const nextRaw = await innerTube
+          .postYtmSearch('', undefined, 6000, songsToken)
+          .catch(() => null);
+        if (!nextRaw) {
+          songsToken = null;
+          hops += 1;
+          continue;
+        }
+        const nextPage = parseYtmSearchTracksResponse(nextRaw, seenIds, { kind: 'song' });
+        collected.push(...nextPage.tracks);
+        songsToken = nextPage.continuationToken;
+        hops += 1;
+      } else if (videosToken) {
+        const nextRaw = await innerTube
+          .postYtmSearch('', undefined, 6000, videosToken)
+          .catch(() => null);
+        if (!nextRaw) {
+          videosToken = null;
+          hops += 1;
+          continue;
+        }
+        const nextPage = parseYtmSearchTracksResponse(nextRaw, seenIds, { kind: 'video' });
+        collected.push(...nextPage.tracks);
+        videosToken = nextPage.continuationToken;
+        hops += 1;
+      } else {
+        break;
+      }
+    }
+
+    return {
+      tracks: collected,
+      continuationToken: encodeYtmCursor({ songsToken, videosToken }),
+    };
+  }
+
   async function searchInnerTubeBatch(
     query: string,
     targetCount: number,
@@ -192,13 +367,43 @@ export function createSearchCatalogUseCases({
 
     const targetCount = Math.max(1, options.targetCount ?? DEFAULT_SEARCH_TARGET_COUNT);
     const seenIds = new Set<string>(options.excludeIds ?? []);
+    const ytmCursor = decodeYtmCursor(options.continuationToken);
     const fallbackCursor = decodeFallbackCursor(options.continuationToken);
+
+    if (ytmCursor) {
+      return searchYtmSongFirstBatch(trimmed, targetCount, ytmCursor, seenIds);
+    }
 
     const artistsPromise: Promise<ArtistSearchResult[]> | null = !options.continuationToken
       ? Promise.resolve()
           .then(() => resolveArtists(trimmed, DEFAULT_ARTIST_SEARCH_LIMIT))
           .catch(() => [])
       : null;
+
+    if (!options.continuationToken) {
+      try {
+        const ytmRes = await searchYtmSongFirstBatch(trimmed, targetCount, null, seenIds);
+        if (ytmRes.tracks.length > 0) {
+          const primaryArtists = artistsPromise ? await artistsPromise : [];
+          const enrichedArtists = await enrichArtistsFromTracks(
+            trimmed,
+            ytmRes.tracks,
+            primaryArtists,
+            resolveArtists
+          );
+          const artists = await expandSingleArtistWithSimilar(
+            enrichedArtists,
+            innerTube.postYtmBrowse
+          );
+          return { ...ytmRes, artists };
+        }
+      } catch (err) {
+        console.warn(
+          '[Search] Falha no motor YTM Song-First, acionando fallback InnerTube:',
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
 
     if (!fallbackCursor) {
       try {

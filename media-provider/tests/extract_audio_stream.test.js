@@ -130,6 +130,8 @@ test('ExtractAudioStream: InnerTube strategy resolves Art Track artist from shor
   const resolved = await cartiStrategy.extract('VeXRNZNfnTk');
   assert.strictEqual(resolved.title, 'AHH YEA');
   assert.strictEqual(resolved.artist, 'Playboi Carti');
+  assert.strictEqual(resolved.rawAuthor, 'Release - Topic');
+  assert.strictEqual(resolved.isOfficialArtTrack, true);
 
   const noDescStrategy = createInnerTubeAudioStrategy({
     async postPlayer() {
@@ -195,6 +197,8 @@ test('ExtractAudioStream: Fallback Piped and Invidious clients resolve Art Track
 
   const pipedRes = await pipedClient.fetchAudioStream('VeXRNZNfnTk');
   assert.strictEqual(pipedRes.artist, 'Playboi Carti');
+  assert.strictEqual(pipedRes.rawAuthor, 'Release - Topic');
+  assert.strictEqual(pipedRes.isOfficialArtTrack, true);
 
   const invidiousClient = createFallbackInstancesClient({
     instances: [{ baseUrl: 'https://inv.test', engine: 'invidious' }],
@@ -228,4 +232,105 @@ test('ExtractAudioStream: Fallback Piped and Invidious clients resolve Art Track
 
   const invRes = await invidiousClient.fetchAudioStream('VeXRNZNfnTk');
   assert.strictEqual(invRes.artist, 'Playboi Carti');
+  assert.strictEqual(invRes.rawAuthor, 'Release - Topic');
+  assert.strictEqual(invRes.isOfficialArtTrack, true);
+
+  // InnerTube Live Lounge cover: extracts performer "Jorja Smith", preserves rawAuthor "BBC Radio 1" and isOfficialArtTrack=false
+  const coverStrategy = createInnerTubeAudioStrategy({
+    async postPlayer() {
+      return {
+        playabilityStatus: { status: 'OK' },
+        videoDetails: {
+          title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+          author: 'BBC Radio 1',
+          lengthSeconds: '217',
+          shortDescription:
+            'Jorja Smith performs Cry Me A River by Justin Timberlake in the BBC Radio 1 Live Lounge',
+        },
+        streamingData: {
+          adaptiveFormats: [
+            {
+              itag: 140,
+              url: 'https://cdn.example.com/-7s5pAQw9-g.m4a',
+              mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+              bitrate: 131072,
+            },
+          ],
+        },
+      };
+    },
+  });
+  const coverRes = await coverStrategy.extract('-7s5pAQw9-g');
+  assert.strictEqual(coverRes.artist, 'Jorja Smith');
+  assert.strictEqual(coverRes.rawAuthor, 'BBC Radio 1');
+  assert.strictEqual(coverRes.isOfficialArtTrack, false);
+
+  // Piped & Invidious fallbacks must also reconcile Live Lounge cover with rawAuthor & isOfficialArtTrack=false
+  const pipedCoverClient = createFallbackInstancesClient({
+    instances: [{ baseUrl: 'https://piped.test', engine: 'piped' }],
+    retryDelayMs: 0,
+    http: {
+      async fetch() {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {
+              title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+              uploader: 'BBC Radio 1',
+              description: 'Jorja Smith performs Cry Me A River in the BBC Radio 1 Live Lounge',
+              duration: 217,
+              audioStreams: [
+                {
+                  url: 'https://cdn.piped.test/-7s5pAQw9-g.m4a',
+                  mimeType: 'audio/mp4',
+                  format: 'm4a',
+                  bitrate: 131072,
+                },
+              ],
+            };
+          },
+        };
+      },
+    },
+  });
+  const pipedCoverRes = await pipedCoverClient.fetchAudioStream('-7s5pAQw9-g');
+  assert.strictEqual(pipedCoverRes.artist, 'Jorja Smith');
+  assert.strictEqual(pipedCoverRes.rawAuthor, 'BBC Radio 1');
+  assert.strictEqual(pipedCoverRes.isOfficialArtTrack, false);
+
+  const invCoverClient = createFallbackInstancesClient({
+    instances: [{ baseUrl: 'https://inv.test', engine: 'invidious' }],
+    retryDelayMs: 0,
+    http: {
+      async fetch() {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {
+              title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+              author: 'BBC Radio 1',
+              description: 'Jorja Smith performs Cry Me A River in the BBC Radio 1 Live Lounge',
+              lengthSeconds: 217,
+              adaptiveFormats: [
+                {
+                  url: 'https://cdn.inv.test/-7s5pAQw9-g.m4a',
+                  type: 'audio/mp4; codecs="mp4a.40.2"',
+                  container: 'm4a',
+                  bitrate: '131072',
+                },
+              ],
+            };
+          },
+        };
+      },
+    },
+  });
+  const invCoverRes = await invCoverClient.fetchAudioStream('-7s5pAQw9-g');
+  assert.strictEqual(invCoverRes.artist, 'Jorja Smith');
+  assert.strictEqual(invCoverRes.rawAuthor, 'BBC Radio 1');
+  assert.strictEqual(invCoverRes.isOfficialArtTrack, false);
 });

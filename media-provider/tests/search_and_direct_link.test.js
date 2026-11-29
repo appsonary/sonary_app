@@ -867,11 +867,14 @@ test('Flow 2: extractYouTubeUrlVideoId parses valid single-video URLs and reject
 });
 
 test('Flow 2: searchTracksPage resolves direct link to exact track + related tracks and uses neutral error message on failure', async () => {
+  const originalFetch = global.fetch;
   const originalGetAudioStream = api.getAudioStream;
   const originalGetRelatedTracks = api.getRelatedTracks;
   const originalSearchArtists = api.searchArtists;
 
   try {
+    // Keep test deterministic/offline when verifying exact direct-link fallback without ATV upgrade
+    global.fetch = async () => ({ ok: false, status: 404 });
     api.getAudioStream = async (id) => ({
       videoId: id,
       title: 'Como Tudo Deve Ser',
@@ -966,6 +969,7 @@ test('Flow 2: searchTracksPage resolves direct link to exact track + related tra
     assert.strictEqual(resilientPage.tracks[0].id, 'dQw4w9WgXcQ');
     assert.strictEqual(resilientPage.continuationToken, null);
   } finally {
+    global.fetch = originalFetch;
     api.getAudioStream = originalGetAudioStream;
     api.getRelatedTracks = originalGetRelatedTracks;
     api.searchArtists = originalSearchArtists;
@@ -1250,6 +1254,699 @@ test('Provider: getAudioStream Invidious fallback returns complete userAgent and
   } finally {
     api.invalidateStreamCache('fallback123');
     global.fetch = originalFetch;
+  }
+});
+
+test('Song-First YTM: searchTracksPage prioritizes ATV, suppresses duplicate OMV, paginates via __ytm__: cursor and promotes UGC on variant queries', async () => {
+  const originalFetch = global.fetch;
+  const originalSearchArtists = api.searchArtists;
+  const capturedYtmPayloads = [];
+
+  const makeYtmTrackItem = (videoId, title, artist, duration, extraSegment, thumb) => ({
+    musicResponsiveListItemRenderer: {
+      overlay: {
+        musicItemThumbnailOverlayRenderer: {
+          content: {
+            musicPlayButtonRenderer: {
+              playNavigationEndpoint: { watchEndpoint: { videoId } },
+            },
+          },
+        },
+      },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: {
+              runs: [
+                {
+                  text: artist,
+                  navigationEndpoint: { browseEndpoint: { browseId: `UC_${artist.replace(/\s+/g, '')}` } },
+                },
+                ...(extraSegment ? [{ text: ' • ' }, extraSegment] : []),
+                { text: ' • ' },
+                { text: duration },
+              ],
+            },
+          },
+        },
+      ],
+      thumbnail: {
+        musicThumbnailRenderer: {
+          thumbnail: {
+            thumbnails: [
+              { url: thumb || `https://lh3.googleusercontent.com/${videoId}=w120-h120-l90-rj` },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  const wrapYtmPage1 = (items, continuation) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: items,
+                        ...(continuation
+                          ? { continuations: [{ nextContinuationData: { continuation } }] }
+                          : {}),
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  const wrapYtmContinuation = (items, continuation) => ({
+    continuationContents: {
+      musicShelfContinuation: {
+        contents: items,
+        ...(continuation
+          ? { continuations: [{ nextContinuationData: { continuation } }] }
+          : {}),
+      },
+    },
+  });
+
+  try {
+    api.searchArtists = async () => [
+      { id: 'UC_RaeSremmurd', name: 'Rae Sremmurd', thumbnailUrl: 'https://lh3.googleusercontent.com/rae=w240-h240' },
+      { id: 'UC_SwaeLee', name: 'Swae Lee', thumbnailUrl: 'https://lh3.googleusercontent.com/swae=w240-h240' },
+    ];
+
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const body = JSON.parse(init?.body || '{}');
+        capturedYtmPayloads.push(body);
+
+        if (body.continuation === 'YTM_SONGS_P2') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmContinuation(
+                [
+                  makeYtmTrackItem('jH8Yox66CtQ', 'No Type', 'Rae Sremmurd', '3:21'), // duplicate
+                  makeYtmTrackItem('atv_song_p2', 'No Flex Zone', 'Rae Sremmurd', '3:51'),
+                ],
+                null
+              ),
+          };
+        }
+
+        if (body.continuation === 'YTM_VIDEOS_P2') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmContinuation(
+                [
+                  makeYtmTrackItem(
+                    'vid_p2_uniq',
+                    'Come Get Her (Live)',
+                    'Rae Sremmurd',
+                    '3:40',
+                    { text: '50 mi visualizações' },
+                    'https://i.ytimg.com/vi/vid_p2_uniq/hq720.jpg'
+                  ),
+                ],
+                null
+              ),
+          };
+        }
+
+        if (body.query === 'No Type Rae Sremmurd') {
+          if (body.params === 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1(
+                  [
+                    makeYtmTrackItem('jH8Yox66CtQ', 'No Type', 'Rae Sremmurd', '3:21', {
+                      text: 'SremmLife',
+                      navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_sremmlife' } },
+                    }),
+                  ],
+                  'YTM_SONGS_P2'
+                ),
+            };
+          }
+          if (body.params === 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1(
+                  [
+                    makeYtmTrackItem(
+                      'wzMrK-aGCug',
+                      'No Type (Official Video)',
+                      'Rae Sremmurd',
+                      '3:18',
+                      { text: '1,1 bi visualizações' },
+                      'https://i.ytimg.com/vi/wzMrK-aGCug/hq720.jpg'
+                    ),
+                    makeYtmTrackItem(
+                      'bb_vid_0001',
+                      'Black Beatles (Official Video)',
+                      'Rae Sremmurd',
+                      '4:52',
+                      { text: '900 mi visualizações' },
+                      'https://i.ytimg.com/vi/bb_vid_0001/hq720.jpg'
+                    ),
+                  ],
+                  'YTM_VIDEOS_P2'
+                ),
+            };
+          }
+        }
+
+        if (body.query === 'playboi carti ahh yea slowed reverb') {
+          if (body.params === 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1([
+                  makeYtmTrackItem('VeXRNZNfnTk', 'AHH YEA', 'Playboi Carti', '2:01'),
+                ]),
+            };
+          }
+          if (body.params === 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1([
+                  makeYtmTrackItem(
+                    'VovS6h8ynmY',
+                    'playboi carti - ahh yea (slowed + reverb)',
+                    'Slowed Vibes',
+                    '2:25',
+                    { text: '120 mil visualizações' },
+                    'https://i.ytimg.com/vi/VovS6h8ynmY/hq720.jpg'
+                  ),
+                ]),
+            };
+          }
+        }
+      }
+      throw new Error(`Unexpected fetch URL in Song-First test: ${urlStr}`);
+    };
+
+    // 1. Page 1 with targetCount: 2 -> ATV first, duplicate OMV suppressed, __ytm__: cursor returned
+    const page1 = await api.searchTracksPage('No Type Rae Sremmurd', { targetCount: 2 });
+    assert.deepStrictEqual(
+      page1.tracks.map((t) => t.id),
+      ['jH8Yox66CtQ', 'bb_vid_0001']
+    );
+    assert.strictEqual(page1.tracks[0].album, 'SremmLife');
+    assert.strictEqual(
+      page1.tracks[0].thumbnailUrl,
+      'https://lh3.googleusercontent.com/jH8Yox66CtQ=w544-h544-l90-rj'
+    );
+    assert.ok(
+      typeof page1.continuationToken === 'string' &&
+        page1.continuationToken.startsWith('__ytm__:'),
+      'Expected __ytm__: continuation cursor'
+    );
+
+    // 2. Page 2 ("Load More") advances songsToken then videosToken without duplicates and sends continuation-only payload
+    const page2 = await api.searchTracksPage('No Type Rae Sremmurd', {
+      targetCount: 5,
+      continuationToken: page1.continuationToken,
+      excludeIds: new Set(page1.tracks.map((t) => t.id)),
+    });
+    assert.deepStrictEqual(
+      page2.tracks.map((t) => t.id),
+      ['atv_song_p2', 'vid_p2_uniq']
+    );
+    assert.strictEqual(page2.continuationToken, null);
+
+    const contPayloads = capturedYtmPayloads.filter((p) => Boolean(p.continuation));
+    assert.strictEqual(contPayloads.length, 2);
+    assert.strictEqual('query' in contPayloads[0], false, 'YTM continuation must omit query');
+    assert.strictEqual('params' in contPayloads[0], false, 'YTM continuation must omit params');
+
+    // 3. Variant query ("slowed reverb") promotes matching UGC video above original ATV
+    const slowedPage = await api.searchTracksPage('playboi carti ahh yea slowed reverb', {
+      targetCount: 5,
+    });
+    assert.deepStrictEqual(
+      slowedPage.tracks.map((t) => t.id),
+      ['VovS6h8ynmY', 'VeXRNZNfnTk']
+    );
+  } finally {
+    global.fetch = originalFetch;
+    api.searchArtists = originalSearchArtists;
+  }
+});
+
+test('Song-First Direct Link: upgrades official OMV clip to ATV on strict match, and blocks replacement for slowed/live/duration mismatch', async () => {
+  const originalFetch = global.fetch;
+  const originalGetAudioStream = api.getAudioStream;
+  const originalGetRelatedTracks = api.getRelatedTracks;
+  const originalSearchArtists = api.searchArtists;
+
+  let ytmSearchCalls = 0;
+  let candidateDuration = '3:21';
+
+  const makeAtvResponse = () => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: [
+                          {
+                            musicResponsiveListItemRenderer: {
+                              playlistItemData: { videoId: 'jH8Yox66CtQ' },
+                              flexColumns: [
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: 'No Type' }] },
+                                  },
+                                },
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: {
+                                      runs: [
+                                        {
+                                          text: 'Rae Sremmurd',
+                                          navigationEndpoint: {
+                                            browseEndpoint: { browseId: 'UC_rae' },
+                                          },
+                                        },
+                                        { text: ' • ' },
+                                        {
+                                          text: 'SremmLife',
+                                          navigationEndpoint: {
+                                            browseEndpoint: { browseId: 'MPREb_sremmlife' },
+                                          },
+                                        },
+                                        { text: ' • ' },
+                                        { text: candidateDuration },
+                                      ],
+                                    },
+                                  },
+                                },
+                              ],
+                              thumbnail: {
+                                musicThumbnailRenderer: {
+                                  thumbnail: {
+                                    thumbnails: [
+                                      { url: 'https://lh3.googleusercontent.com/notype=w120-h120-l90-rj' },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  try {
+    api.getRelatedTracks = async () => [];
+    api.searchArtists = async () => [];
+    global.fetch = async (url) => {
+      if (String(url).includes('music.youtube.com/youtubei/v1/search')) {
+        ytmSearchCalls += 1;
+        return { ok: true, status: 200, json: async () => makeAtvResponse() };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    // 1. Official Music Video (3:18) strictly matches ATV (3:21, diff 3s <= 15s) -> promotes to ATV
+    api.getAudioStream = async () => ({
+      videoId: 'wzMrK-aGCug',
+      title: 'No Type (Official Video)',
+      artist: 'Rae Sremmurd',
+      duration: 198,
+      thumbnailUrl: 'https://i.ytimg.com/vi/wzMrK-aGCug/hq720.jpg',
+      streamUrl: 'https://stream.example.com/omv.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    const upgraded = await api.searchTracksPage('https://youtu.be/wzMrK-aGCug');
+    assert.strictEqual(upgraded.tracks[0].id, 'jH8Yox66CtQ');
+    assert.strictEqual(upgraded.tracks[0].title, 'No Type');
+    assert.strictEqual(upgraded.tracks[0].artist, 'Rae Sremmurd');
+    assert.strictEqual(
+      upgraded.tracks[0].thumbnailUrl,
+      'https://lh3.googleusercontent.com/notype=w544-h544-l90-rj'
+    );
+
+    // 2. Slowed + Reverb link -> must NOT call ATV upgrade, preserves exact videoId
+    const callsBeforeSlowed = ytmSearchCalls;
+    api.getAudioStream = async () => ({
+      videoId: 'VovS6h8ynmY',
+      title: 'No Type (Slowed + Reverb)',
+      artist: 'Rae Sremmurd',
+      duration: 210,
+      thumbnailUrl: 'https://i.ytimg.com/vi/VovS6h8ynmY/hq720.jpg',
+      streamUrl: 'https://stream.example.com/slowed.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    const slowedKept = await api.searchTracksPage('https://youtu.be/VovS6h8ynmY');
+    assert.strictEqual(slowedKept.tracks[0].id, 'VovS6h8ynmY');
+    assert.strictEqual(ytmSearchCalls, callsBeforeSlowed, 'Must skip ATV search for slowed+reverb link');
+
+    // 3. Live link -> must NOT replace with studio ATV
+    api.getAudioStream = async () => ({
+      videoId: 'LiveClip001',
+      title: 'No Type (Ao Vivo)',
+      artist: 'Rae Sremmurd',
+      duration: 205,
+      thumbnailUrl: 'https://i.ytimg.com/vi/LiveClip001/hq720.jpg',
+      streamUrl: 'https://stream.example.com/live.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    const liveKept = await api.searchTracksPage('https://youtu.be/LiveClip001');
+    assert.strictEqual(liveKept.tracks[0].id, 'LiveClip001');
+
+    // 4. Duration mismatch (> 15s) -> rejects ATV replacement, preserves exact link videoId
+    candidateDuration = '4:30'; // 270s vs 198s (diff 72s > 15s)
+    api.getAudioStream = async () => ({
+      videoId: 'wzMrK-aGCug',
+      title: 'No Type (Official Video)',
+      artist: 'Rae Sremmurd',
+      duration: 198,
+      thumbnailUrl: 'https://i.ytimg.com/vi/wzMrK-aGCug/hq720.jpg',
+      streamUrl: 'https://stream.example.com/omv.m4a',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+    });
+    const mismatchKept = await api.searchTracksPage('https://youtu.be/wzMrK-aGCug');
+    assert.strictEqual(mismatchKept.tracks[0].id, 'wzMrK-aGCug');
+  } finally {
+    global.fetch = originalFetch;
+    api.getAudioStream = originalGetAudioStream;
+    api.getRelatedTracks = originalGetRelatedTracks;
+    api.searchArtists = originalSearchArtists;
+  }
+});
+
+test('Performer Pre-Cure: searchTracksPage promotes relevant cover videos and cures Content ID artist via oEmbed right on Page 1', async () => {
+  const originalFetch = global.fetch;
+  const originalSearchArtists = api.searchArtists;
+  let oEmbedCalls = 0;
+
+  const wrapYtmPage1 = (items) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [{ musicShelfRenderer: { contents: items } }],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  const makeItem = (videoId, title, artist, pageType, duration) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: {
+              runs: [
+                {
+                  text: artist,
+                  navigationEndpoint: {
+                    browseEndpoint: {
+                      browseId: `UC_${artist.replace(/\s+/g, '')}`,
+                      browseEndpointContextSupportedConfigs: {
+                        browseEndpointContextMusicConfig: { pageType },
+                      },
+                    },
+                  },
+                },
+                { text: ' • ' },
+                { text: duration },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  try {
+    api.searchArtists = async () => [
+      { id: 'UC_JorjaSmith', name: 'Jorja Smith', thumbnailUrl: 'https://lh3.googleusercontent.com/js=w240-h240' },
+    ];
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('youtube.com/oembed')) {
+        oEmbedCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            title: 'Jorja Smith - Cry Me A River (Justin Timberlake cover) in the Live Lounge',
+            author_name: 'BBC Radio 1',
+          }),
+        };
+      }
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const body = JSON.parse(init?.body || '{}');
+        if (body.params === 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmPage1([
+                makeItem('atv_long', 'Cry Me a River', 'Longlivehshawn', 'MUSIC_PAGE_TYPE_ARTIST', '3:07'),
+                makeItem('atv_leah', 'Cry me a River', 'Leah Crane', 'MUSIC_PAGE_TYPE_ARTIST', '3:44'),
+                makeItem('atv_fine', 'Fine Lines', 'Jorja Smith', 'MUSIC_PAGE_TYPE_ARTIST', '3:36'),
+              ]),
+          };
+        }
+        if (body.params === 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmPage1([
+                makeItem('-7s5pAQw9-g', 'Cry Me a River', 'Justin Timberlake', 'MUSIC_PAGE_TYPE_ARTIST', '3:38'),
+                makeItem('0eVySESfTvw', 'Jorja Smith - Cry Me A River (Visual)', 'MASSHENDRIX', 'MUSIC_PAGE_TYPE_USER_CHANNEL', '3:19'),
+              ]),
+          };
+        }
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const page = await api.searchTracksPage('jorja smith cry me a river', { targetCount: 10 });
+    assert.strictEqual(page.tracks[0].id, '-7s5pAQw9-g');
+    assert.strictEqual(
+      page.tracks[0].artist,
+      'Jorja Smith',
+      'Content ID cover video must be cured to "Jorja Smith" right on Page 1 via oEmbed'
+    );
+    assert.strictEqual(page.tracks[1].id, '0eVySESfTvw');
+    assert.strictEqual(
+      page.tracks[1].artist,
+      'Jorja Smith',
+      'User-channel fan upload must be cured to "Jorja Smith" right on Page 1'
+    );
+    assert.strictEqual(oEmbedCalls, 1, 'Must only call oEmbed for the Content ID mismatch candidate');
+
+    // Normal Song-First query (ATV at #1) must make ZERO oEmbed calls even if a mismatched video sits at #2
+    const callsBeforeNormal = oEmbedCalls;
+    const normalPage = await api.searchTracksPage('cry me a river', { targetCount: 10 });
+    assert.strictEqual(normalPage.tracks[0].id, 'atv_long');
+    assert.strictEqual(
+      oEmbedCalls,
+      callsBeforeNormal,
+      'Must never call oEmbed when an ATV song is already at #1 (normal Song-First query)'
+    );
+  } finally {
+    global.fetch = originalFetch;
+    api.searchArtists = originalSearchArtists;
+  }
+});
+
+test('Title Pre-Cure & Relative Lead: searchTracksPage promotes COLORS video to #0, cures Content ID title via oEmbed on Page 1, and skips oEmbed for Song-First studio queries', async () => {
+  const originalFetch = global.fetch;
+  const originalSearchArtists = api.searchArtists;
+  let oEmbedCalls = 0;
+
+  const wrapYtmPage1 = (items) => ({
+    contents: {
+      tabbedSearchResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [{ musicShelfRenderer: { contents: items } }],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  });
+
+  const makeItem = (videoId, title, artist, duration) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: {
+              runs: [
+                {
+                  text: artist,
+                  navigationEndpoint: {
+                    browseEndpoint: {
+                      browseId: `UC_${artist.replace(/\s+/g, '')}`,
+                      browseEndpointContextSupportedConfigs: {
+                        browseEndpointContextMusicConfig: { pageType: 'MUSIC_PAGE_TYPE_ARTIST' },
+                      },
+                    },
+                  },
+                },
+                { text: ' • ' },
+                { text: duration },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  });
+
+  try {
+    api.searchArtists = async () => [
+      { id: 'UC_JorjaSmith', name: 'Jorja Smith', thumbnailUrl: 'https://lh3.googleusercontent.com/js=w240-h240' },
+    ];
+    global.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('youtube.com/oembed')) {
+        oEmbedCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            title: 'Jorja Smith - Blue Lights | A COLORS SHOW',
+            author_name: 'COLORS',
+          }),
+        };
+      }
+      if (urlStr.includes('music.youtube.com/youtubei/v1/search')) {
+        const body = JSON.parse(init?.body || '{}');
+        if (body.query === 'Blue Lights Jorja Smith') {
+          if (body.params === 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1([makeItem('atv_blue_lights', 'Blue Lights', 'Jorja Smith', '4:11')]),
+            };
+          }
+          if (body.params === 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D') {
+            return {
+              ok: true,
+              status: 200,
+              json: async () =>
+                wrapYtmPage1([makeItem('fYwRsJAPfec', 'Blue Lights (part. Dosseh)', 'Jorja Smith', '3:39')]),
+            };
+          }
+        }
+        if (body.params === 'EgWKAQIIAWoKEAkQChADEAUQBA%3D%3D') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmPage1([
+                makeItem('atv_light', 'Light', 'Blue Light', '3:20'),
+                makeItem('atv_one', 'The One (High Contrast Remix)', 'Jorja Smith', '3:40'),
+                makeItem('atv_try', 'Try Me', 'Jorja Smith', '3:30'),
+              ]),
+          };
+        }
+        if (body.params === 'EgWKAQIQAWoKEAkQChADEAUQBA%3D%3D') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              wrapYtmPage1([
+                makeItem('fYwRsJAPfec', 'Blue Lights (part. Dosseh)', 'Jorja Smith', '3:39'),
+              ]),
+          };
+        }
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const colorsPage = await api.searchTracksPage('Jorja Smith - Blue Lights | A COLORS SHOW', {
+      targetCount: 10,
+    });
+    assert.strictEqual(colorsPage.tracks[0].id, 'fYwRsJAPfec');
+    assert.strictEqual(
+      colorsPage.tracks[0].title,
+      'Blue Lights | A COLORS SHOW',
+      'Must cure Content ID masked title via oEmbed right on Page 1'
+    );
+    assert.strictEqual(colorsPage.tracks[0].artist, 'Jorja Smith');
+    assert.strictEqual(oEmbedCalls, 1);
+
+    // Song-First studio query must keep ATV at #0 and make 0 oEmbed calls
+    const callsBeforeStudio = oEmbedCalls;
+    const studioPage = await api.searchTracksPage('Blue Lights Jorja Smith', { targetCount: 10 });
+    assert.strictEqual(studioPage.tracks[0].id, 'atv_blue_lights');
+    assert.strictEqual(oEmbedCalls, callsBeforeStudio, 'Song-First query must make 0 oEmbed calls');
+  } finally {
+    global.fetch = originalFetch;
+    api.searchArtists = originalSearchArtists;
   }
 });
 

@@ -10,7 +10,10 @@ import {
   MediaProviderHooks,
   TrackSummary,
 } from '../../services/mediaProvider';
-import { isValidMusicTrack } from '../../services/trackMetadata';
+import {
+  isValidMusicTrack,
+  splitArtistCollaborators,
+} from '../../services/trackMetadata';
 import { InnerTubeClient } from '../infra/innerTubeClient';
 import { TtlCache } from '../infra/ttlCache';
 import {
@@ -174,27 +177,47 @@ export function createArtistAndAlbumUseCases({
     artistName: string,
     channelId?: string
   ): Promise<ArtistProfile> {
-    const cleanName =
-      (artistName || 'Artista').split(/,|feat\.|ft\.|&/i)[0].trim() || 'Artista';
-    const initialCacheKey = `${cleanName.toLowerCase()}::${channelId || ''}`;
+    const rawName = (artistName || 'Artista').trim() || 'Artista';
+    const initialCacheKey = `${rawName.toLowerCase()}::${channelId || ''}`;
     const cached = caches.artistProfile.get(initialCacheKey);
     if (cached) return cached;
 
+    let cleanName = rawName;
     let resolvedChannelId = channelId?.trim() || undefined;
     let searchArtistMeta: ArtistSearchResult | undefined;
     let hadNetworkFailure = false;
 
-    if (!resolvedChannelId && cleanName && cleanName.toLowerCase() !== 'artista') {
+    const findMatchingArtist = async (
+      queryName: string
+    ): Promise<ArtistSearchResult | undefined> => {
+      const artistSearchFn = hooks?.getSearchArtists?.() || searchArtists;
+      const matches = await artistSearchFn(queryName, 5);
+      if (!Array.isArray(matches) || matches.length === 0) return undefined;
+      const targetNorm = normalizeArtistForMatch(queryName);
+      return (
+        matches.find((a) => normalizeArtistForMatch(a.name) === targetNorm) ||
+        matches.find((a) => artistCandidateMatchesQuery(a.name, queryName))
+      );
+    };
+
+    if (!resolvedChannelId && rawName && rawName.toLowerCase() !== 'artista') {
       try {
-        const artistSearchFn = hooks?.getSearchArtists?.() || searchArtists;
-        const matches = await artistSearchFn(cleanName, 5);
-        if (Array.isArray(matches) && matches.length > 0) {
-          const targetNorm = normalizeArtistForMatch(cleanName);
-          searchArtistMeta =
-            matches.find((a) => normalizeArtistForMatch(a.name) === targetNorm) ||
-            matches.find((a) => artistCandidateMatchesQuery(a.name, cleanName));
-          if (searchArtistMeta?.id) {
-            resolvedChannelId = searchArtistMeta.id;
+        searchArtistMeta = await findMatchingArtist(rawName);
+        if (searchArtistMeta?.id) {
+          resolvedChannelId = searchArtistMeta.id;
+        } else {
+          // Tenta dividir colaborações (ex: "Kehlani e COLORS") só depois que o nome completo não encontra canal oficial
+          const collaborators = splitArtistCollaborators(rawName);
+          if (collaborators.length >= 2) {
+            for (const collabName of collaborators) {
+              const collabMatch = await findMatchingArtist(collabName);
+              if (collabMatch?.id) {
+                searchArtistMeta = collabMatch;
+                resolvedChannelId = collabMatch.id;
+                cleanName = collabMatch.name || collabName;
+                break;
+              }
+            }
           }
         }
       } catch {

@@ -7,7 +7,10 @@ import {
   AudioStreamResult,
   MediaProviderUnavailableError,
 } from '../../services/mediaProvider';
-import { resolveStreamArtist } from '../../services/trackMetadata';
+import {
+  isOfficialArtTrackDescription,
+  resolveStreamArtist,
+} from '../../services/trackMetadata';
 import { FallbackInstancesClient } from '../infra/fallbackInstances';
 import {
   INNERTUBE_STREAM_HEADERS,
@@ -79,6 +82,10 @@ export function createInnerTubeAudioStrategy(
         artist: resolveStreamArtist(
           pData.videoDetails?.author,
           pData.videoDetails?.title,
+          pData.videoDetails?.shortDescription
+        ),
+        rawAuthor: pData.videoDetails?.author,
+        isOfficialArtTrack: isOfficialArtTrackDescription(
           pData.videoDetails?.shortDescription
         ),
         duration: durationSec,

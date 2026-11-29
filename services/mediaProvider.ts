@@ -3,10 +3,16 @@
  * Desacopla toda a lógica de busca, catálogo e extração de áudio de serviços externos.
  */
 
+export interface TrackArtistCredit {
+  name: string;
+  id?: string;
+}
+
 export interface TrackSummary {
   id: string;
   title: string;
   artist: string;
+  artists?: TrackArtistCredit[];
   album?: string;
   duration: number; // em segundos
   formattedDuration: string; // "MM:SS" ou "HH:MM:SS"
@@ -36,6 +42,8 @@ export interface AudioStreamResult {
   videoId: string;
   title: string;
   artist: string;
+  rawAuthor?: string;
+  isOfficialArtTrack?: boolean;
   duration: number;
   thumbnailUrl: string;
   streamUrl: string;

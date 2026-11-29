@@ -22,9 +22,9 @@ test.beforeEach(async () => {
 
 test('ToastBanner: renderiza faixa inferior full-width com cores sólidas por variante, até 2 linhas e dispensa ao tocar', async () => {
   const variants = [
-    { variant: 'success', color: TOAST_VARIANT_COLORS.success, label: 'Fechar notificação de sucesso', icon: 'CheckCircle2' },
-    { variant: 'error', color: TOAST_VARIANT_COLORS.error, label: 'Fechar notificação de erro', icon: 'AlertCircle' },
-    { variant: 'info', color: TOAST_VARIANT_COLORS.info, label: 'Fechar notificação informativa', icon: 'Info' },
+    { variant: 'success', color: TOAST_VARIANT_COLORS.success, label: 'Fechar notificação de sucesso' },
+    { variant: 'error', color: TOAST_VARIANT_COLORS.error, label: 'Fechar notificação de erro' },
+    { variant: 'info', color: TOAST_VARIANT_COLORS.info, label: 'Fechar notificação informativa' },
   ];
 
   for (const cfg of variants) {
@@ -67,7 +67,7 @@ test('ToastBanner: renderiza faixa inferior full-width com cores sólidas por va
     const btn = anchor.find(
       (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === cfg.label
     );
-    assert.ok(btn.find((n) => n.type === 'LucideIcon' && n.props.name === cfg.icon && n.props.color === '#FFFFFF'));
+    assert.strictEqual(btn.findAll((n) => n.type === 'LucideIcon').length, 0);
     const textNode = btn.findByType('Text');
     assert.strictEqual(textNode.props.numberOfLines, 2);
     assert.ok(getAllText(btn).includes(`Mensagem ${cfg.variant}`));
