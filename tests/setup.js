@@ -32,6 +32,7 @@ const rnMock = require('./mocks/reactNativeMock');
 const tpMock = require('./mocks/trackPlayerMock');
 const sqliteMock = require('./mocks/sqliteMock');
 const fileSystemMock = require('./mocks/fileSystemMock');
+const netInfoMock = require('./mocks/netInfoMock');
 
 const LucideProxy = new Proxy(
   {},
@@ -76,6 +77,9 @@ Module._load = function (request, parent, isMain) {
   }
   if (request === 'expo-file-system') {
     return fileSystemMock;
+  }
+  if (request === '@react-native-community/netinfo') {
+    return netInfoMock;
   }
   if (request === 'lucide-react-native') {
     return LucideProxy;

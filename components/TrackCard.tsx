@@ -39,6 +39,7 @@ import { useBottomSheetController } from './sheetMotion';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { useBackModalLock } from '../services/backNavigation';
 import { hasLetterboxArtwork } from '../services/api';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 
 export interface CircularDownloadProgressProps {
   progress: number;
@@ -573,6 +574,10 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   const isWeb = Platform.OS === 'web';
   const showActions = !isWeb || isHovered || isActive;
 
+  const isOffline = useIsOffline();
+  const isUnavailableOffline = isOffline && !isDownloaded && !isLocalDevice && !isOfflineList;
+  const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
+
   const artistMetaText = album ? `${artist} • ${album}` : artist;
 
   return (
@@ -590,12 +595,17 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
         onBlur: () => setIsHovered(false),
       } as any)}
       accessibilityRole="button"
-      accessibilityLabel={`Tocar ${title} de ${artist}`}
-      activeOpacity={0.7}
+      accessibilityLabel={
+        isUnavailableOffline
+          ? `${title} de ${artist} (indisponível offline)`
+          : `Tocar ${title} de ${artist}`
+      }
+      accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
+      activeOpacity={isUnavailableOffline ? 0.5 : 0.7}
     >
       {/* Indicador de Número da Faixa ou Botão de Play no Hover (se fornecido) */}
       {trackNumber !== undefined && (
-        <View style={styles.numberContainer}>
+        <View style={[styles.numberContainer, offlineDimStyle]}>
           {isHovered || isActive ? (
             <Play
               color={isActive ? theme.colors.brandPrimary : theme.colors.textPrimary}
@@ -611,7 +621,7 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
       )}
 
       {/* Thumbnail da Faixa com Scrim e Play no Hover */}
-      <View style={styles.thumbnailContainer}>
+      <View style={[styles.thumbnailContainer, offlineDimStyle]}>
         {isCorrupted ? (
           <View style={[styles.thumbnailFallback, { backgroundColor: 'rgba(255, 78, 69, 0.16)' }]}>
             <AlertTriangle color="#FF4E45" size={20} />
@@ -654,7 +664,7 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
       </View>
 
       {/* Informações da Faixa */}
-      <View style={styles.trackInfo}>
+      <View style={[styles.trackInfo, offlineDimStyle]}>
         <MarqueeText
           active={Boolean(isActive)}
           style={[
@@ -704,7 +714,7 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
           </Text>
         </View>
       ) : durationText ? (
-        <Text style={styles.trackDuration} numberOfLines={1}>
+        <Text style={[styles.trackDuration, offlineDimStyle]} numberOfLines={1}>
           {durationText}
         </Text>
       ) : null}

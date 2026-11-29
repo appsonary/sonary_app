@@ -221,6 +221,12 @@ import {
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
 import {
+  getNetworkSnapshot,
+  isCurrentlyOffline,
+  reportRemoteBuffering,
+  subscribeNetworkStatus,
+} from './services/networkStatus';
+import {
   ImportPlaylistResult,
   PickedPlaylistResult,
   pickPlaylistFile,
@@ -253,6 +259,9 @@ type SelectedArtistTarget = {
 type NavHistoryEntry = { tab: MainTab; playlistId: string | null; offlineOnly?: boolean };
 const EXIT_PROMPT_MS = 2000;
 const EXIT_PROMPT_MESSAGE = 'Pressione voltar novamente para sair';
+const OFFLINE_TOAST_MESSAGE = 'Você está offline';
+const WEAK_CONNECTION_TOAST_MESSAGE = 'Conexão fraca — o áudio pode demorar para carregar';
+const RECONNECTED_TOAST_MESSAGE = 'Conexão restabelecida';
 
 export default function App() {
   const { width, height: windowHeight } = useWindowDimensions();
@@ -578,10 +587,37 @@ export default function App() {
   const originalQueueRef = React.useRef<Track[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastVariant, setToastVariant] = useState<ToastVariant>('success');
+  const [isNetworkOffline, setIsNetworkOffline] = useState<boolean>(() => isCurrentlyOffline());
+  const [isOfflineBannerDismissed, setIsOfflineBannerDismissed] = useState<boolean>(false);
+  const lastOfflineCycleRef = useRef<number>(getNetworkSnapshot().offlineCycleId);
+  const lastWeakAlertRef = useRef<number>(getNetworkSnapshot().weakAlertId);
   const [toastHeight, setToastHeight] = useState<number>(DEFAULT_TOAST_HEIGHT);
   const toastLiftY = useRef(new Animated.Value(0)).current;
   const toastLiftAnimRef = useRef<Animated.CompositeAnimation | null>(null);
-  const isMainToastVisible = !isNowPlayingVisible && !isMiniDragging && Boolean(toastMessage);
+  const isOfflineBannerVisible = isNetworkOffline && !isOfflineBannerDismissed;
+  const effectiveToastMessage =
+    toastMessage ?? (isOfflineBannerVisible ? OFFLINE_TOAST_MESSAGE : null);
+  const effectiveToastVariant: ToastVariant = toastMessage
+    ? toastVariant
+    : isOfflineBannerVisible
+      ? 'offline'
+      : 'success';
+  const isMainToastVisible = !isNowPlayingVisible && !isMiniDragging && Boolean(effectiveToastMessage);
+
+  const handleDismissToast = useCallback(() => {
+    if (toastMessage) {
+      setToastMessage(null);
+      setToastVariant('success');
+    } else if (isOfflineBannerVisible) {
+      setIsOfflineBannerDismissed(true);
+    }
+  }, [toastMessage, isOfflineBannerVisible]);
+
+  const revealOfflineBanner = useCallback(() => {
+    setToastMessage(null);
+    setToastVariant('success');
+    setIsOfflineBannerDismissed(false);
+  }, []);
 
   useEffect(() => {
     toastLiftAnimRef.current?.stop();
@@ -991,7 +1027,7 @@ export default function App() {
     return () => clearInterval(sessionTimer);
   }, [nativeActiveTrack?.id]);
 
-  // Auto-dismiss do toast de feedback
+  // Auto-dismiss do toast transitório (o banner 'offline' permanece fixo até reconectar ou dispensar)
   useEffect(() => {
     if (!toastMessage) return;
     const timeoutMs =
@@ -999,7 +1035,9 @@ export default function App() {
         ? EXIT_PROMPT_MS
         : toastVariant === 'error'
           ? 4500
-          : 3000;
+          : toastVariant === 'warning'
+            ? 4000
+            : 3000;
     const timer = setTimeout(() => {
       setToastMessage(null);
       setToastVariant('success');
@@ -1009,6 +1047,44 @@ export default function App() {
     }
     return () => clearTimeout(timer);
   }, [toastMessage, toastVariant]);
+
+  // Monitoramento contínuo de conectividade (NetInfo + telemetria passiva HTTP/Player)
+  useEffect(() => {
+    const syncSnapshot = (snap: ReturnType<typeof getNetworkSnapshot>) => {
+      const offlineNow = snap.status === 'offline';
+      setIsNetworkOffline(offlineNow);
+
+      if (offlineNow && snap.offlineCycleId !== lastOfflineCycleRef.current) {
+        lastOfflineCycleRef.current = snap.offlineCycleId;
+        setIsOfflineBannerDismissed(false);
+      }
+
+      if (!offlineNow && snap.reconnected) {
+        setIsOfflineBannerDismissed(false);
+        showToast(RECONNECTED_TOAST_MESSAGE, 'success');
+      }
+
+      if (snap.status === 'weak' && snap.weakAlertId > lastWeakAlertRef.current) {
+        lastWeakAlertRef.current = snap.weakAlertId;
+        showToast(WEAK_CONNECTION_TOAST_MESSAGE, 'warning');
+      }
+    };
+
+    const unsubscribe = subscribeNetworkStatus(syncSnapshot);
+    syncSnapshot(getNetworkSnapshot());
+    return unsubscribe;
+  }, [showToast]);
+
+  // Telemetria passiva de buffering contínuo em streams remotos
+  useEffect(() => {
+    const isRemoteActive =
+      typeof nativeActiveTrack?.url === 'string' &&
+      /^https?:\/\//i.test(nativeActiveTrack.url);
+    reportRemoteBuffering(Boolean(isBuffering && isRemoteActive));
+    return () => {
+      reportRemoteBuffering(false);
+    };
+  }, [isBuffering, nativeActiveTrack?.url]);
 
   // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO) e sincronização de eventos
   useTrackPlayerEvents(
@@ -2288,11 +2364,18 @@ export default function App() {
       !options?.shuffle && matchedIdx >= 0 && matchedIdx < orderedTracks.length
         ? matchedIdx
         : 0;
+    const targetTrack = orderedTracks[safeIndex];
+    if (isCurrentlyOffline() && !isLocalDeviceTrackId(targetTrack.id)) {
+      const targetLocalUri = await getLocalTrackUri(targetTrack.id);
+      if (!targetLocalUri) {
+        revealOfflineBanner();
+        return;
+      }
+    }
     activePlaylistRef.current = {
       type: 'playlist',
       tracks: orderedTracks,
     };
-    const targetTrack = orderedTracks[safeIndex];
     await handleSelectTrack(targetTrack, safeIndex, {
       resetQueueForPlaylist: true,
       initialShuffle: Boolean(options?.shuffle),
@@ -2543,6 +2626,11 @@ export default function App() {
           if (queueGenerationRef.current !== selectionEpoch) return;
         }
 
+        if (isCurrentlyOffline()) {
+          revealOfflineBanner();
+          return;
+        }
+
         const streamInfo = await getAudioStream(track.id);
         if (queueGenerationRef.current !== selectionEpoch) return;
 
@@ -2693,6 +2781,10 @@ export default function App() {
             `Não foi possível reproduzir "${session.track.title}": arquivo local corrompido ou removido.`
           );
           setRestoredSession(null);
+          return false;
+        }
+        if (isCurrentlyOffline()) {
+          revealOfflineBanner();
           return false;
         }
         const streamInfo = await getAudioStream(session.track.id);
@@ -4042,7 +4134,29 @@ export default function App() {
             onToggleShuffle={handleToggleShuffle}
             previousTrack={activeQueueIndex > 0 ? playerQueue[activeQueueIndex - 1] : null}
             queue={upcomingQueue}
+            downloadedTrackIds={downloadedIds}
             onSelectQueueTrack={async (qTrack, qIdx) => {
+              const qId = String(qTrack.id || '');
+              const isLocalUrl =
+                typeof qTrack.url === 'string' &&
+                qTrack.url.length > 0 &&
+                !/^https?:\/\//i.test(qTrack.url);
+              if (isCurrentlyOffline() && !isLocalUrl && !isLocalDeviceTrackId(qId)) {
+                const localUri = await getLocalTrackUri(qId);
+                if (!localUri) {
+                  revealOfflineBanner();
+                  return;
+                }
+                await handleSelectTrack({
+                  id: qId,
+                  title: qTrack.title || 'Música',
+                  artist: qTrack.artist || 'Artista',
+                  duration: qTrack.duration || 0,
+                  formattedDuration: formatSeconds(qTrack.duration),
+                  thumbnailUrl: typeof qTrack.artwork === 'string' ? qTrack.artwork : '',
+                });
+                return;
+              }
               const targetIndex = activeQueueIndex + 1 + qIdx;
               await skipToIndex(targetIndex);
               await syncPlayerQueue();
@@ -4101,12 +4215,9 @@ export default function App() {
             onAddRelatedToQueue={(relTrack) => {
               handleAddToQueue(relTrack);
             }}
-            toastMessage={toastMessage}
-            toastVariant={toastVariant}
-            onDismissToast={() => {
-              setToastMessage(null);
-              setToastVariant('success');
-            }}
+            toastMessage={effectiveToastMessage}
+            toastVariant={effectiveToastVariant}
+            onDismissToast={handleDismissToast}
           />
         )}
         </Animated.View>
@@ -4252,13 +4363,10 @@ export default function App() {
 
         {/* Faixa inferior de feedback (sobe empurrando menu inferior + mini player) */}
         <ToastBanner
-          message={isMainToastVisible ? toastMessage : null}
-          variant={toastVariant}
+          message={isMainToastVisible ? effectiveToastMessage : null}
+          variant={effectiveToastVariant}
           onHeightChange={setToastHeight}
-          onDismiss={() => {
-            setToastMessage(null);
-            setToastVariant('success');
-          }}
+          onDismiss={handleDismissToast}
         />
       </SafeAreaView>
     </GestureHandlerRootView>

@@ -11,6 +11,12 @@ import {
   setMediaProviderBootstrap,
 } from './mediaProvider';
 import { createDefaultMediaProvider } from '../media-provider';
+import { setHttpNetworkSampleReporter } from '../media-provider/infra/httpClient';
+import { reportNetworkSample } from './networkStatus';
+
+setHttpNetworkSampleReporter((sample) => {
+  reportNetworkSample(sample);
+});
 
 export function ensureDefaultMediaProviderRegistered(): void {
   if (!hasRegisteredMediaProvider()) {

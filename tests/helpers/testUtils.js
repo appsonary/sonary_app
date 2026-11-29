@@ -6,9 +6,11 @@ const { dbInstance } = require('../mocks/sqliteMock');
 const { resetFileSystem } = require('../mocks/fileSystemMock');
 const { BackHandler, Clipboard, Keyboard, Linking } = require('../mocks/reactNativeMock');
 const notificationsMock = require('../mocks/notificationsMock');
+const netInfoMock = require('../mocks/netInfoMock');
 const { invalidateDatabaseCaches } = require('../../services/database');
 const { clearStorageCache } = require('../../services/storage');
 const { resetBackHandlersForTest } = require('../../services/backNavigation');
+const { resetNetworkStatusForTest } = require('../../services/networkStatus');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -165,6 +167,8 @@ function resetAllMocks() {
   Keyboard.__reset();
   resetBackHandlersForTest();
   notificationsMock.__reset();
+  netInfoMock.__resetState();
+  resetNetworkStatusForTest();
 }
 
 module.exports = {

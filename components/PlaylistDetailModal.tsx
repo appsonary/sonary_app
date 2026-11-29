@@ -68,9 +68,11 @@ import { hasLetterboxArtwork, PlaylistCover } from './PlaylistCover';
 import { PlaylistOptionsSheet } from './PlaylistOptionsSheet';
 import { EditPlaylistModal, EditPlaylistSavePayload } from './EditPlaylistModal';
 import { CoverCropModal } from './CoverCropModal';
+import { ToastVariant } from './ToastBanner';
 import { scheduleNextFrame } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const COVER_SIZE = Math.min(SCREEN_WIDTH * 0.48, 200);
@@ -99,7 +101,7 @@ export interface PlaylistDetailModalProps {
   onAddToQueue?: (track: TrackSummary) => void;
   onAddToPlaylist?: (track: TrackSummary) => void;
   onDownloadTrack?: (track: TrackSummary) => void;
-  onShowToast?: (message: string, variant?: 'success' | 'error') => void;
+  onShowToast?: (message: string, variant?: ToastVariant) => void;
   onPlaylistUpdated?: () => void;
   onPlaylistDeleted?: (playlistId: string) => void;
 }
@@ -154,14 +156,22 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
     onOpenMenu,
   }) => {
     const isLast = index === totalTracks - 1;
+    const isOffline = useIsOffline();
+    const isUnavailableOffline = isOffline && !isDownloaded && !item.isLocalDevice;
+    const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
 
     return (
       <TouchableOpacity
         style={[styles.trackCard, isActive && styles.trackCardActive]}
         onPress={() => onPressTrack(item, index)}
-        activeOpacity={0.7}
+        activeOpacity={isUnavailableOffline ? 0.5 : 0.7}
         accessibilityRole="button"
-        accessibilityLabel={`Tocar ${item.title} de ${item.artist}`}
+        accessibilityLabel={
+          isUnavailableOffline
+            ? `${item.title} de ${item.artist} (indisponível offline)`
+            : `Tocar ${item.title} de ${item.artist}`
+        }
+        accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
       >
         {/* Controles de Reordenação (visíveis apenas no modo Reordenar) */}
         {isReordering && (
@@ -188,7 +198,7 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
         )}
 
         {/* Capa da Música (Token track-card: 4px) */}
-        <View style={styles.trackThumbnailContainer}>
+        <View style={[styles.trackThumbnailContainer, offlineDimStyle]}>
           {item.isCorrupted ? (
             <View style={styles.corruptedThumbFallback}>
               <AlertTriangle color="#FF4E45" size={18} />
@@ -211,7 +221,7 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
         </View>
 
         {/* Informações da Música */}
-        <View style={styles.trackInfo}>
+        <View style={[styles.trackInfo, offlineDimStyle]}>
           <MarqueeText
             active={isActive && !item.isCorrupted}
             style={[
@@ -260,7 +270,7 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
             </Text>
           </View>
         ) : (
-          <Text style={styles.trackDuration} numberOfLines={1}>
+          <Text style={[styles.trackDuration, offlineDimStyle]} numberOfLines={1}>
             {formatSeconds(item.duration)}
           </Text>
         )}

@@ -17,6 +17,7 @@ import { theme } from '../theme';
 import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { TrackContextSheet } from './TrackCard';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 
 export interface QuickPickItem {
   id: string;
@@ -61,6 +62,9 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
   onOpenMenu,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
+  const isOffline = useIsOffline();
+  const isUnavailableOffline = isOffline && !isDownloaded;
+  const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
   const isWeb = Platform.OS === 'web';
   const showAction = !isWeb || isHovered || isActive;
 
@@ -76,11 +80,16 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         onMouseEnter: () => setIsHovered(true),
         onMouseLeave: () => setIsHovered(false),
       } as any)}
-      activeOpacity={0.7}
+      activeOpacity={isUnavailableOffline ? 0.5 : 0.7}
       accessibilityRole="button"
-      accessibilityLabel={`Tocar ${track.title} de ${track.artist}`}
+      accessibilityLabel={
+        isUnavailableOffline
+          ? `${track.title} de ${track.artist} (indisponível offline)`
+          : `Tocar ${track.title} de ${track.artist}`
+      }
+      accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
     >
-      <View style={styles.thumbnailContainer}>
+      <View style={[styles.thumbnailContainer, offlineDimStyle]}>
         {track.thumbnailUrl ? (
           <Image
             source={{ uri: track.thumbnailUrl }}
@@ -103,7 +112,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         ) : null}
       </View>
 
-      <View style={styles.trackMeta}>
+      <View style={[styles.trackMeta, offlineDimStyle]}>
         <MarqueeText
           active={Boolean(isActive)}
           style={[styles.trackTitle, isActive && styles.trackTitleActive]}
@@ -120,7 +129,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
       </View>
 
       {track.formattedDuration ? (
-        <Text style={styles.trackDuration} numberOfLines={1}>
+        <Text style={[styles.trackDuration, offlineDimStyle]} numberOfLines={1}>
           {track.formattedDuration}
         </Text>
       ) : null}

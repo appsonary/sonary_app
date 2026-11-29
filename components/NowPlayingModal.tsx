@@ -86,7 +86,7 @@ import { PlayingEqualizer } from './PlayingEqualizer';
 import { AmbientGlowBackground, useArtworkMiniPlayerColor } from './AmbientGlowBackground';
 import { MarqueeText, TrackMetaRow } from './MarqueeText';
 import { getDominantTrackColor } from './PersistentMiniPlayer';
-import { ToastBanner } from './ToastBanner';
+import { ToastBanner, ToastVariant } from './ToastBanner';
 import {
   SHEET_ENTER_MS,
   SHEET_EXIT_MS,
@@ -95,6 +95,7 @@ import {
 } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
 import { useBackModalLock } from '../services/backNavigation';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ARTWORK_SIZE = Math.min(SCREEN_WIDTH - 64, 340);
@@ -127,6 +128,7 @@ export interface NowPlayingModalProps {
   onAddToQueue?: () => void;
   previousTrack?: Track | null;
   queue?: Track[];
+  downloadedTrackIds?: Set<string>;
   onSelectQueueTrack?: (track: Track, index: number) => void;
   repeatMode?: RepeatMode;
   onToggleRepeat?: () => void;
@@ -148,7 +150,7 @@ export interface NowPlayingModalProps {
   }) => void;
   isLoadingRadio?: boolean;
   toastMessage?: string | null;
-  toastVariant?: 'success' | 'error' | 'info';
+  toastVariant?: ToastVariant;
   onDismissToast?: () => void;
   morphTranslateY?: Animated.Value;
   collapseDistance?: number;
@@ -431,6 +433,7 @@ interface QueueTrackRowProps {
   rowEpoch: number;
   qTrack: Track;
   qIdx: number;
+  isDownloaded: boolean;
   isEditingQueue: boolean;
   canReorder: boolean;
   isFirst: boolean;
@@ -498,6 +501,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     rowEpoch,
     qTrack,
     qIdx,
+    isDownloaded,
     isEditingQueue,
     canReorder,
     isFirst,
@@ -524,6 +528,13 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     onRemoveTrack,
   }) => {
     const touchRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+    const isOffline = useIsOffline();
+    const isLocalQueueTrack =
+      isLocalDeviceTrackId(String(qTrack.id || '')) ||
+      (typeof qTrack.url === 'string' &&
+        qTrack.url.length > 0 &&
+        !/^https?:\/\//i.test(qTrack.url));
+    const isQueueItemUnavailableOffline = isOffline && !isLocalQueueTrack && !isDownloaded;
     const edgeActiveSV = useSharedValue(false);
     const rowIdxSV = useSharedValue(qIdx);
     const rowEpochSV = useSharedValue(rowEpoch);
@@ -750,24 +761,42 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
               }
               onSelectTrack(qTrack, qIdx);
             }}
-            activeOpacity={0.75}
+            activeOpacity={isQueueItemUnavailableOffline ? 0.5 : 0.75}
             accessibilityRole="button"
-            accessibilityLabel={`Tocar ${qTrack.title} na fila`}
+            accessibilityLabel={
+              isQueueItemUnavailableOffline
+                ? `${qTrack.title} na fila (indisponível offline)`
+                : `Tocar ${qTrack.title} na fila`
+            }
+            accessibilityState={isQueueItemUnavailableOffline ? { disabled: true } : undefined}
           >
             {artworkSource ? (
               <Image
                 source={artworkSource}
                 fadeDuration={0}
-                style={styles.queueThumbImg}
+                style={[
+                  styles.queueThumbImg,
+                  isQueueItemUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
+                ]}
                 resizeMode="cover"
               />
             ) : (
-              <View style={styles.queueThumbFallback}>
+              <View
+                style={[
+                  styles.queueThumbFallback,
+                  isQueueItemUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
+                ]}
+              >
                 <Music2 color="#FFFFFF" size={18} />
               </View>
             )}
 
-            <View style={styles.queueItemMeta}>
+            <View
+              style={[
+                styles.queueItemMeta,
+                isQueueItemUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
+              ]}
+            >
               <Text style={styles.queueItemTitle} numberOfLines={1}>
                 {qTrack.title}
               </Text>
@@ -887,6 +916,7 @@ export default function NowPlayingModal({
   onAddToQueue,
   previousTrack = null,
   queue = [],
+  downloadedTrackIds,
   onSelectQueueTrack,
   repeatMode = RepeatMode.Off,
   onToggleRepeat,
@@ -917,6 +947,7 @@ export default function NowPlayingModal({
   isModalActive,
   persistentMode = false,
 }: NowPlayingModalProps) {
+  const isOffline = useIsOffline();
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [activePlayerTab, setActivePlayerTab] = useState<'cover' | 'upnext' | 'lyrics' | 'related'>('cover');
   const [isLyricsExpanded, setIsLyricsExpanded] = useState(false);
@@ -3397,66 +3428,92 @@ export default function NowPlayingModal({
                             />
                           </View>
                         ) : (
-                          effectiveRelatedTracks.slice(0, 6).map((relTrack, rIdx) => (
-                            <TouchableOpacity
-                              key={`${relTrack.id}-${rIdx}`}
-                              style={styles.cardDeckRelatedCard}
-                              onPress={() => onPlayRelatedTrack?.(relTrack)}
-                              activeOpacity={0.8}
-                              accessibilityRole="button"
-                              accessibilityLabel={`Tocar relacionada ${relTrack.title}`}
-                            >
-                              <View style={styles.cardDeckRelatedLeft}>
-                                {relTrack.thumbnailUrl ? (
-                                  <Image
-                                    source={{ uri: relTrack.thumbnailUrl }}
-                                    style={styles.relatedThumbImg}
-                                    resizeMode="cover"
-                                  />
+                          effectiveRelatedTracks.slice(0, 6).map((relTrack, rIdx) => {
+                            const isRelatedDownloaded = Boolean(downloadedTrackIds?.has(relTrack.id));
+                            const isRelatedUnavailableOffline = isOffline && !isRelatedDownloaded;
+                            return (
+                              <TouchableOpacity
+                                key={`${relTrack.id}-${rIdx}`}
+                                style={styles.cardDeckRelatedCard}
+                                onPress={() => onPlayRelatedTrack?.(relTrack)}
+                                activeOpacity={isRelatedUnavailableOffline ? 0.5 : 0.8}
+                                accessibilityRole="button"
+                                accessibilityLabel={
+                                  isRelatedUnavailableOffline
+                                    ? `${relTrack.title} (indisponível offline)`
+                                    : `Tocar relacionada ${relTrack.title}`
+                                }
+                                accessibilityState={
+                                  isRelatedUnavailableOffline ? { disabled: true } : undefined
+                                }
+                              >
+                                <View
+                                  style={[
+                                    styles.cardDeckRelatedLeft,
+                                    isRelatedUnavailableOffline && {
+                                      opacity: OFFLINE_UNAVAILABLE_OPACITY,
+                                    },
+                                  ]}
+                                >
+                                  {relTrack.thumbnailUrl ? (
+                                    <Image
+                                      source={{ uri: relTrack.thumbnailUrl }}
+                                      style={styles.relatedThumbImg}
+                                      resizeMode="cover"
+                                    />
+                                  ) : (
+                                    <View style={styles.cardDeckRelatedIconBadge}>
+                                      <Music2 color="#FFFFFF" size={18} />
+                                    </View>
+                                  )}
+                                  <View style={styles.cardDeckRelatedInfo}>
+                                    <MarqueeText
+                                      active={track?.id === relTrack.id}
+                                      style={styles.cardDeckRelatedTrackTitle}
+                                    >
+                                      {relTrack.title}
+                                    </MarqueeText>
+                                    <TrackMetaRow
+                                      style={styles.cardDeckRelatedMetaRow}
+                                      active={track?.id === relTrack.id}
+                                      artistText={relTrack.artist}
+                                      textStyle={styles.cardDeckRelatedSubtitle}
+                                    />
+                                  </View>
+                                </View>
+
+                                <Text
+                                  style={[
+                                    styles.relatedDurationText,
+                                    isRelatedUnavailableOffline && {
+                                      opacity: OFFLINE_UNAVAILABLE_OPACITY,
+                                    },
+                                  ]}
+                                  numberOfLines={1}
+                                >
+                                  {relTrack.formattedDuration || '3:30'}
+                                </Text>
+
+                                {onAddRelatedToQueue ? (
+                                  <TouchableOpacity
+                                    style={styles.relatedQueueAddBtn}
+                                    onPress={(e) => {
+                                      e?.stopPropagation?.();
+                                      onAddRelatedToQueue(relTrack);
+                                    }}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Adicionar ${relTrack.title} à fila`}
+                                  >
+                                    <ListPlus color="#FFFFFF" size={18} />
+                                  </TouchableOpacity>
                                 ) : (
-                                  <View style={styles.cardDeckRelatedIconBadge}>
-                                    <Music2 color="#FFFFFF" size={18} />
+                                  <View style={styles.cardDeckPlayCircle}>
+                                    <Play color="#030303" size={14} fill="#030303" style={{ marginLeft: 2 }} />
                                   </View>
                                 )}
-                                <View style={styles.cardDeckRelatedInfo}>
-                                  <MarqueeText
-                                    active={track?.id === relTrack.id}
-                                    style={styles.cardDeckRelatedTrackTitle}
-                                  >
-                                    {relTrack.title}
-                                  </MarqueeText>
-                                  <TrackMetaRow
-                                    style={styles.cardDeckRelatedMetaRow}
-                                    active={track?.id === relTrack.id}
-                                    artistText={relTrack.artist}
-                                    textStyle={styles.cardDeckRelatedSubtitle}
-                                  />
-                                </View>
-                              </View>
-
-                              <Text style={styles.relatedDurationText} numberOfLines={1}>
-                                {relTrack.formattedDuration || '3:30'}
-                              </Text>
-
-                              {onAddRelatedToQueue ? (
-                                <TouchableOpacity
-                                  style={styles.relatedQueueAddBtn}
-                                  onPress={(e) => {
-                                    e?.stopPropagation?.();
-                                    onAddRelatedToQueue(relTrack);
-                                  }}
-                                  accessibilityRole="button"
-                                  accessibilityLabel={`Adicionar ${relTrack.title} à fila`}
-                                >
-                                  <ListPlus color="#FFFFFF" size={18} />
-                                </TouchableOpacity>
-                              ) : (
-                                <View style={styles.cardDeckPlayCircle}>
-                                  <Play color="#030303" size={14} fill="#030303" style={{ marginLeft: 2 }} />
-                                </View>
-                              )}
-                            </TouchableOpacity>
-                          ))
+                              </TouchableOpacity>
+                            );
+                          })
                         )}
                       </Animated.View>
                     </GHScrollView>
@@ -3910,6 +3967,7 @@ export default function NowPlayingModal({
                                 rowEpoch={queueLayoutEpochRef.current}
                                 qTrack={qTrack}
                                 qIdx={qIdx}
+                                isDownloaded={Boolean(downloadedTrackIds?.has(String(qTrack.id || '')))}
                                 isEditingQueue={isEditingQueue}
                                 canReorder={Boolean(onMoveQueueTrack) && displayedQueue.length > 1}
                                 isFirst={qIdx === 0}
@@ -4167,6 +4225,7 @@ export default function NowPlayingModal({
                 toastMessage={toastMessage}
                 toastVariant={toastVariant}
                 onDismissToast={onDismissToast}
+                downloadedTrackIds={downloadedTrackIds}
               />
             </Animated.View>
           </Animated.View>

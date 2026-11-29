@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import { getEaseOutCubic } from '../theme';
 
-export type ToastVariant = 'success' | 'error' | 'info';
+export type ToastVariant = 'success' | 'error' | 'info' | 'warning' | 'offline';
 
 export const TOAST_ANIMATION_MS = 220;
 export const DEFAULT_TOAST_HEIGHT = 30;
@@ -20,6 +20,8 @@ export const TOAST_VARIANT_COLORS: Record<ToastVariant, string> = {
   success: '#1F8A3B',
   error: '#D92D20',
   info: '#2563EB',
+  warning: '#B45309',
+  offline: '#2A2A2E',
 };
 
 export interface ToastBannerProps {
@@ -111,6 +113,8 @@ export function ToastBanner({
   const activeVariant = rendered.variant;
   const isError = activeVariant === 'error';
   const isInfo = activeVariant === 'info';
+  const isWarning = activeVariant === 'warning';
+  const isOffline = activeVariant === 'offline';
   const backgroundColor = TOAST_VARIANT_COLORS[activeVariant] || TOAST_VARIANT_COLORS.success;
 
   const handleLayout = (event: LayoutChangeEvent) => {
@@ -145,9 +149,13 @@ export function ToastBanner({
           accessibilityLabel={
             isError
               ? 'Fechar notificação de erro'
-              : isInfo
-                ? 'Fechar notificação informativa'
-                : 'Fechar notificação de sucesso'
+              : isWarning
+                ? 'Fechar aviso de conexão'
+                : isOffline
+                  ? 'Fechar aviso sem conexão'
+                  : isInfo
+                    ? 'Fechar notificação informativa'
+                    : 'Fechar notificação de sucesso'
           }
         >
           <Text style={styles.toastText} numberOfLines={2} ellipsizeMode="tail">

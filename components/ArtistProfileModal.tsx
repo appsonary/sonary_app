@@ -37,6 +37,7 @@ import {
 } from '../services/api';
 import { DownloadQueueItem, subscribeDownloadQueue } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 import { AlbumDetailView } from './AlbumDetailView';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
 import { PlayingEqualizer } from './PlayingEqualizer';
@@ -111,16 +112,22 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
     onOpenMenu,
   }) => {
     const subtitleText = item.album || item.artist;
+    const isOffline = useIsOffline();
+    const isUnavailableOffline = isOffline && !isDownloaded;
+    const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
 
     return (
       <TouchableOpacity
         style={[styles.trackRow, isActive && styles.trackRowActive]}
         onPress={() => onPress(item, index)}
-        activeOpacity={0.72}
+        activeOpacity={isUnavailableOffline ? 0.5 : 0.72}
         accessibilityRole="button"
-        accessibilityLabel={`Tocar ${item.title}`}
+        accessibilityLabel={
+          isUnavailableOffline ? `${item.title} (indisponível offline)` : `Tocar ${item.title}`
+        }
+        accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
       >
-        <View style={styles.trackThumbWrapper}>
+        <View style={[styles.trackThumbWrapper, offlineDimStyle]}>
           {item.thumbnailUrl ? (
             <Image
               source={{ uri: item.thumbnailUrl }}
@@ -135,7 +142,7 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
           {isActive && <PlayingEqualizer isPlaying={isPlaying} />}
         </View>
 
-        <View style={styles.trackInfo}>
+        <View style={[styles.trackInfo, offlineDimStyle]}>
           <MarqueeText
             active={isActive}
             style={[styles.trackTitle, isActive && styles.trackTitleActive]}
@@ -161,7 +168,7 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
             <Text style={styles.queuedBadgeText}>Na fila</Text>
           </View>
         ) : item.formattedDuration ? (
-          <Text style={styles.trackDuration} numberOfLines={1}>
+          <Text style={[styles.trackDuration, offlineDimStyle]} numberOfLines={1}>
             {item.formattedDuration}
           </Text>
         ) : null}

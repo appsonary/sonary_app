@@ -22,6 +22,7 @@ import type { TrackSummary } from '../services/api';
 import { theme } from '../theme';
 import { DownloadedTrackBadge } from './MarqueeText';
 import { CircularDownloadProgress } from './TrackCard';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 
 export interface DirectLinkResultCardProps {
   track: TrackSummary;
@@ -52,12 +53,16 @@ export const DirectLinkResultCard: React.FC<DirectLinkResultCardProps> = ({
   onAddToPlaylist,
   onDownload,
 }) => {
+  const isOffline = useIsOffline();
+  const isUnavailableOffline = isOffline && !isDownloaded;
   const handlePrimaryAction = isActive ? onTogglePlay : onPlay;
   const primaryA11yLabel = isActive
     ? isPlaying
       ? `Pausar ${track.title}`
       : `Continuar ${track.title}`
-    : `Tocar ${track.title} de ${track.artist}`;
+    : isUnavailableOffline
+      ? `${track.title} de ${track.artist} (indisponível offline)`
+      : `Tocar ${track.title} de ${track.artist}`;
 
   const subtitle = track.formattedDuration
     ? `${track.artist} • ${track.formattedDuration}`
@@ -83,11 +88,15 @@ export const DirectLinkResultCard: React.FC<DirectLinkResultCardProps> = ({
 
       <View style={styles.cardShell}>
         <TouchableOpacity
-          style={styles.heroBanner}
+          style={[
+            styles.heroBanner,
+            isUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
+          ]}
           onPress={handlePrimaryAction}
-          activeOpacity={0.86}
+          activeOpacity={isUnavailableOffline ? 0.5 : 0.86}
           accessibilityRole="button"
           accessibilityLabel={primaryA11yLabel}
+          accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
         >
           {track.thumbnailUrl ? (
             <Image
@@ -133,6 +142,7 @@ export const DirectLinkResultCard: React.FC<DirectLinkResultCardProps> = ({
               activeOpacity={0.82}
               accessibilityRole="button"
               accessibilityLabel={primaryA11yLabel}
+              accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
               testID="direct-link-play-button"
             >
               {isActive && isPlaying ? (

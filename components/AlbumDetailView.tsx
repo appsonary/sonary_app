@@ -32,12 +32,14 @@ import {
   subscribeDownloadQueue,
 } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
+import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { TrackRowSkeleton } from './TrackRowSkeleton';
 import { AmbientGlowBackground } from './AmbientGlowBackground';
 import { AtmosphericGradient } from './AtmosphericGradient';
+import { ToastVariant } from './ToastBanner';
 import { theme } from '../theme';
 
 const ANDROID_STATUS_BAR_HEIGHT =
@@ -61,7 +63,7 @@ export interface AlbumDetailViewProps {
   onAddToQueue?: (track: TrackSummary) => void;
   onAddToPlaylist?: (track: TrackSummary) => void;
   onDownloadTrack?: (track: TrackSummary) => void;
-  onShowToast?: (message: string, variant?: 'success' | 'error' | 'info') => void;
+  onShowToast?: (message: string, variant?: ToastVariant) => void;
   bottomPadding?: number;
   registerBackHandler?: boolean;
 }
@@ -106,15 +108,22 @@ const AlbumTrackRow = memo<AlbumTrackRowProps>(
     onPress,
     onOpenMenu,
   }) => {
+    const isOffline = useIsOffline();
+    const isUnavailableOffline = isOffline && !isDownloaded;
+    const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
+
     return (
       <TouchableOpacity
         style={[styles.trackRow, isActive && styles.trackRowActive]}
         onPress={() => onPress(item, index)}
-        activeOpacity={0.72}
+        activeOpacity={isUnavailableOffline ? 0.5 : 0.72}
         accessibilityRole="button"
-        accessibilityLabel={`Tocar ${item.title}`}
+        accessibilityLabel={
+          isUnavailableOffline ? `${item.title} (indisponível offline)` : `Tocar ${item.title}`
+        }
+        accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
       >
-        <View style={styles.trackIndexCell}>
+        <View style={[styles.trackIndexCell, offlineDimStyle]}>
           {isActive ? (
             <PlayingEqualizer isPlaying={isPlaying} variant="inline" />
           ) : (
@@ -122,7 +131,7 @@ const AlbumTrackRow = memo<AlbumTrackRowProps>(
           )}
         </View>
 
-        <View style={styles.trackInfo}>
+        <View style={[styles.trackInfo, offlineDimStyle]}>
           <MarqueeText
             active={isActive}
             style={[styles.trackTitle, isActive && styles.trackTitleActive]}
@@ -148,7 +157,7 @@ const AlbumTrackRow = memo<AlbumTrackRowProps>(
             <Text style={styles.queuedPillText}>Na fila</Text>
           </View>
         ) : item.formattedDuration ? (
-          <Text style={styles.trackDuration} numberOfLines={1}>
+          <Text style={[styles.trackDuration, offlineDimStyle]} numberOfLines={1}>
             {item.formattedDuration}
           </Text>
         ) : null}
