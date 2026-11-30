@@ -306,3 +306,8 @@ Module._load = function (request, parent, isMain) {
 global.__SONARY_SKIP_BOOT_WARMUP__ = true;
 global.__SONARY_POST_PLAY_DELAY_MS__ = 0;
 global.flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// Fail fast on unmocked network calls so CI/offline test runs never hit live external APIs
+global.fetch = function blockedTestFetch(url) {
+  return Promise.reject(new Error(`[test] Unmocked fetch blocked: ${String(url)}`));
+};

@@ -213,6 +213,26 @@ test('LRA-002: LyricsViewer eliminates static mock, supports Synced/Plain toggle
 
 
 test('LRA-005 & LRA-006: NowPlayingModal renders real relatedTracks, triggers radio actions, and opens ArtistProfileModal', async () => {
+  const originalGetArtistProfile = api.getArtistProfile;
+  api.getArtistProfile = async (name) => ({
+    name: name || 'M83',
+    channelId: 'UC_m83',
+    avatarUrl: 'https://example.com/m83.jpg',
+    topTracks: [
+      {
+        id: 'm83_top_1',
+        title: 'Midnight City',
+        artist: 'M83',
+        duration: 243,
+        formattedDuration: '4:03',
+        thumbnailUrl: 'https://example.com/m83.jpg',
+      },
+    ],
+    albums: [],
+    singles: [],
+  });
+
+  try {
   let trackRadioStarted = false;
   let artistRadioStartedWith = null;
   let playedRelated = null;
@@ -339,6 +359,9 @@ test('LRA-005 & LRA-006: NowPlayingModal renders real relatedTracks, triggers ra
     false,
     'ArtistProfileModal and NowPlayingModal must not expose third-party streaming branding'
   );
+  } finally {
+    api.getArtistProfile = originalGetArtistProfile;
+  }
 });
 
 
