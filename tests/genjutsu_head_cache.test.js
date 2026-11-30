@@ -1758,6 +1758,11 @@ test('Toast informativo de TTFA (ms): só aparece quando Modo Desenvolvedor est�
     await actAsync(async () => {
       await findButtonByText(treeOn.root, 'Dev Telemetry Track').props.onPress();
     });
+    // Simula o ExoPlayer avançando o áudio real para disparar o toast retrocalculado
+    mockPlayer.position = 0.1;
+    await actAsync(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
 
     const textOn = getAllText(treeOn.root);
     assert.ok(

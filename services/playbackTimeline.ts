@@ -47,6 +47,8 @@ export const FIRST_AUDIO_PROBE_INTERVAL_MS = 20;
 export const FIRST_AUDIO_PROBE_MAX_MS = 2500;
 /** Posição mínima (s) para considerar que o áudio começou a sair de fato. */
 export const FIRST_AUDIO_POSITION_EPSILON_SEC = 0.05;
+/** Tolerância (ms) acima do tempo decorrido para descartar posição residual da faixa anterior. */
+const FIRST_AUDIO_STALE_TOLERANCE_MS = 500;
 
 let timelines: StartTimeline[] = [];
 let current: StartTimeline | null = null;
@@ -171,10 +173,22 @@ export function markPlaybackStateForTimeline(state: string, at: number = Date.no
 async function finalize(
   t: StartTimeline,
   status: StartTimelineStatus,
-  fetchProxyLog?: () => Promise<ProxyRequestLogEntry[]>
+  fetchProxyLog?: () => Promise<ProxyRequestLogEntry[]>,
+  onComplete?: (timeline: StartTimeline) => void
 ): Promise<void> {
   if (t.status !== 'running') return;
   t.status = status;
+  if (onComplete) {
+    try {
+      onComplete({
+        ...t,
+        marks: { ...t.marks },
+        proxyRequests: [...t.proxyRequests],
+      });
+    } catch {
+      // Isola falhas do callback
+    }
+  }
   if (fetchProxyLog) {
     try {
       const entries = await fetchProxyLog();
@@ -193,12 +207,13 @@ async function finalize(
 }
 
 /**
- * Após State.Playing, faz polling curto de `getProgress()` até a posição avançar:
- * aproxima o instante em que o áudio sai de fato (inclui latência de AudioTrack).
+ * Após State.Playing, faz polling curto de `getProgress()` até a posição avançar e retrocalcula
+ * o instante real do 1º áudio (`sentAt - position * 1000`), eliminando atraso de renders do JS.
  */
 export function startFirstAudioProbe(deps: {
   getProgress: () => Promise<{ position: number }>;
   fetchProxyLog?: () => Promise<ProxyRequestLogEntry[]>;
+  onComplete?: (timeline: StartTimeline) => void;
   intervalMs?: number;
   maxMs?: number;
 }): void {
@@ -211,6 +226,7 @@ export function startFirstAudioProbe(deps: {
   const tick = async () => {
     probeTimer = null;
     if (current !== t || t.status !== 'running') return;
+    const sentAt = Date.now();
     let position = 0;
     try {
       position = (await deps.getProgress())?.position ?? 0;
@@ -219,13 +235,18 @@ export function startFirstAudioProbe(deps: {
     }
     if (current !== t || t.status !== 'running') return;
     const now = Date.now();
-    if (position > FIRST_AUDIO_POSITION_EPSILON_SEC) {
-      t.marks.first_audio = now;
-      void finalize(t, 'done', deps.fetchProxyLog);
+    const floorAt = Math.max(t.tapAt, t.marks.native_sent ?? t.tapAt);
+    const posMs = position * 1000;
+    // Descarta posição residual da faixa anterior quando excede o tempo decorrido desde o envio nativo
+    const isPlausiblePosition =
+      posMs <= Math.max(0, now - floorAt) + FIRST_AUDIO_STALE_TOLERANCE_MS;
+    if (position > FIRST_AUDIO_POSITION_EPSILON_SEC && isPlausiblePosition) {
+      t.marks.first_audio = Math.max(floorAt, Math.round(sentAt - posMs));
+      void finalize(t, 'done', deps.fetchProxyLog, deps.onComplete);
       return;
     }
     if (now >= deadline) {
-      void finalize(t, 'timeout', deps.fetchProxyLog);
+      void finalize(t, 'timeout', deps.fetchProxyLog, deps.onComplete);
       return;
     }
     probeTimer = setTimeout(() => {
@@ -341,7 +362,8 @@ export function summarizeStartTimeline(t: StartTimeline): StartTimelineSummary {
     steps.push(`nativa→ready (UI): ${fmt(delta(m.native_sent, m.state_ready))}`);
   }
   steps.push(`nativa→playing (UI): ${fmt(delta(m.native_sent, m.state_playing))}`);
-  steps.push(`playing→posição avança (UI): ${fmt(delta(m.state_playing, m.first_audio))}`);
+  const originLabel = t.pressInAt ? 'pressIn' : 'tap';
+  steps.push(`${originLabel}→1º áudio real: ${fmt(delta(t.pressInAt ?? t.tapAt, m.first_audio))}`);
 
   const proxyLines = t.proxyRequests.map((e, idx) => {
     const range = e.rangeHeader ? `Range ${e.rangeHeader}` : 'sem Range';

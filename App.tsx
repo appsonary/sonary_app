@@ -1271,14 +1271,13 @@ export default function App() {
   showToastRef.current = showToast;
 
   /**
-   * Registra o TTFA no instante em que o player nativo aceitou o play (add/skip/play resolvidos).
-   * É o marco observável pelo JS mais próximo do 1º áudio: a partir daí o ExoPlayer prepara e toca
-   * de forma independente da JS thread. Eventos de estado (State.Playing) chegam ao JS atrasados
-   * pelos renders do App e por isso não servem como medida de TTFA percebido.
+   * Registra o TTFA fora do Modo Dev usando a aceitação do play nativo.
+   * Em Modo Dev, o toast e `lastStart` aguardam `startFirstAudioProbe` retrocalcular o 1º áudio real.
    */
   const reportNativeStartMetric = (trackId: string, resolvedAt: number) => {
     const pending = pendingStartMetricRef.current;
     if (!pending || pending.trackId !== trackId) return;
+    if (isDevModeEnabled()) return;
     pendingStartMetricRef.current = null;
     const ttfaMs = Math.max(0, resolvedAt - pending.startedAt);
     recordStartMetric({
@@ -1287,9 +1286,6 @@ export default function App() {
       trackId: pending.trackId,
       trackTitle: pending.trackTitle,
     });
-    if (isDevModeEnabled()) {
-      showToastRef.current(`Início em ${ttfaMs} ms`, 'info');
-    }
   };
 
   useEffect(() => {
@@ -1304,8 +1300,31 @@ export default function App() {
       // Libera head-chunks adiados e o pre-warmer assim que o áudio começa
       endPlaybackStartWindow();
       if (isDevModeEnabled()) {
-        // Diagnóstico (UI/JS): posição avançando + correlação com o log nativo do proxy
-        startFirstAudioProbe({ getProgress, fetchProxyLog: getProxyRequestLog });
+        // Retrocalcula o 1º áudio real a partir de getProgress() e atualiza toast/métrica sem atraso de render
+        startFirstAudioProbe({
+          getProgress,
+          fetchProxyLog: getProxyRequestLog,
+          onComplete: (timeline) => {
+            if (!isDevModeEnabled()) return;
+            const pending = pendingStartMetricRef.current;
+            if (pending && pending.trackId !== timeline.trackId) return;
+            const targetAt =
+              timeline.status === 'done'
+                ? timeline.marks.first_audio
+                : timeline.marks.native_resolved;
+            if (targetAt === undefined) return;
+            pendingStartMetricRef.current = null;
+            const originAt = timeline.pressInAt ?? timeline.tapAt;
+            const ttfaMs = Math.max(0, Math.round(targetAt - originAt));
+            recordStartMetric({
+              source: timeline.source ?? pending?.source ?? 'network_miss',
+              ttfaMs,
+              trackId: timeline.trackId,
+              trackTitle: timeline.trackTitle,
+            });
+            showToastRef.current(`Início em ${ttfaMs} ms`, 'info');
+          },
+        });
       }
     });
     return () => {
@@ -2804,24 +2823,27 @@ export default function App() {
     // Início nativo imediato: no HIT com fila conhecida, tudo que o play precisa é síncrono.
     // Nenhum setState acontece antes do play nativo: na arquitetura antiga cada render do App é
     // síncrono e bloquearia a JS thread por centenas de ms antes de o bridge despachar add/skip/play.
-    const isImmediateNativeStart =
-      isKnownOnlineGenjutsuHit && (isPlaylistReset || mirrorSnapshot !== null);
+    // Vale para todo HIT conhecido, com ou sem espelho: sem espelho a fila é lida no bridge
+    // (~120-150 ms), mas o render síncrono do App (~500-700 ms medidos) continua fora do caminho.
+    const deferPrePlayUi = isKnownOnlineGenjutsuHit;
 
     // Atualiza o player visualmente sem quebrar o invariante offline: no mesmo frame do toque,
-    // ou (início nativo imediato) no frame seguinte, depois que o bridge já despachou o play.
+    // ou (HIT) no frame seguinte, depois que o bridge já despachou o play.
     const canShowOptimisticNow =
       (!isLocalTrack && (!offlineNow || downloadedIds.has(track.id))) ||
       (isLocalTrack && !(track as { isCorrupted?: boolean }).isCorrupted);
-    if (canShowOptimisticNow) {
-      const optimisticValue: Track = {
-        id: track.id,
-        url: '',
-        title: track.title,
-        artist: track.artist,
-        artwork: track.thumbnailUrl || undefined,
-        duration: track.duration,
-      };
-      if (isImmediateNativeStart) {
+    const optimisticValue: Track | null = canShowOptimisticNow
+      ? {
+          id: track.id,
+          url: '',
+          title: track.title,
+          artist: track.artist,
+          artwork: track.thumbnailUrl || undefined,
+          duration: track.duration,
+        }
+      : null;
+    if (optimisticValue) {
+      if (deferPrePlayUi) {
         scheduleAfterNativeDispatch(() => {
           if (queueGenerationRef.current === selectionEpoch && !selectionErrored) {
             setOptimisticTrack(optimisticValue);
@@ -2889,7 +2911,7 @@ export default function App() {
         .slice(existingActiveIdx + 1)
         .some((t) => t.id !== track.id);
 
-    if (isImmediateNativeStart) {
+    if (deferPrePlayUi) {
       // Sem spinner (head local inicia em ms) e sem render antes do bridge: só limpa erro depois
       scheduleAfterNativeDispatch(() => {
         if (queueGenerationRef.current === selectionEpoch && !selectionErrored) {
@@ -3112,6 +3134,17 @@ export default function App() {
               });
           };
         } else {
+          if (deferPrePlayUi) {
+            // HIT esperado não se confirmou (head removido/proxy indisponível): vira MISS com rede,
+            // então o feedback visual adiado volta a aparecer antes de aguardar a URL.
+            batchUiUpdates(() => {
+              if (optimisticValue) {
+                setOptimisticTrack(optimisticValue);
+              }
+              setIsLoadingAudio(true);
+              setErrorMessage(null);
+            });
+          }
           let streamInfo: Awaited<ReturnType<typeof getAudioStream>>;
           if (eagerStreamPromise) {
             const eagerOutcome = await eagerStreamPromise;

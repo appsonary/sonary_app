@@ -63,8 +63,43 @@ export async function refreshQueueSnapshot(): Promise<{
     queueMirror = [...queue];
     activeIndexMirror = activeIndex;
     queueMirrorValid = true;
+  } else {
+    // Leitura descartada por mutação concorrente: sem nova tentativa o espelho ficaria inválido
+    // até a próxima sincronização e o próximo toque cairia no caminho lento (bridge + render).
+    scheduleQueueMirrorSelfHeal();
   }
   return { queue, activeIndex };
+}
+
+/**
+ * Autorregeneração do espelho: após rajadas de mutações (pré-enfileiramento de recomendadas,
+ * blocos de playlist) ou leituras descartadas por corrida, revalida o espelho em background
+ * assim que a fila para de mudar. Debounce agrupa a rajada em uma única leitura no bridge.
+ */
+export const QUEUE_MIRROR_SELF_HEAL_DELAY_MS = 250;
+let queueMutationsInFlight = 0;
+let selfHealTimer: ReturnType<typeof setTimeout> | null = null;
+let selfHealDelayOverrideMs: number | null = null;
+
+function scheduleQueueMirrorSelfHeal(): void {
+  if (selfHealTimer) {
+    clearTimeout(selfHealTimer);
+  }
+  const delay = selfHealDelayOverrideMs ?? QUEUE_MIRROR_SELF_HEAL_DELAY_MS;
+  selfHealTimer = setTimeout(() => {
+    selfHealTimer = null;
+    // Mutação em andamento reagenda ao terminar; espelho já válido dispensa a leitura
+    if (queueMutationsInFlight > 0 || queueMirrorValid) return;
+    void refreshQueueSnapshot().catch(() => {});
+  }, delay);
+  const timer = selfHealTimer as { unref?: () => void };
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
+export function setQueueMirrorSelfHealDelayForTest(ms: number | null): void {
+  selfHealDelayOverrideMs = ms;
 }
 
 export function resetQueueMirrorForTest(): void {
@@ -72,14 +107,23 @@ export function resetQueueMirrorForTest(): void {
   activeIndexMirror = undefined;
   queueMirrorVersion += 1;
   queueMirrorValid = false;
+  queueMutationsInFlight = 0;
+  selfHealDelayOverrideMs = null;
+  if (selfHealTimer) {
+    clearTimeout(selfHealTimer);
+    selfHealTimer = null;
+  }
 }
 
 async function withQueueMutation<T>(fn: () => Promise<T>): Promise<T> {
   invalidateQueueMirror();
+  queueMutationsInFlight += 1;
   try {
     return await fn();
   } finally {
+    queueMutationsInFlight = Math.max(0, queueMutationsInFlight - 1);
     invalidateQueueMirror();
+    scheduleQueueMirrorSelfHeal();
   }
 }
 

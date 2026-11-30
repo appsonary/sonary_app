@@ -533,7 +533,10 @@ test('App (Modo Dev): toque real registra timeline com fonte, snapshot, chamada 
   await actAsync(async () => {
     await findButtonByText(tree.root, 'App Timeline Song').props.onPress();
   });
-  await sleep(10);
+  mockPlayer.position = 0.1;
+  await actAsync(async () => {
+    await sleep(40);
+  });
 
   const [timeline] = getRecentStartTimelines();
   assert.ok(timeline, 'Timeline criada no toque');
@@ -713,4 +716,199 @@ test('Métrica TTFA: registrada no play aceito pelo nativo, mesmo que State.Play
     mockPlayer.play = originalPlay;
     delete mockPlayer.play;
   }
+});
+
+test('player: espelho da fila se autorregenera após rajada de mutações e após leitura descartada por corrida', async () => {
+  player.setQueueMirrorSelfHealDelayForTest(15);
+
+  await player.playTrack({ id: 'sh1', url: 'file:///sh1.m4a', title: 'SH1', artist: 'X' });
+  await player.addTracksToQueue([{ id: 'sh2', url: 'file:///sh2.m4a', title: 'SH2', artist: 'X' }]);
+  await player.addTracksToQueue([{ id: 'sh3', url: 'file:///sh3.m4a', title: 'SH3', artist: 'X' }]);
+  assert.strictEqual(player.getFreshQueueSnapshot(), null, 'Logo após mutações o espelho é inválido');
+
+  await sleep(60);
+  const healed = player.getFreshQueueSnapshot();
+  assert.ok(healed, 'Espelho revalidado em background depois que a fila parou de mudar');
+  assert.deepStrictEqual(healed.queue.map((t) => t.id), ['sh1', 'sh2', 'sh3']);
+  assert.strictEqual(healed.activeIndex, 0);
+
+  // Leitura descartada por mutação concorrente agenda nova tentativa
+  const refreshing = player.refreshQueueSnapshot();
+  player.invalidateQueueMirror();
+  await refreshing;
+  assert.strictEqual(player.getFreshQueueSnapshot(), null);
+  await sleep(60);
+  assert.ok(player.getFreshQueueSnapshot(), 'Corrida descartada é recuperada pela autorregeneração');
+});
+
+test('player: autorregeneração não lê a fila enquanto uma mutação está em andamento', async () => {
+  player.setQueueMirrorSelfHealDelayForTest(5);
+  await player.playTrack({ id: 'm1', url: 'file:///m1.m4a', title: 'M1', artist: 'X' });
+
+  let releaseAdd;
+  const originalAdd = mockPlayer.add;
+  mockPlayer.add = async function (...args) {
+    await new Promise((resolve) => {
+      releaseAdd = resolve;
+    });
+    return originalAdd.apply(this, args);
+  };
+  let readsDuringMutation = 0;
+  const originalGetQueue = mockPlayer.getQueue;
+  let mutating = true;
+  mockPlayer.getQueue = async function () {
+    if (mutating) readsDuringMutation += 1;
+    return originalGetQueue.call(this);
+  };
+  try {
+    const adding = player.addTracksToQueue([
+      { id: 'm2', url: 'file:///m2.m4a', title: 'M2', artist: 'X' },
+    ]);
+    await sleep(40);
+    assert.strictEqual(readsDuringMutation, 0, 'Nenhuma leitura no bridge durante a mutação');
+    mutating = false;
+    releaseAdd();
+    await adding;
+    await sleep(40);
+    assert.deepStrictEqual(player.getFreshQueueSnapshot()?.queue.map((t) => t.id), ['m1', 'm2']);
+  } finally {
+    mockPlayer.add = originalAdd;
+    delete mockPlayer.add;
+    delete mockPlayer.getQueue;
+  }
+});
+
+test('HIT sem espelho da fila: nenhum render (otimista/spinner) antes do play nativo', async () => {
+  const nativeMock = createNativeProxyMock(['defer_b']);
+  NativeModules.SonaryStreamProxy = nativeMock;
+  api.getAudioStream = async (id) => makeStream(id);
+
+  const trackA = {
+    id: 'defer_a',
+    title: 'Defer Song A',
+    artist: 'Defer',
+    duration: 200,
+    formattedDuration: '3:20',
+    thumbnailUrl: '',
+  };
+  const trackB = { ...trackA, id: 'defer_b', title: 'Defer Song B' };
+  api.searchTracksPage = async () => ({
+    tracks: [trackA, trackB],
+    artists: [],
+    continuationToken: null,
+  });
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+  await actAsync(async () => {
+    findInputByPlaceholder(tree.root, 'Buscar').props.onChangeText('defer');
+  });
+  await actAsync(async () => {
+    await findSearchActionButton(tree.root).props.onPress();
+  });
+  await actAsync(async () => {
+    await findButtonByText(tree.root, 'Defer Song A').props.onPress();
+  });
+  await sleep(20);
+
+  // Força o caminho sem espelho (cenário medido no aparelho: fila invalidada por pré-enfileiramento)
+  player.setQueueMirrorSelfHealDelayForTest(60_000);
+  player.invalidateQueueMirror();
+  assert.strictEqual(player.getFreshQueueSnapshot(), null);
+
+  const countOccurrences = (text, needle) => text.split(needle).length - 1;
+  const titleCountBeforeTap = countOccurrences(getAllText(tree.root), 'Defer Song B');
+  // Capturado no 1º comando nativo da seleção (antes de skip/play emitirem a troca de faixa no mock)
+  let titleCountAtPlay = -1;
+  const probedMethods = ['setQueue', 'reset', 'remove', 'add'];
+  for (const method of probedMethods) {
+    const original = mockPlayer[method];
+    mockPlayer[method] = async function (...args) {
+      if (titleCountAtPlay < 0) {
+        titleCountAtPlay = countOccurrences(getAllText(tree.root), 'Defer Song B');
+      }
+      return original.apply(this, args);
+    };
+  }
+
+  try {
+    await actAsync(async () => {
+      await findButtonByText(tree.root, 'Defer Song B').props.onPress();
+    });
+    await sleep(20);
+
+    assert.strictEqual(
+      titleCountAtPlay,
+      titleCountBeforeTap,
+      'Nenhum render otimista antes do 1º comando nativo no HIT'
+    );
+    const active = mockPlayer.queue[mockPlayer.activeTrackIndex];
+    assert.strictEqual(active?.id, 'defer_b');
+    assert.ok(active.url.startsWith('http://127.0.0.1:43210/stream/defer_b'));
+    const [timeline] = getRecentStartTimelines();
+    assert.ok(!timeline || timeline.queueSnapshotFromMirror !== true);
+    assert.ok(
+      countOccurrences(getAllText(tree.root), 'Defer Song B') > titleCountBeforeTap,
+      'Feedback visual aparece logo após o play'
+    );
+  } finally {
+    for (const method of probedMethods) {
+      delete mockPlayer[method];
+    }
+    await actAsync(async () => {
+      tree.unmount();
+    });
+  }
+});
+
+test('Sondagem de 1º áudio: retrocalcula início real por sentAt - position*1000, ignora posição residual e usa pressIn no toast', async () => {
+  setDevModeEnabledForTest(true);
+  const now = Date.now();
+  // Simula atraso de ~700 ms de render no JS entre o toque e a chegada do State.Playing
+  const pressIn = now - 750;
+  const tap = now - 700;
+  markPressIn('backcalc_track', pressIn);
+  beginStartTimeline({ trackId: 'backcalc_track', trackTitle: 'Backcalc Song', tapAt: tap });
+  setStartTimelineSource('genjutsu_hit', 'backcalc_track');
+  markStartTimeline('native_sent', 'backcalc_track', tap + 5);
+  markStartTimeline('native_resolved', 'backcalc_track', now - 10);
+  markPlaybackStateForTimeline('playing', now);
+
+  // 1ª leitura devolve posição residual da faixa anterior (45s) e deve ser descartada;
+  // 2ª leitura devolve 0.58s de áudio real tocado -> início real ~120 ms após tap (~170 ms após pressIn)
+  const samples = [45.0, 0.58];
+  let sampleIdx = 0;
+  let completedTimeline = null;
+  startFirstAudioProbe({
+    getProgress: async () => ({ position: samples[Math.min(sampleIdx++, samples.length - 1)] }),
+    intervalMs: 5,
+    maxMs: 500,
+    onComplete: (tl) => {
+      completedTimeline = tl;
+    },
+  });
+
+  await sleep(40);
+  assert.ok(completedTimeline, 'onComplete disparado após leitura válida');
+  assert.strictEqual(completedTimeline.status, 'done');
+  assert.ok(sampleIdx >= 2, 'Posição residual de 45s foi ignorada');
+
+  const ttfaFromTap = completedTimeline.marks.first_audio - tap;
+  const ttfaFromPressIn = completedTimeline.marks.first_audio - pressIn;
+  assert.ok(
+    ttfaFromTap >= 90 && ttfaFromTap <= 200,
+    `Esperava ~120 ms a partir do tap (sem os 700 ms de render), obtido ${ttfaFromTap} ms`
+  );
+  assert.ok(
+    ttfaFromPressIn >= 140 && ttfaFromPressIn <= 250,
+    `Esperava ~170 ms a partir do pressIn, obtido ${ttfaFromPressIn} ms`
+  );
+
+  const summary = summarizeStartTimeline(completedTimeline);
+  assert.ok(
+    summary.steps.some((s) => s.startsWith('pressIn→1º áudio real: ')),
+    `Esperava passo pressIn→1º áudio real, obtido: ${summary.steps.join(' | ')}`
+  );
 });
