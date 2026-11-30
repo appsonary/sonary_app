@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Bell,
   CheckCircle2,
+  Clipboard,
   Code2,
   FastForward,
   HeartHandshake,
@@ -39,6 +40,20 @@ import {
   HEAD_CACHE_MAX_BYTES,
 } from '../services/headCache';
 import { useBackModalLock } from '../services/backNavigation';
+import { isDevModeEnabled, useDevMode } from '../services/devMode';
+import {
+  clearStartTimelines,
+  getRecentStartTimelines,
+  serializeStartTimelines,
+  StartTimeline,
+  subscribeStartTimelines,
+  summarizeStartTimeline,
+} from '../services/playbackTimeline';
+import { clearProxyRequestLog } from '../services/headCache';
+import { copyTextToClipboard } from '../services/pixMock';
+
+/** Quantidade de inícios exibidos no painel de timeline do Dev Menu. */
+const TIMELINE_PANEL_LIMIT = 5;
 import { ToastVariant } from './ToastBanner';
 
 export interface DevMenuModalProps {
@@ -49,10 +64,7 @@ export interface DevMenuModalProps {
 }
 
 export function isDevMenuEnabled(): boolean {
-  return (
-    (typeof __DEV__ !== 'undefined' && Boolean(__DEV__)) ||
-    process.env.EXPO_PUBLIC_DEV_MENU === '1'
-  );
+  return isDevModeEnabled();
 }
 
 export const DevMenuModal: React.FC<DevMenuModalProps> = ({
@@ -61,12 +73,22 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
   onShowToast,
   onNavigateToSupport,
 }) => {
-  const isDev = isDevMenuEnabled();
+  const isDev = useDevMode();
   const [notifState, setNotifState] = useState<SupportNotificationState | null>(null);
   const [genjutsuDiag, setGenjutsuDiag] = useState<GenjutsuDiagnostics | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [timelines, setTimelines] = useState<StartTimeline[]>(() => getRecentStartTimelines());
   useBackModalLock(Boolean(visible && isDev));
+
+  // Atualiza o painel de timeline em tempo real enquanto o Dev Menu está aberto
+  useEffect(() => {
+    if (!visible || !isDev) return;
+    setTimelines(getRecentStartTimelines());
+    return subscribeStartTimelines(() => {
+      setTimelines(getRecentStartTimelines());
+    });
+  }, [visible, isDev]);
 
   const refreshState = useCallback(async () => {
     try {
@@ -164,6 +186,26 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
       onShowToast?.(msg, 'success');
     });
 
+  const handleCopyTimelines = () =>
+    runAction(async () => {
+      const ok = await copyTextToClipboard(serializeStartTimelines());
+      const msg = ok
+        ? 'Timeline de início copiada (JSON).'
+        : 'Não foi possível copiar a timeline.';
+      setStatusMessage(msg);
+      onShowToast?.(msg, ok ? 'success' : 'error');
+    });
+
+  const handleClearTimelines = () =>
+    runAction(async () => {
+      clearStartTimelines();
+      await clearProxyRequestLog();
+      setTimelines([]);
+      const msg = 'Timeline de início limpa.';
+      setStatusMessage(msg);
+      onShowToast?.(msg, 'success');
+    });
+
   const formatLastStartLabel = (diag: GenjutsuDiagnostics | null): string => {
     const last = diag?.lastStart;
     if (!last) return 'Nenhum';
@@ -204,7 +246,7 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
               </View>
               <View>
                 <Text style={styles.title}>Menu Dev</Text>
-                <Text style={styles.subtitle}>Somente ambiente de desenvolvimento</Text>
+                <Text style={styles.subtitle}>Modo Desenvolvedor ativo</Text>
               </View>
             </View>
             <TouchableOpacity
@@ -369,6 +411,72 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
                 Limpar cache Genjutsu
               </Text>
             </TouchableOpacity>
+
+            <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>
+              Linha do tempo de início (TTFA)
+            </Text>
+
+            <View style={styles.stateBox} testID="ttfa-timeline-card">
+              {timelines.length === 0 ? (
+                <Text style={styles.stateLine}>
+                  Nenhum início medido. Toque em uma faixa com o Modo Desenvolvedor ativo.
+                </Text>
+              ) : (
+                timelines.slice(0, TIMELINE_PANEL_LIMIT).map((timeline, idx) => {
+                  const summary = summarizeStartTimeline(timeline);
+                  return (
+                    <View
+                      key={timeline.id}
+                      style={idx > 0 ? styles.timelineEntrySpaced : undefined}
+                      testID={`ttfa-timeline-entry-${timeline.id}`}
+                    >
+                      <Text style={styles.stateValue}>{summary.headline}</Text>
+                      {summary.steps.map((step) => (
+                        <Text key={step} style={styles.timelineStep}>
+                          {step}
+                        </Text>
+                      ))}
+                      {summary.proxyLines.length > 0 ? (
+                        summary.proxyLines.map((line) => (
+                          <Text key={line} style={styles.timelineProxy}>
+                            {`proxy ${line}`}
+                          </Text>
+                        ))
+                      ) : timeline.source === 'genjutsu_hit' && timeline.status !== 'running' ? (
+                        <Text style={styles.timelineProxy}>
+                          proxy: nenhuma requisição registrada (build nativo sem log?)
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                })
+              )}
+            </View>
+
+            <View style={styles.variantRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.variantBtn]}
+                onPress={handleCopyTimelines}
+                disabled={busy || timelines.length === 0}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Copiar timeline de início"
+              >
+                <Clipboard color="#FFFFFF" size={16} />
+                <Text style={styles.actionText}>Copiar JSON</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.variantBtn]}
+                onPress={handleClearTimelines}
+                disabled={busy}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Limpar timeline de início"
+              >
+                <Trash2 color="#FF8A80" size={16} />
+                <Text style={[styles.actionText, styles.resetText]}>Limpar</Text>
+              </TouchableOpacity>
+            </View>
 
             <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>Testar Toasts</Text>
 
@@ -546,6 +654,22 @@ const styles = StyleSheet.create({
   variantBtn: {
     flex: 1,
     justifyContent: 'center',
+  },
+  timelineEntrySpaced: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.06)',
+  },
+  timelineStep: {
+    color: '#C7C7CC',
+    fontSize: 11.5,
+    fontVariant: ['tabular-nums'],
+  },
+  timelineProxy: {
+    color: '#8E8E93',
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   actionText: {
     color: '#FFFFFF',

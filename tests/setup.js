@@ -302,5 +302,7 @@ Module._load = function (request, parent, isMain) {
   return originalLoad.apply(this, arguments);
 };
 
-// Global test helper: flush microtasks and timeouts
+// Global test flags & helper: flush microtasks and timeouts
+global.__SONARY_SKIP_BOOT_WARMUP__ = true;
+global.__SONARY_POST_PLAY_DELAY_MS__ = 0;
 global.flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));

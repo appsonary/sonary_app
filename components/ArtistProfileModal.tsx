@@ -38,7 +38,7 @@ import {
 import { DownloadQueueItem, subscribeDownloadQueue } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
-import { prefetchOnTouch } from '../services/headCache';
+import { prefetchOnTouch, updatePrewarmPriorityQueue } from '../services/headCache';
 import { AlbumDetailView } from './AlbumDetailView';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
 import { PlayingEqualizer } from './PlayingEqualizer';
@@ -382,6 +382,21 @@ export function ArtistProfileModal({
     if (!visible) return;
     return subscribeDownloadQueue(setDownloadQueue);
   }, [visible]);
+
+  // Pré-aquece o Top 3 das músicas populares do artista aberto (sem disputar com rate limit)
+  useEffect(() => {
+    if (!visible) {
+      updatePrewarmPriorityQueue({ contextTrackIds: [] });
+      return;
+    }
+    const topIds = (profile?.topTracks ?? []).slice(0, 3).map((t) => t.id);
+    if (topIds.length > 0) {
+      updatePrewarmPriorityQueue({ contextTrackIds: topIds });
+    }
+    return () => {
+      updatePrewarmPriorityQueue({ contextTrackIds: [] });
+    };
+  }, [visible, profile]);
 
   useEffect(() => {
     if (!visible || !activeArtist.name) return;

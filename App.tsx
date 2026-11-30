@@ -16,10 +16,36 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  unstable_batchedUpdates,
   useWindowDimensions,
   View,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+
+/**
+ * Agrupa vários setState em um único render. Necessário porque o app roda na arquitetura antiga
+ * (legacy root, newArchEnabled=false): setState fora de handlers de toque renderiza de forma síncrona,
+ * e cada render do App bloqueia a JS thread (atrasando eventos nativos e chamadas ao bridge).
+ */
+function batchUiUpdates(fn: () => void): void {
+  if (typeof unstable_batchedUpdates === 'function') {
+    unstable_batchedUpdates(fn);
+  } else {
+    fn();
+  }
+}
+
+/**
+ * Agenda trabalho de UI para depois que a JS thread devolver o controle ao nativo, garantindo que
+ * chamadas já enfileiradas no bridge (ex.: TrackPlayer.add/skip/play) sejam despachadas antes do render.
+ */
+function scheduleAfterNativeDispatch(fn: () => void): void {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => fn());
+  } else {
+    setTimeout(fn, 0);
+  }
+}
 import {
   usePlaybackState,
   useActiveTrack,
@@ -31,7 +57,8 @@ import NowPlayingModal from './components/NowPlayingModal';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal';
 import { PlaylistDetailModal } from './components/PlaylistDetailModal';
 import { BrandHeader } from './components/BrandHeader';
-import { DevMenuModal, isDevMenuEnabled } from './components/DevMenuModal';
+import { DevMenuModal } from './components/DevMenuModal';
+import { SettingsModal } from './components/SettingsModal';
 import { BackupModal } from './components/BackupModal';
 import { PlaylistImportModal } from './components/PlaylistImportModal';
 import { DownloadQueueModal } from './components/DownloadQueueModal';
@@ -95,6 +122,7 @@ import {
   searchTracksPage,
   getAudioStream,
   invalidateStreamCache,
+  warmUpMediaProvider,
   AllInstancesFailedError,
   getRelatedTracks,
   getTrackRadio,
@@ -103,6 +131,7 @@ import {
 } from './services/api';
 import {
   setupPlayer,
+  buildUnthrottledPlaybackUrl,
   playTrack,
   playTrackPreservingQueue,
   playTrackList,
@@ -132,7 +161,20 @@ import {
   pausePlayer,
   replaceUpcomingQueue,
   Track,
+  getFreshQueueSnapshot,
+  isQueueMirrorVersionCurrent,
+  invalidateQueueMirror,
+  refreshQueueSnapshot,
+  subscribePlaybackStateEvents,
 } from './services/player';
+import {
+  beginStartTimeline,
+  markPlaybackStateForTimeline,
+  markStartTimeline,
+  setStartTimelineQueueSnapshotOrigin,
+  setStartTimelineSource,
+  startFirstAudioProbe,
+} from './services/playbackTimeline';
 import {
   downloadTrackFile,
   DownloadCancelledError,
@@ -220,6 +262,7 @@ import {
   setLocalMediaEnabled,
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
+import { hydrateDevMode, isDevModeEnabled, useDevMode } from './services/devMode';
 import {
   getNetworkSnapshot,
   isCurrentlyOffline,
@@ -227,8 +270,12 @@ import {
   subscribeNetworkStatus,
 } from './services/networkStatus';
 import {
+  beginPlaybackStartWindow,
   cacheHeadFromStream,
+  endPlaybackStartWindow,
   GenjutsuStartSource,
+  getProxyRequestLog,
+  setGenjutsuRequestLogEnabled,
   hasCachedHead,
   initGenjutsuProxy,
   invalidateCachedHead,
@@ -276,6 +323,25 @@ const EXIT_PROMPT_MESSAGE = 'Pressione voltar novamente para sair';
 const OFFLINE_TOAST_MESSAGE = 'Você está offline';
 const WEAK_CONNECTION_TOAST_MESSAGE = 'Conexão fraca — o áudio pode demorar para carregar';
 const RECONNECTED_TOAST_MESSAGE = 'Conexão restabelecida';
+const DEFAULT_POST_PLAY_QUEUE_DELAY_MS = 450;
+const PLAYER_SPINNER_DELAY_MS = 250;
+
+let postPlayQueueDelayOverrideMs: number | null = null;
+
+export function setPostPlayQueueDelayForTest(ms: number | null): void {
+  postPlayQueueDelayOverrideMs = ms;
+}
+
+function getEffectivePostPlayQueueDelayMs(): number {
+  if (postPlayQueueDelayOverrideMs !== null) {
+    return postPlayQueueDelayOverrideMs;
+  }
+  const globalDelay = (globalThis as { __SONARY_POST_PLAY_DELAY_MS__?: number })
+    .__SONARY_POST_PLAY_DELAY_MS__;
+  return typeof globalDelay === 'number' && Number.isFinite(globalDelay)
+    ? globalDelay
+    : DEFAULT_POST_PLAY_QUEUE_DELAY_MS;
+}
 
 export default function App() {
   const { width, height: windowHeight } = useWindowDimensions();
@@ -293,6 +359,7 @@ export default function App() {
   const [recentSearchQueries, setRecentSearchQueries] = useState<string[]>([]);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [searchResults, setSearchResults] = useState<TrackSummary[]>([]);
+  const [searchPrewarmIds, setSearchPrewarmIds] = useState<string[]>([]);
   const [searchArtistsResults, setSearchArtistsResults] = useState<ArtistSearchResult[]>([]);
   const [recentHistoryTracks, setRecentHistoryTracks] = useState<RecentDiscoveryTrack[]>([]);
   const [favoriteArtists, setFavoriteArtists] = useState<FavoriteArtistItem[]>([]);
@@ -529,7 +596,14 @@ export default function App() {
   const [isQuickCreateVisible, setIsQuickCreateVisible] = useState(false);
   const [quickCreateName, setQuickCreateName] = useState('');
   const [isDevMenuVisible, setIsDevMenuVisible] = useState(false);
-  const isDevMode = isDevMenuEnabled();
+  const [isSettingsModalVisible, setIsSettingsModalVisible] = useState(false);
+  const isDevMode = useDevMode();
+
+  useEffect(() => {
+    if (!isDevMode && isDevMenuVisible) {
+      setIsDevMenuVisible(false);
+    }
+  }, [isDevMode, isDevMenuVisible]);
 
   // Contexto da lista ativa para auto-advance contínuo e navegação na fila
   const activePlaylistRef = React.useRef<{
@@ -542,7 +616,42 @@ export default function App() {
   const inFlightQueueIdsRef = React.useRef<Set<string>>(new Set());
   const queueGenerationRef = React.useRef<number>(0);
   const selectionHandledRef = React.useRef<{ epoch: number; trackId: string } | null>(null);
+  // Epoch da seleção cujo início (toque -> play nativo) ainda está em andamento
+  const startInFlightEpochRef = React.useRef<number | null>(null);
+  // Sincronização de fila adiada por PlaybackActiveTrackChanged durante o início
+  const pendingQueueSyncRef = React.useRef(false);
+  const postPlayQueueTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeatModeRef = React.useRef<RepeatMode>(RepeatMode.Off);
+
+  const clearPostPlayQueueTimer = useCallback(() => {
+    if (postPlayQueueTimerRef.current !== null) {
+      clearTimeout(postPlayQueueTimerRef.current);
+      postPlayQueueTimerRef.current = null;
+    }
+  }, []);
+
+  const schedulePostPlayQueueWork = useCallback(
+    (epoch: number, work: () => void) => {
+      clearPostPlayQueueTimer();
+      const delayMs = getEffectivePostPlayQueueDelayMs();
+      if (delayMs <= 0) {
+        if (queueGenerationRef.current === epoch) {
+          work();
+        }
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (postPlayQueueTimerRef.current === timer) {
+          postPlayQueueTimerRef.current = null;
+        }
+        if (queueGenerationRef.current !== epoch) return;
+        work();
+      }, delayMs);
+      (timer as { unref?: () => void }).unref?.();
+      postPlayQueueTimerRef.current = timer;
+    },
+    [clearPostPlayQueueTimer]
+  );
 
   // Hooks oficiais da MediaSession / TrackPlayer nativo
   const playbackState = usePlaybackState();
@@ -677,17 +786,41 @@ export default function App() {
     playbackState.state === State.Buffering ||
     playbackState.state === State.Loading;
 
+  // Só exibe spinner se o player realmente ficar bloqueado >250 ms sem tocar (nunca sobrepõe State.Playing)
+  const isPlayerBusy = !isPlaying && (isBuffering || isLoadingAudio);
+  const [showPlayerSpinner, setShowPlayerSpinner] = useState(false);
+  useEffect(() => {
+    if (!isPlayerBusy) {
+      setShowPlayerSpinner(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setShowPlayerSpinner(true);
+    }, PLAYER_SPINNER_DELAY_MS);
+    if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    return () => clearTimeout(timer);
+  }, [isPlayerBusy]);
+
+  const effectiveIsPlaying =
+    isPlaying || (Boolean(optimisticTrack) && !showPlayerSpinner);
+
   /**
    * Sincroniza a fila nativa e o índice ativo com o estado do React
    */
-  const syncPlayerQueue = async () => {
+  const syncPlayerQueue = async (): Promise<Track[] | null> => {
     try {
-      const q = await getQueue();
-      const idx = await getActiveTrackIndex();
-      setPlayerQueue(q);
-      setActiveQueueIndex(idx !== undefined && idx >= 0 ? idx : 0);
+      // Lê fila + índice em paralelo e revalida o espelho JS usado no caminho crítico do toque
+      const { queue: q, activeIndex: idx } = await refreshQueueSnapshot();
+      batchUiUpdates(() => {
+        setPlayerQueue(q);
+        setActiveQueueIndex(idx !== undefined && idx >= 0 ? idx : 0);
+      });
+      return q;
     } catch (err) {
       console.warn('[Queue] Erro ao sincronizar fila nativa:', err);
+      return null;
     }
   };
 
@@ -744,7 +877,7 @@ export default function App() {
       await addTracksToQueue([
         {
           id: track.id,
-          url: streamInfo.streamUrl,
+          url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
           title: reconciled.title,
           artist: reconciled.artist,
           artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
@@ -969,24 +1102,34 @@ export default function App() {
     }
   };
 
-  // Monitora mudança de faixa ativa para manter a fila sempre alimentada (somente se não houver próximas na fila)
+  // Monitora mudança de faixa ativa para registrar histórico (adiado para não disputar com o 1º frame) e manter fila
   useEffect(() => {
     if (!nativeActiveTrack) return;
 
-    // Registra histórico de reprodução localmente no SQLite
-    recordPlaybackHistory({
+    const historyTrack = {
       id: nativeActiveTrack.id,
       title: nativeActiveTrack.title || 'Música',
       artist: nativeActiveTrack.artist || 'Artista',
       duration: nativeActiveTrack.duration || 0,
       thumbnailUrl:
         typeof nativeActiveTrack.artwork === 'string' ? nativeActiveTrack.artwork : '',
-    })
-      .then(() => loadDiscoveryHome({ skipNetwork: true }))
-      .catch(() => { });
+    };
+    const persistHistory = () => {
+      recordPlaybackHistory(historyTrack)
+        .then(() => loadDiscoveryHome({ skipNetwork: true }))
+        .catch(() => { });
+    };
 
-    // Sincroniza a fila nativa com a UI
-    syncPlayerQueue();
+    const historyDelayMs = getEffectivePostPlayQueueDelayMs();
+    let historyTimer: ReturnType<typeof setTimeout> | null = null;
+    if (historyDelayMs <= 0) {
+      persistHistory();
+    } else {
+      historyTimer = setTimeout(persistHistory, historyDelayMs);
+      if (historyTimer && typeof (historyTimer as { unref?: () => void }).unref === 'function') {
+        (historyTimer as { unref: () => void }).unref();
+      }
+    }
 
     const currentEpoch = queueGenerationRef.current;
     const handled = selectionHandledRef.current;
@@ -996,7 +1139,9 @@ export default function App() {
       handled.trackId === nativeActiveTrack.id
     ) {
       selectionHandledRef.current = null;
-      return;
+      return () => {
+        if (historyTimer) clearTimeout(historyTimer);
+      };
     }
 
     void fillUpcomingQueueIfEmpty(currentEpoch, {
@@ -1004,6 +1149,10 @@ export default function App() {
       title: nativeActiveTrack.title,
       artist: nativeActiveTrack.artist,
     });
+
+    return () => {
+      if (historyTimer) clearTimeout(historyTimer);
+    };
   }, [nativeActiveTrack?.id]);
 
   const lastSavedSessionRef = React.useRef<{ trackId: string; position: number } | null>(null);
@@ -1115,33 +1264,76 @@ export default function App() {
     };
   }, [isBuffering, nativeActiveTrack?.url]);
 
-  // Cronometragem TTFA (Tap -> 1º Som) para observabilidade do Genjutsu
-  useEffect(() => {
-    if (!isPlaying) return;
+  // Cronometragem TTFA (Tap -> 1º Som) para observabilidade do Genjutsu.
+  // O timestamp é capturado direto no listener do evento nativo (fora do ciclo de render do React);
+  // a validação da faixa ativa é assíncrona e não altera o instante medido.
+  const showToastRef = React.useRef(showToast);
+  showToastRef.current = showToast;
+
+  /**
+   * Registra o TTFA no instante em que o player nativo aceitou o play (add/skip/play resolvidos).
+   * É o marco observável pelo JS mais próximo do 1º áudio: a partir daí o ExoPlayer prepara e toca
+   * de forma independente da JS thread. Eventos de estado (State.Playing) chegam ao JS atrasados
+   * pelos renders do App e por isso não servem como medida de TTFA percebido.
+   */
+  const reportNativeStartMetric = (trackId: string, resolvedAt: number) => {
     const pending = pendingStartMetricRef.current;
-    if (pending && (!nativeActiveTrack?.id || nativeActiveTrack.id === pending.trackId)) {
-      pendingStartMetricRef.current = null;
-      recordStartMetric({
-        source: pending.source,
-        ttfaMs: Math.max(0, Date.now() - pending.startedAt),
-        trackId: pending.trackId,
-        trackTitle: pending.trackTitle,
-      });
+    if (!pending || pending.trackId !== trackId) return;
+    pendingStartMetricRef.current = null;
+    const ttfaMs = Math.max(0, resolvedAt - pending.startedAt);
+    recordStartMetric({
+      source: pending.source,
+      ttfaMs,
+      trackId: pending.trackId,
+      trackTitle: pending.trackTitle,
+    });
+    if (isDevModeEnabled()) {
+      showToastRef.current(`Início em ${ttfaMs} ms`, 'info');
     }
-  }, [isPlaying, nativeActiveTrack?.id]);
+  };
+
+  useEffect(() => {
+    invalidateQueueMirror();
+    const unsubscribe = subscribePlaybackStateEvents((state, at) => {
+      markPlaybackStateForTimeline(state, at);
+      if (state === State.Error) {
+        endPlaybackStartWindow();
+        return;
+      }
+      if (state !== State.Playing) return;
+      // Libera head-chunks adiados e o pre-warmer assim que o áudio começa
+      endPlaybackStartWindow();
+      if (isDevModeEnabled()) {
+        // Diagnóstico (UI/JS): posição avançando + correlação com o log nativo do proxy
+        startFirstAudioProbe({ getProgress, fetchProxyLog: getProxyRequestLog });
+      }
+    });
+    return () => {
+      unsubscribe();
+      invalidateQueueMirror();
+    };
+  }, []);
+
+  // Log de requisições do micro-proxy nativo apenas com Modo Desenvolvedor ativo
+  useEffect(() => {
+    setGenjutsuRequestLogEnabled(isDevMode);
+  }, [isDevMode]);
 
   // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO) e sincronização de eventos
   useTrackPlayerEvents(
     [
       Event.PlaybackError,
       Event.PlaybackActiveTrackChanged,
-      Event.PlaybackTrackChanged,
     ],
     async (event) => {
-      if (
-        event.type === Event.PlaybackActiveTrackChanged ||
-        event.type === Event.PlaybackTrackChanged
-      ) {
+      if (event.type === Event.PlaybackActiveTrackChanged) {
+        invalidateQueueMirror();
+        // Durante o início de uma faixa, não disputa a main thread com add/skip/play:
+        // a seleção sincroniza a fila logo após o play nativo resolver.
+        if (startInFlightEpochRef.current !== null) {
+          pendingQueueSyncRef.current = true;
+          return;
+        }
         await syncPlayerQueue();
         return;
       }
@@ -1209,7 +1401,7 @@ export default function App() {
           if (shouldAttemptStreamRetry) {
             await playTrack({
               id: failedTrack.id,
-              url: streamInfo.streamUrl,
+              url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
               title: reconciledFailed.title,
               artist: reconciledFailed.artist,
               artwork:
@@ -1376,7 +1568,14 @@ export default function App() {
     setupPlayer().catch((err) => {
       console.error('Falha ao inicializar TrackPlayer nativo:', err);
     });
+    void hydrateDevMode();
     void initGenjutsuProxy();
+    if (
+      !isCurrentlyOffline() &&
+      !(globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
+    ) {
+      void warmUpMediaProvider();
+    }
     void hydrateDownloadQueue()
       .then((initialQueue) => {
         for (const item of initialQueue) {
@@ -1618,6 +1817,7 @@ export default function App() {
       isMounted = false;
       clearTimeout(permTimer);
       clearTimeout(updateTimer);
+      clearPostPlayQueueTimer();
       unsubscribeUpdateDownload();
       updateLinkSub?.remove?.();
       appStateSub?.remove?.();
@@ -1761,6 +1961,7 @@ export default function App() {
     shellTransitionRef.current = null;
     isOpeningPlaylistRef.current = false;
     setIsDevMenuVisible(false);
+    setIsSettingsModalVisible(false);
     setIsDownloadQueueVisible(false);
     setIsDrawerVisible(false);
     closeNowPlayingImmediate();
@@ -2110,6 +2311,7 @@ export default function App() {
     (isNowPlayingVisible && activeTrack) ||
     isAddToPlaylistVisible ||
     isDownloadQueueVisible ||
+    isSettingsModalVisible ||
     isUpdateModalVisible ||
     (isDevMode && isDevMenuVisible) ||
     isDrawerVisible
@@ -2336,7 +2538,7 @@ export default function App() {
     }
     return {
       id: track.id,
-      url: streamInfo.streamUrl,
+      url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
       title: reconciledPlaylist.title,
       artist: reconciledPlaylist.artist,
       artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
@@ -2472,6 +2674,7 @@ export default function App() {
     try {
       const page = await searchTracksPage(trimmed, { targetCount: 30 });
       setSearchResults(page.tracks);
+      setSearchPrewarmIds(page.tracks.slice(0, 3).map((t) => t.id));
       setSearchArtistsResults(page.artists ?? []);
       setSearchContinuationToken(page.continuationToken);
 
@@ -2526,6 +2729,7 @@ export default function App() {
           }
           return merged;
         });
+        setSearchPrewarmIds(uniqueNew.slice(0, 3).map((t) => t.id));
 
         const newIds = uniqueNew.map((t) => t.id);
         const [newDownloaded, newFavorites] = await Promise.all([
@@ -2569,25 +2773,22 @@ export default function App() {
   ) => {
     const tapStartedAt = Date.now();
     const selectionEpoch = ++queueGenerationRef.current;
+    clearPostPlayQueueTimer();
     const isPlaylistReset = Boolean(options?.resetQueueForPlaylist);
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
     const isLocalTrack = isLocalDeviceTrackId(track.id);
     const offlineNow = isCurrentlyOffline();
 
-    // Atualiza o player visualmente no mesmo frame do toque (0 ms) sem quebrar o invariante offline
-    const canShowOptimisticNow =
-      (!isLocalTrack && (!offlineNow || downloadedIds.has(track.id))) ||
-      (isLocalTrack && !(track as { isCorrupted?: boolean }).isCorrupted);
-    if (canShowOptimisticNow) {
-      setOptimisticTrack({
-        id: track.id,
-        url: '',
-        title: track.title,
-        artist: track.artist,
-        artwork: track.thumbnailUrl || undefined,
-        duration: track.duration,
-      });
+    // Janela crítica de início: adia syncs de fila / head-chunks / pre-warmer até o áudio começar
+    startInFlightEpochRef.current = selectionEpoch;
+    beginStartTimeline({ trackId: track.id, trackTitle: track.title, tapAt: tapStartedAt });
+    const isOnlineStreamCandidate =
+      !isLocalTrack && !downloadedIds.has(track.id) && !('localUri' in track) && !offlineNow;
+    if (isOnlineStreamCandidate) {
+      beginPlaybackStartWindow(track.id);
     }
+    let nativePlayIssued = false;
+    let selectionErrored = false;
 
     // Fast-path: faixa online com Genjutsu HIT conhecido pula SQLite + FileSystem antes do play
     const isKnownOnlineGenjutsuHit =
@@ -2597,13 +2798,88 @@ export default function App() {
       !offlineNow &&
       hasCachedHead(track.id);
 
-    // 1. Checa se o arquivo local físico realmente existe em disco e se há sequência na fila
+    // A fila vem do espelho JS quando consistente (0 round-trips no bridge/main thread)
+    const mirrorSnapshot = isPlaylistReset ? null : getFreshQueueSnapshot();
+
+    // Início nativo imediato: no HIT com fila conhecida, tudo que o play precisa é síncrono.
+    // Nenhum setState acontece antes do play nativo: na arquitetura antiga cada render do App é
+    // síncrono e bloquearia a JS thread por centenas de ms antes de o bridge despachar add/skip/play.
+    const isImmediateNativeStart =
+      isKnownOnlineGenjutsuHit && (isPlaylistReset || mirrorSnapshot !== null);
+
+    // Atualiza o player visualmente sem quebrar o invariante offline: no mesmo frame do toque,
+    // ou (início nativo imediato) no frame seguinte, depois que o bridge já despachou o play.
+    const canShowOptimisticNow =
+      (!isLocalTrack && (!offlineNow || downloadedIds.has(track.id))) ||
+      (isLocalTrack && !(track as { isCorrupted?: boolean }).isCorrupted);
+    if (canShowOptimisticNow) {
+      const optimisticValue: Track = {
+        id: track.id,
+        url: '',
+        title: track.title,
+        artist: track.artist,
+        artwork: track.thumbnailUrl || undefined,
+        duration: track.duration,
+      };
+      if (isImmediateNativeStart) {
+        scheduleAfterNativeDispatch(() => {
+          if (queueGenerationRef.current === selectionEpoch && !selectionErrored) {
+            setOptimisticTrack(optimisticValue);
+          }
+        });
+      } else {
+        setOptimisticTrack(optimisticValue);
+      }
+    }
+
+    // Paralelização no MISS: inicia getAudioStream em paralelo à checagem local/fila (sem risco de rejection solta)
+    type EagerStreamOutcome =
+      | { ok: true; value: Awaited<ReturnType<typeof getAudioStream>> }
+      | { ok: false; error: unknown };
+    const shouldEagerFetchStream =
+      !isLocalTrack &&
+      !downloadedIds.has(track.id) &&
+      !('localUri' in track) &&
+      !offlineNow &&
+      !isKnownOnlineGenjutsuHit;
+    const eagerStreamPromise: Promise<EagerStreamOutcome> | null = shouldEagerFetchStream
+      ? getAudioStream(track.id).then(
+          (value) => ({ ok: true as const, value }),
+          (error) => ({ ok: false as const, error })
+        )
+      : null;
+
+    // 1. Checa se o arquivo local físico realmente existe em disco e se há sequência na fila.
     const [localUri, existingQueue, existingActiveIdx] = await Promise.all([
       isKnownOnlineGenjutsuHit ? Promise.resolve(null) : getLocalTrackUri(track.id),
-      isPlaylistReset ? Promise.resolve([] as Track[]) : getQueue().catch(() => [] as Track[]),
-      isPlaylistReset ? Promise.resolve(undefined) : getActiveTrackIndex().catch(() => undefined),
+      isPlaylistReset
+        ? Promise.resolve([] as Track[])
+        : mirrorSnapshot
+          ? Promise.resolve(mirrorSnapshot.queue)
+          : getQueue().catch(() => [] as Track[]),
+      isPlaylistReset
+        ? Promise.resolve(undefined)
+        : mirrorSnapshot
+          ? Promise.resolve(mirrorSnapshot.activeIndex)
+          : getActiveTrackIndex().catch(() => undefined),
     ]);
-    if (queueGenerationRef.current !== selectionEpoch) return;
+    const snapshotCapturedAt = Date.now();
+    markStartTimeline('queue_snapshot', track.id, snapshotCapturedAt);
+    if (!isPlaylistReset) {
+      setStartTimelineQueueSnapshotOrigin(Boolean(mirrorSnapshot), track.id);
+    }
+    if (queueGenerationRef.current !== selectionEpoch) {
+      // Superado por outra seleção ou pelo rádio: libera a janela crítica sem esperar o timeout
+      if (startInFlightEpochRef.current === selectionEpoch) {
+        startInFlightEpochRef.current = null;
+        endPlaybackStartWindow(track.id);
+        if (pendingQueueSyncRef.current) {
+          pendingQueueSyncRef.current = false;
+          void syncPlayerQueue();
+        }
+      }
+      return;
+    }
 
     const hasPreservedUpcoming =
       !isPlaylistReset &&
@@ -2613,8 +2889,19 @@ export default function App() {
         .slice(existingActiveIdx + 1)
         .some((t) => t.id !== track.id);
 
-    setIsLoadingAudio(true);
-    setErrorMessage(null);
+    if (isImmediateNativeStart) {
+      // Sem spinner (head local inicia em ms) e sem render antes do bridge: só limpa erro depois
+      scheduleAfterNativeDispatch(() => {
+        if (queueGenerationRef.current === selectionEpoch && !selectionErrored) {
+          setErrorMessage(null);
+        }
+      });
+    } else {
+      batchUiUpdates(() => {
+        setIsLoadingAudio(true);
+        setErrorMessage(null);
+      });
+    }
 
     try {
       // Se não há sequência futura e estamos na aba de downloads, carrega toda a coleção offline
@@ -2652,13 +2939,27 @@ export default function App() {
           source: 'local',
           startedAt: tapStartedAt,
         };
-        await playTrackList(queueTracks, Math.max(0, selectedIndex));
+        setStartTimelineSource('local', track.id);
+        markStartTimeline('native_sent', track.id);
+        nativePlayIssued = true;
+        try {
+          await playTrackList(queueTracks, Math.max(0, selectedIndex));
+          reportNativeStartMetric(track.id, Date.now());
+        } finally {
+          markStartTimeline('native_resolved', track.id);
+          if (startInFlightEpochRef.current === selectionEpoch) {
+            startInFlightEpochRef.current = null;
+          }
+        }
         if (queueGenerationRef.current !== selectionEpoch) return;
         queuedTrackIdsRef.current = new Set(queueTracks.map((t) => t.id));
         radioContinuationRef.current = undefined;
-        setIsShuffleActive(false);
         originalQueueRef.current = [];
-        setRestoredSession(null);
+        batchUiUpdates(() => {
+          setIsShuffleActive(false);
+          setRestoredSession(null);
+        });
+        pendingQueueSyncRef.current = false;
         await syncPlayerQueue();
         return;
       }
@@ -2666,6 +2967,11 @@ export default function App() {
       // Garante registro offline local quando o arquivo existe em disco; se foi apagado externamente, limpa SQLite
       let playbackParams: Parameters<typeof playTrackPreservingQueue>[0];
       let syncedSearchResults = searchResults;
+      // Trabalho adiado para depois do play nativo (não disputa JS thread/bridge na janela crítica)
+      const deferredWork: {
+        tail: (() => void) | null;
+        searchHeal: ((list: TrackSummary[]) => TrackSummary[]) | null;
+      } = { tail: null, searchHeal: null };
       if (localUri) {
         if (!isLocalDeviceTrackId(track.id)) {
           const alreadyInDb = downloadedIds.has(track.id) || (await isDownloaded(track.id));
@@ -2695,6 +3001,7 @@ export default function App() {
           source: 'local',
           startedAt: tapStartedAt,
         };
+        setStartTimelineSource('local', track.id);
         playbackParams = {
           id: track.id,
           url: localUri,
@@ -2729,7 +3036,8 @@ export default function App() {
         }
 
         const reconcileAndHealTrack = (
-          streamInfo: Awaited<ReturnType<typeof getAudioStream>>
+          streamInfo: Awaited<ReturnType<typeof getAudioStream>>,
+          healOptions?: { deferListUpdate?: boolean }
         ) => {
           const reconciled = reconcileStreamMetadata(track, streamInfo);
           if (reconciled.artistChanged) {
@@ -2761,7 +3069,12 @@ export default function App() {
               return changed ? next : list;
             };
             healedSearch = healTrackInList(searchResults);
-            setSearchResults(healTrackInList);
+            if (healOptions?.deferListUpdate) {
+              // Re-render da lista só depois do play nativo (fora da janela crítica)
+              deferredWork.searchHeal = healTrackInList;
+            } else {
+              setSearchResults(healTrackInList);
+            }
           }
           return { ...reconciled, healedSearch };
         };
@@ -2784,25 +3097,40 @@ export default function App() {
             duration: track.duration,
             contentType: 'audio/mp4',
           };
-          // Resolve e envia a URL fresca da cauda em paralelo sem bloquear o início do playback
-          void genjutsuHit
-            .resolveTailInBackground({
-              isCancelled: () => queueGenerationRef.current !== selectionEpoch,
-            })
-            .then((streamInfo) => {
-              if (streamInfo && queueGenerationRef.current === selectionEpoch) {
-                reconcileAndHealTrack(streamInfo);
-              }
-            });
+          setStartTimelineSource('genjutsu_hit', track.id);
+          // Resolve e envia a URL fresca da cauda só após o play nativo: o head cobre ~10 s de áudio,
+          // então o fetch/JSON da cauda não precisa disputar a JS thread com add/skip/play.
+          deferredWork.tail = () => {
+            void genjutsuHit
+              .resolveTailInBackground({
+                isCancelled: () => queueGenerationRef.current !== selectionEpoch,
+              })
+              .then((streamInfo) => {
+                if (streamInfo && queueGenerationRef.current === selectionEpoch) {
+                  reconcileAndHealTrack(streamInfo);
+                }
+              });
+          };
         } else {
-          const streamInfo = await getAudioStream(track.id);
+          let streamInfo: Awaited<ReturnType<typeof getAudioStream>>;
+          if (eagerStreamPromise) {
+            const eagerOutcome = await eagerStreamPromise;
+            if (!eagerOutcome.ok) {
+              throw eagerOutcome.error;
+            }
+            streamInfo = eagerOutcome.value;
+          } else {
+            streamInfo = await getAudioStream(track.id);
+          }
+          markStartTimeline('url_ready', track.id);
+          setStartTimelineSource('network_miss', track.id);
           if (queueGenerationRef.current !== selectionEpoch) return;
 
           const {
             artist: resolvedArtist,
             title: resolvedTitle,
             healedSearch,
-          } = reconcileAndHealTrack(streamInfo);
+          } = reconcileAndHealTrack(streamInfo, { deferListUpdate: true });
           syncedSearchResults = healedSearch;
 
           pendingStartMetricRef.current = {
@@ -2815,7 +3143,7 @@ export default function App() {
 
           playbackParams = {
             id: track.id,
-            url: streamInfo.streamUrl,
+            url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
             title: resolvedTitle || streamInfo.title,
             artist: resolvedArtist,
             artwork: track.thumbnailUrl || streamInfo.thumbnailUrl,
@@ -2835,27 +3163,68 @@ export default function App() {
       }
 
       selectionHandledRef.current = { epoch: selectionEpoch, trackId: track.id };
-      const { preservedUpcomingCount } = isPlaylistReset
-        ? (await playTrack(playbackParams), { preservedUpcomingCount: 0 })
-        : await playTrackPreservingQueue(playbackParams);
+      // Snapshot do espelho só é reaproveitado se nenhuma mutação de fila ocorreu desde a leitura;
+      // snapshot lido via bridge continua limitado a 150 ms de idade.
+      const queueSnapshot = isPlaylistReset
+        ? undefined
+        : mirrorSnapshot
+          ? isQueueMirrorVersionCurrent(mirrorSnapshot.version)
+            ? { queue: existingQueue, activeIndex: existingActiveIdx }
+            : undefined
+          : Date.now() - snapshotCapturedAt < 150
+            ? { queue: existingQueue, activeIndex: existingActiveIdx }
+            : undefined;
+      markStartTimeline('native_sent', track.id);
+      nativePlayIssued = true;
+      let preservedUpcomingCount = 0;
+      let nativeResolvedOk = false;
+      try {
+        const playResult = isPlaylistReset
+          ? (await playTrack(playbackParams), { preservedUpcomingCount: 0 })
+          : await playTrackPreservingQueue(playbackParams, queueSnapshot);
+        preservedUpcomingCount = playResult.preservedUpcomingCount;
+        nativeResolvedOk = true;
+      } finally {
+        const nativeResolvedAt = Date.now();
+        markStartTimeline('native_resolved', track.id, nativeResolvedAt);
+        if (startInFlightEpochRef.current === selectionEpoch) {
+          startInFlightEpochRef.current = null;
+        }
+        // HIT: só agora resolve/entrega a cauda ao proxy (head cobre ~10 s de áudio)
+        deferredWork.tail?.();
+        // Todo o feedback visual pós-play em um único render (legacy root renderiza cada setState)
+        batchUiUpdates(() => {
+          if (nativeResolvedOk) {
+            reportNativeStartMetric(track.id, nativeResolvedAt);
+          }
+          // MISS: correção de título/artista na lista aplicada após o play
+          if (deferredWork.searchHeal) {
+            setSearchResults(deferredWork.searchHeal);
+          }
+          if (nativeResolvedOk && queueGenerationRef.current === selectionEpoch) {
+            // Libera estado de loading assim que o play disparou, antes de sincronizar fila em background
+            setIsLoadingAudio(false);
+            setRestoredSession(null);
+            setIsShuffleActive(Boolean(options?.initialShuffle));
+          }
+        });
+      }
       if (queueGenerationRef.current !== selectionEpoch) return;
 
-      setRestoredSession(null);
-      setIsShuffleActive(Boolean(options?.initialShuffle));
       originalQueueRef.current = [];
+      pendingQueueSyncRef.current = false;
 
       if (preservedUpcomingCount > 0) {
         // Mantém exatamente a fila já inserida pelo usuário sem re-aleatorizar ou injetar novas faixas
-        const updatedQueue = await getQueue().catch(() => [] as Track[]);
+        const updatedQueue = (await syncPlayerQueue()) ?? [];
         queuedTrackIdsRef.current = new Set(updatedQueue.map((t) => t.id));
-        await syncPlayerQueue();
         return;
       }
 
       // Exceção de playlist ou fila vazia: inicia fila limpa a partir da faixa escolhida
       queuedTrackIdsRef.current = new Set([track.id]);
       radioContinuationRef.current = undefined;
-      await syncPlayerQueue();
+      void syncPlayerQueue();
 
       const activeList = activePlaylistRef.current.tracks;
       const currentIndex =
@@ -2867,21 +3236,29 @@ export default function App() {
         const remainingPlaylistTracks =
           currentIndex >= 0 ? activeList.slice(currentIndex + 1) : [];
         if (remainingPlaylistTracks.length > 0) {
-          void enqueuePlaylistRemainingTracks(selectionEpoch, remainingPlaylistTracks);
+          schedulePostPlayQueueWork(selectionEpoch, () => {
+            void enqueuePlaylistRemainingTracks(selectionEpoch, remainingPlaylistTracks);
+          });
           return;
         }
       }
 
-      void fillUpcomingQueueIfEmpty(selectionEpoch, {
-        id: track.id,
-        title: playbackParams.title,
-        artist: playbackParams.artist,
+      const seedTitle = playbackParams.title;
+      const seedArtist = playbackParams.artist;
+      schedulePostPlayQueueWork(selectionEpoch, () => {
+        void fillUpcomingQueueIfEmpty(selectionEpoch, {
+          id: track.id,
+          title: seedTitle,
+          artist: seedArtist,
+        });
       });
     } catch (err: unknown) {
+      selectionErrored = true;
       if (queueGenerationRef.current === selectionEpoch) {
         selectionHandledRef.current = null;
         setOptimisticTrack(null);
       }
+      endPlaybackStartWindow(track.id);
       if (err instanceof AllInstancesFailedError) {
         setErrorMessage('Falha ao obter áudio: instâncias da API indisponíveis.');
       } else {
@@ -2891,6 +3268,17 @@ export default function App() {
       }
     } finally {
       setIsLoadingAudio(false);
+      if (!nativePlayIssued) {
+        // Retornos antecipados (offline, arquivo corrompido, seleção superada) liberam a janela crítica
+        endPlaybackStartWindow(track.id);
+      }
+      if (startInFlightEpochRef.current === selectionEpoch) {
+        startInFlightEpochRef.current = null;
+      }
+      if (pendingQueueSyncRef.current && startInFlightEpochRef.current === null) {
+        pendingQueueSyncRef.current = false;
+        void syncPlayerQueue();
+      }
     }
   };
 
@@ -2935,7 +3323,7 @@ export default function App() {
         const reconciledSession = reconcileStreamMetadata(session.track, streamInfo);
         await playTrack({
           id: session.track.id,
-          url: streamInfo.streamUrl,
+          url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
           title: reconciledSession.title,
           artist: reconciledSession.artist,
           artwork: session.track.thumbnailUrl || streamInfo.thumbnailUrl,
@@ -3241,10 +3629,15 @@ export default function App() {
     updatePrewarmPriorityQueue({
       recentIds: recentHistoryTracks.slice(0, 10).map((t) => t.id),
       recommendedIds: recommendedTracks.slice(0, 10).map((t) => t.id),
-      topSearchIds: searchResults.slice(0, 3).map((t) => t.id),
+      topSearchIds:
+        searchResults.length > 0
+          ? searchPrewarmIds.length > 0
+            ? searchPrewarmIds
+            : searchResults.slice(0, 3).map((t) => t.id)
+          : [],
       downloadedIds,
     });
-  }, [recentHistoryTracks, recommendedTracks, searchResults, downloadedIds]);
+  }, [recentHistoryTracks, recommendedTracks, searchResults, searchPrewarmIds, downloadedIds]);
 
   useEffect(() => {
     if (playlists.length === 0) {
@@ -3689,7 +4082,7 @@ export default function App() {
                 }
                 offlineOnly={isPlaylistDetailOfflineOnly}
                 currentActiveTrackId={activeTrack?.id}
-                isPlaying={isPlaying}
+                isPlaying={effectiveIsPlaying}
                 downloadedTrackIds={downloadedIds}
                 onClose={closePlaylistDetail}
                 onPlayTrack={(track, index, allTracks) => {
@@ -3816,7 +4209,7 @@ export default function App() {
                                     <DirectLinkResultCard
                                       track={directLinkTrack}
                                       isActive={activeTrack?.id === directLinkTrack.id}
-                                      isPlaying={isPlaying}
+                                      isPlaying={effectiveIsPlaying}
                                       isDownloaded={downloadedIds.has(directLinkTrack.id)}
                                       isDownloading={downloadingId === directLinkTrack.id}
                                       isQueued={queuedDownloadIds.has(directLinkTrack.id)}
@@ -3855,7 +4248,7 @@ export default function App() {
                                         thumbnailUrl: t.thumbnailUrl,
                                       }))}
                                       activeTrackId={activeTrack?.id}
-                                      isPlaying={isPlaying}
+                                      isPlaying={effectiveIsPlaying}
                                       downloadedTrackIds={downloadedIds}
                                       downloadingTrackId={downloadingId}
                                       queuedDownloadIds={queuedDownloadIds}
@@ -3909,7 +4302,7 @@ export default function App() {
                                 isLoadingRecommendations={isLoadingRecommendations}
                                 isRefreshingRecommendations={isRefreshingRecommendations}
                                 activeTrackId={activeTrack?.id}
-                                isPlaying={isPlaying}
+                                isPlaying={effectiveIsPlaying}
                                 downloadedIds={downloadedIds}
                                 downloadingId={downloadingId}
                                 queuedDownloadIds={queuedDownloadIds}
@@ -3960,7 +4353,7 @@ export default function App() {
                               durationText={item.formattedDuration}
                               thumbnailUrl={item.thumbnailUrl}
                               isActive={activeTrack?.id === item.id}
-                              isPlaying={isPlaying}
+                              isPlaying={effectiveIsPlaying}
                               isDownloaded={downloadedIds.has(item.id)}
                               isDownloading={downloadingId === item.id}
                               isQueued={queuedDownloadIds.has(item.id)}
@@ -4054,7 +4447,7 @@ export default function App() {
                         sortMode={downloadsSortMode}
                         searchQuery={downloadsSearchQuery}
                         activeTrackId={activeTrack?.id}
-                        isPlaying={isPlaying}
+                        isPlaying={effectiveIsPlaying}
                         hiddenLocalCount={hiddenLocalCount}
                         onChangeSearchQuery={setDownloadsSearchQuery}
                         onChangeSortMode={handleChangeDownloadsSortMode}
@@ -4130,7 +4523,7 @@ export default function App() {
                   initialAvatarUrl={selectedArtist.avatarUrl}
                   initialSubtitle={selectedArtist.subtitle}
                   currentActiveTrackId={activeTrack?.id}
-                  isPlaying={isPlaying}
+                  isPlaying={effectiveIsPlaying}
                   isLoadingRadio={isLoadingRadio}
                   downloadedTrackIds={downloadedIds}
                   onPlayTrack={(track, idx) => handleSelectTrack(track, idx ?? 0)}
@@ -4181,9 +4574,9 @@ export default function App() {
             >
               <PersistentMiniPlayer
                 activeTrack={activeTrack}
-                isPlaying={isPlaying}
-                isLoadingAudio={isLoadingAudio}
-                isBuffering={isBuffering}
+                isPlaying={effectiveIsPlaying}
+                isLoadingAudio={showPlayerSpinner}
+                isBuffering={showPlayerSpinner}
                 progressPct={
                   !nativeActiveTrack &&
                     restoredSession &&
@@ -4262,8 +4655,8 @@ export default function App() {
             morphEpoch={morphEpoch}
             track={activeTrack}
             trackArtists={activeTrack?.id ? trackArtistsMapRef.current.get(activeTrack.id) : undefined}
-            isPlaying={isPlaying}
-            isBuffering={isBuffering || isLoadingAudio}
+            isPlaying={effectiveIsPlaying}
+            isBuffering={showPlayerSpinner}
             onTogglePlay={handleTogglePlay}
             onSkipNext={handleSkipNext}
             onSkipPrevious={handleSkipPrevious}
@@ -4428,7 +4821,7 @@ export default function App() {
           onOpenStats={() => showToast('Em breve no Sonary', 'info')}
           onOpenUpdates={() => void handleCheckUpdates(true)}
           onOpenBackup={() => setIsBackupModalVisible(true)}
-          onOpenSettings={() => showToast('Em breve no Sonary', 'info')}
+          onOpenSettings={() => setIsSettingsModalVisible(true)}
           onOpenDevMenu={isDevMode ? () => setIsDevMenuVisible(true) : undefined}
           onOpenSupport={() => handleTabChange('support')}
         />
@@ -4516,6 +4909,14 @@ export default function App() {
           }}
         />
 
+        {/* Modal de Configurações (feature flag Modo Desenvolvedor) */}
+        <SettingsModal
+          visible={isSettingsModalVisible}
+          onClose={() => setIsSettingsModalVisible(false)}
+          onOpenDevMenu={() => setIsDevMenuVisible(true)}
+          onShowToast={showToast}
+        />
+
         {/* Modal de Atualização In-App via GitHub Releases */}
         <UpdateModal
           visible={isUpdateModalVisible}
@@ -4543,7 +4944,7 @@ export default function App() {
           />
         )}
 
-        {/* Menu de Desenvolvimento (exibido apenas com __DEV__ ativo) */}
+        {/* Menu de Desenvolvimento (exibido quando Modo Desenvolvedor estiver ativo) */}
         {isDevMode && isDevMenuVisible && (
           <DevMenuModal
             visible={isDevMenuVisible}

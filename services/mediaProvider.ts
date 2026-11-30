@@ -185,6 +185,7 @@ export interface MediaProvider {
   searchArtists(query: string, limit?: number): Promise<ArtistSearchResult[]>;
   getAudioStream(mediaId: string): Promise<AudioStreamResult>;
   invalidateStreamCache(mediaId?: string): void;
+  warmUp?(): Promise<void>;
   getRelatedTracks(
     mediaId: string,
     trackTitle?: string,

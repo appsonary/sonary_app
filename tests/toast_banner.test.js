@@ -231,8 +231,8 @@ test('NowPlayingModal persistentMode: aplica collapsedToastLiftY apenas quando c
 });
 
 test('DevMenuModal: botões manuais de teste de toast fecham o modal e disparam cada variante', async () => {
-  const prevDev = global.__DEV__;
-  global.__DEV__ = true;
+  const { setDevModeEnabledForTest } = require('../services/devMode');
+  setDevModeEnabledForTest(true);
   try {
     const cases = [
       { label: 'Testar toast de sucesso', variant: 'success' },
@@ -275,7 +275,7 @@ test('DevMenuModal: botões manuais de teste de toast fecham o modal e disparam 
       });
     }
   } finally {
-    global.__DEV__ = prevDev;
+    setDevModeEnabledForTest(false);
   }
 });
 

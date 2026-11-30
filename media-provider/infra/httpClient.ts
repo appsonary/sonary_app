@@ -39,6 +39,7 @@ export function createHttpClient(
         timedOut = true;
         controller.abort();
       }, timeoutMs);
+      (timeoutId as { unref?: () => void }).unref?.();
       const startedAt = Date.now();
 
       try {

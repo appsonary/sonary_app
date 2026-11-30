@@ -36,6 +36,7 @@ import {
   deletePlaylist,
   getCachedPlaylistById,
   getPlaylistById,
+  isLocalDeviceTrackId,
   PlaylistDetail,
   PlaylistSummary,
   PlaylistTrackItem,
@@ -73,7 +74,7 @@ import { scheduleNextFrame } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
-import { prefetchOnTouch } from '../services/headCache';
+import { prefetchOnTouch, updatePrewarmPriorityQueue } from '../services/headCache';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const COVER_SIZE = Math.min(SCREEN_WIDTH * 0.48, 200);
@@ -388,6 +389,30 @@ export const PlaylistDetailModal: React.FC<PlaylistDetailModalProps> = ({
     });
     return () => unsubscribe();
   }, []);
+
+  // Pré-aquece o Top 3 elegível da playlist aberta na fila de prioridade Genjutsu
+  useEffect(() => {
+    if (!visible || offlineOnly) {
+      return;
+    }
+    const topIds = (playlist?.tracks ?? [])
+      .filter((t) => {
+        const trackId = t.trackId || t.id;
+        return (
+          Boolean(trackId) &&
+          !t.isLocalDevice &&
+          !isLocalDeviceTrackId(trackId) &&
+          !t.isCorrupted &&
+          !isTrackDownloaded(t)
+        );
+      })
+      .slice(0, 3)
+      .map((t) => t.trackId || t.id);
+    updatePrewarmPriorityQueue({ contextTrackIds: topIds });
+    return () => {
+      updatePrewarmPriorityQueue({ contextTrackIds: [] });
+    };
+  }, [visible, offlineOnly, playlist, isTrackDownloaded]);
 
   const loadDetails = async (silent = false) => {
     if (!playlistId) return;

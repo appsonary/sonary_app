@@ -1,5 +1,5 @@
 module.exports = function (api) {
-  api.cache.using(() => process.env.EXPO_PUBLIC_DEV_MENU ?? '');
+  api.cache(true);
   return {
     presets: ['babel-preset-expo'],
     plugins: [

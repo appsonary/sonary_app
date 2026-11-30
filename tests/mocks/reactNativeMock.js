@@ -501,4 +501,6 @@ module.exports = {
   NativeEventEmitter,
   Animated,
   useWindowDimensions: () => Dimensions.get('window'),
+  // Paridade com react-native: em testes o próprio react-test-renderer já agrupa dentro de act()
+  unstable_batchedUpdates: (fn, ...args) => fn(...args),
 };

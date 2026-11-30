@@ -33,10 +33,8 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
 
   const calls = [];
   const progress = new Animated.Value(0);
-  const envKey = 'EXPO_PUBLIC_DEV_MENU';
-  const prevEnv = process.env[envKey];
-  const prevDev = global.__DEV__;
-  global.__DEV__ = true;
+  const { setDevModeEnabledForTest } = require('../services/devMode');
+  setDevModeEnabledForTest(true);
   let openTree;
   try {
     await actAsync(async () => {
@@ -164,9 +162,8 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
     });
     assert.deepStrictEqual(calls, ['close', 'support']);
 
-    // Up-to-date footer omits Verificar button and production hides Modo Desenvolvedor even if isDevMode=true
-    global.__DEV__ = false;
-    delete process.env[envKey];
+    // Up-to-date footer omits Verificar button and disabled runtime dev flag hides Modo Desenvolvedor even if isDevMode=true
+    setDevModeEnabledForTest(false);
     let prodUpToDateTree;
     await actAsync(async () => {
       prodUpToDateTree = renderer.create(
@@ -205,10 +202,7 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
       prodUpToDateTree.unmount();
     });
   } finally {
-    if (prevDev === undefined) delete global.__DEV__;
-    else global.__DEV__ = prevDev;
-    if (prevEnv === undefined) delete process.env[envKey];
-    else process.env[envKey] = prevEnv;
+    setDevModeEnabledForTest(false);
   }
 });
 

@@ -131,7 +131,8 @@ const StorageAccessFramework = {
       : Promise.reject(new Error('SAF mock not configured')),
 };
 
-module.exports = {
+const fileSystemMock = {
+  __esModule: true,
   documentDirectory,
   cacheDirectory,
   EncodingType,
@@ -152,3 +153,6 @@ module.exports = {
   setCreateDownloadResumable,
   readDirectoryAsync,
 };
+fileSystemMock.default = fileSystemMock;
+
+module.exports = fileSystemMock;

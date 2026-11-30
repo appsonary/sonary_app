@@ -33,7 +33,7 @@ import {
 } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
-import { prefetchOnTouch } from '../services/headCache';
+import { prefetchOnTouch, updatePrewarmPriorityQueue } from '../services/headCache';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
@@ -257,6 +257,17 @@ export const AlbumDetailView: React.FC<AlbumDetailViewProps> = ({
   }, [release.browseId, release.title, release.thumbnailUrl, release.year, release.type, artistName, retryToken]);
 
   const tracks = album?.tracks || [];
+
+  // Pré-aquece o Top 3 das faixas do álbum/single aberto
+  useEffect(() => {
+    const topIds = tracks.slice(0, 3).map((t) => t.id);
+    if (topIds.length > 0) {
+      updatePrewarmPriorityQueue({ contextTrackIds: topIds });
+    }
+    return () => {
+      updatePrewarmPriorityQueue({ contextTrackIds: [] });
+    };
+  }, [album]);
   const displayTitle = album?.title || release.title;
   const displayArtist = album?.artist || artistName;
   const displayYear = album?.year || release.year;

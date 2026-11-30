@@ -11,15 +11,24 @@ import {
   subscribeNetworkStatus,
 } from './networkStatus';
 import { getDownloadQueue } from './storage';
+import { markPressIn } from './playbackTimeline';
 
 export const HEAD_CACHE_MAX_BYTES = 30 * 1024 * 1024; // 30 MB
-export const DEFAULT_PREWARM_INTERVAL_MS = 1500;
+export const DEFAULT_PREWARM_INTERVAL_MS = 2000;
+export const CELLULAR_PREWARM_INTERVAL_MS = 3500;
 export const PREWARM_MAX_RECENT = 10;
 export const PREWARM_MAX_RECOMMENDED = 10;
+export const PREWARM_MAX_CONTEXT = 3;
 export const PREWARM_MAX_SEARCH = 3;
+export const PREWARM_WINDOW_MS = 10 * 60 * 1000; // 10 min
+export const WIFI_PREWARM_WINDOW_BUDGET = 25;
+export const CELLULAR_PREWARM_WINDOW_BUDGET = 12;
 
 const TOUCH_PREFETCH_COOLDOWN_MS = 3000;
 const FAILED_PREWARM_BACKOFF_MS = 10 * 60 * 1000; // 10 min
+const RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000; // 15 min após HTTP 429 / bloqueio
+const FAILURE_BURST_COOLDOWN_MS = 5 * 60 * 1000; // 5 min após 3 falhas consecutivas
+const CONSECUTIVE_FAILURE_LIMIT = 3;
 
 export interface NativeStreamProxySpec {
   startServer: () => Promise<{
@@ -55,7 +64,37 @@ export interface NativeStreamProxySpec {
     isRunning: boolean;
   }>;
   clearCache: () => Promise<void>;
+  setRequestLogEnabled?: (enabled: boolean) => Promise<void>;
+  getRequestLog?: () => Promise<ProxyRequestLogEntry[]>;
+  clearRequestLog?: () => Promise<void>;
 }
+
+/**
+ * Entrada do log de requisições do micro-proxy (somente Modo Desenvolvedor).
+ * Timestamps em epoch ms (System.currentTimeMillis), comparáveis com Date.now().
+ * Campos de tempo valem 0 quando a etapa não ocorreu.
+ */
+export interface ProxyRequestLogEntry {
+  videoId: string;
+  method: string;
+  rangeHeader: string | null;
+  branch: 'head' | 'direct' | 'error' | 'pending' | string;
+  status: number;
+  acceptedAt: number;
+  firstByteAt: number;
+  headBytes: number;
+  totalBytes: number;
+  tailWaitStartAt: number;
+  tailReadyAt: number;
+  upstreamStartAt: number;
+  upstreamResponseAt: number;
+  upstreamStatus: number;
+  endedAt: number;
+  error: string | null;
+}
+
+/** Duração máxima da janela crítica de início caso State.Playing nunca chegue. */
+export const PLAYBACK_START_WINDOW_MAX_MS = 6000;
 
 export type GenjutsuStartSource = 'genjutsu_hit' | 'network_miss' | 'local';
 
@@ -82,6 +121,7 @@ export interface GenjutsuDiagnostics {
 export interface PrewarmCandidatesInput {
   recentIds?: string[];
   recommendedIds?: string[];
+  contextTrackIds?: string[];
   playlistTrackIds?: string[];
   topSearchIds?: string[];
   downloadedIds?: Iterable<string>;
@@ -107,6 +147,7 @@ const lastTouchPrefetchAt = new Map<string, number>();
 
 let recentBucket: string[] = [];
 let recommendedBucket: string[] = [];
+let contextBucket: string[] = [];
 let playlistBucket: string[] = [];
 let searchBucket: string[] = [];
 let priorityQueue: string[] = [];
@@ -115,11 +156,22 @@ let isAppActive = true;
 let isPlaybackBuffering = false;
 let explicitActiveDownloads = false;
 
-let prewarmIntervalMs = DEFAULT_PREWARM_INTERVAL_MS;
+let prewarmIntervalOverrideMs: number | null = null;
+let prewarmBudgetOverride: number | null = null;
 let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
 let isPrewarmingNow = false;
 let lastPrewarmCompletedAt = 0;
+let prewarmWindowTimestamps: number[] = [];
+let consecutivePrewarmFailures = 0;
+let rateLimitPausedUntil = 0;
 let generation = 0;
+
+// Janela crítica de início de reprodução: adia downloads de head e pausa o pre-warmer
+// para não disputar banda/TLS com o ExoPlayer entre o toque e o State.Playing.
+let playbackStartWindow: { trackId: string; timer: ReturnType<typeof setTimeout> | null } | null =
+  null;
+const deferredHeadStreams = new Map<string, AudioStreamResult>();
+let requestLogEnabled = false;
 
 let unsubNetwork: (() => void) | null = null;
 let unsubConnectionType: (() => void) | null = null;
@@ -218,6 +270,7 @@ function rebuildPriorityQueue(): void {
 
   appendBucket(recentBucket);
   appendBucket(recommendedBucket);
+  appendBucket(contextBucket);
   appendBucket(playlistBucket);
   appendBucket(searchBucket);
 
@@ -231,13 +284,114 @@ function clearPrewarmTimer(): void {
   }
 }
 
-function canRunPrewarmerNow(): boolean {
-  if (!isProxyReady || !getNativeStreamProxy()) return false;
+function isAllowedPrewarmConnection(): boolean {
   if (getNetworkStatus() !== 'online') return false;
-  if (!isWifiConnection()) return false;
+  const connType = getConnectionType();
+  return connType === 'wifi' || connType === 'cellular' || connType === 'ethernet';
+}
+
+function getEffectivePrewarmIntervalMs(): number {
+  if (prewarmIntervalOverrideMs !== null) return prewarmIntervalOverrideMs;
+  return isWifiConnection() ? DEFAULT_PREWARM_INTERVAL_MS : CELLULAR_PREWARM_INTERVAL_MS;
+}
+
+function getEffectiveWindowBudget(): number {
+  if (prewarmBudgetOverride !== null) return prewarmBudgetOverride;
+  return isWifiConnection() ? WIFI_PREWARM_WINDOW_BUDGET : CELLULAR_PREWARM_WINDOW_BUDGET;
+}
+
+function prunePrewarmWindow(now: number): void {
+  prewarmWindowTimestamps = prewarmWindowTimestamps.filter((ts) => now - ts < PREWARM_WINDOW_MS);
+}
+
+function isWithinPrewarmBudget(now: number = Date.now()): boolean {
+  prunePrewarmWindow(now);
+  return prewarmWindowTimestamps.length < getEffectiveWindowBudget();
+}
+
+function isRateLimitCooldownActive(now: number = Date.now()): boolean {
+  return rateLimitPausedUntil > now;
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /\b429\b|rate\s*limit|too\s+many\s+requests|login_required|bot\b|sign\s+in\s+to\s+confirm/i.test(
+    msg
+  );
+}
+
+function canRunPrewarmerNow(now: number = Date.now()): boolean {
+  if (!isProxyReady || !getNativeStreamProxy()) return false;
+  if (!isAllowedPrewarmConnection()) return false;
   if (!isAppActive) return false;
+  if (playbackStartWindow) return false;
   if (isPlaybackBuffering) return false;
   if (hasActiveDownloadsNow()) return false;
+  if (isRateLimitCooldownActive(now)) return false;
+  if (!isWithinPrewarmBudget(now)) return false;
+  return true;
+}
+
+/**
+ * Abre a janela crítica de início para `trackId` (chamado no toque, antes do play).
+ * Enquanto aberta: o pre-warmer pausa e `cacheHeadFromStream`/`prefetchOnTouch` apenas enfileiram
+ * o head-chunk, que é baixado ao fechar a janela (State.Playing, erro ou timeout de segurança).
+ */
+export function beginPlaybackStartWindow(
+  trackId: string,
+  maxMs: number = PLAYBACK_START_WINDOW_MAX_MS
+): void {
+  if (!trackId) return;
+  if (playbackStartWindow?.timer) {
+    clearTimeout(playbackStartWindow.timer);
+  }
+  const timer = setTimeout(() => {
+    if (playbackStartWindow?.trackId === trackId) {
+      endPlaybackStartWindow();
+    }
+  }, Math.max(0, maxMs));
+  unrefTimer(timer);
+  playbackStartWindow = { trackId, timer };
+  clearPrewarmTimer();
+}
+
+/**
+ * Fecha a janela crítica (se `trackId` for informado, só fecha se for a mesma faixa)
+ * e libera os head-chunks adiados + o pre-warmer.
+ */
+export function endPlaybackStartWindow(trackId?: string): void {
+  if (!playbackStartWindow) return;
+  if (trackId && playbackStartWindow.trackId !== trackId) return;
+  if (playbackStartWindow.timer) {
+    clearTimeout(playbackStartWindow.timer);
+  }
+  playbackStartWindow = null;
+
+  const pending = Array.from(deferredHeadStreams.values());
+  deferredHeadStreams.clear();
+  for (const stream of pending) {
+    if (
+      isProxyReady &&
+      isAllowedPrewarmConnection() &&
+      !isRateLimitCooldownActive() &&
+      !cachedHeadIds.has(stream.videoId) &&
+      !knownDownloadedIds.has(stream.videoId)
+    ) {
+      void prefetchHeadForStream(stream);
+    }
+  }
+  if (canRunPrewarmerNow()) {
+    schedulePrewarmTick();
+  }
+}
+
+export function isPlaybackStartWindowActive(): boolean {
+  return playbackStartWindow !== null;
+}
+
+function deferHeadIfStartWindowActive(stream: AudioStreamResult): boolean {
+  if (!playbackStartWindow) return false;
+  deferredHeadStreams.set(stream.videoId, stream);
   return true;
 }
 
@@ -248,15 +402,19 @@ export function getPrewarmerStateLabel(): string {
   const netStatus = getNetworkStatus();
   if (netStatus === 'offline') return 'Pausado (Offline)';
   if (netStatus === 'weak') return 'Pausado (Conexão fraca)';
-  if (!isWifiConnection()) {
-    const connType = getConnectionType();
-    return connType === 'cellular' ? 'Pausado (4G)' : 'Pausado (Sem Wi-Fi)';
+  if (!isAllowedPrewarmConnection()) {
+    return 'Pausado (Sem rede)';
   }
   if (!isAppActive) return 'Pausado (Segundo plano)';
+  if (playbackStartWindow) return 'Pausado (Início de faixa)';
   if (isPlaybackBuffering) return 'Pausado (Playback)';
   if (hasActiveDownloadsNow()) return 'Pausado (Downloads)';
-  if (isPrewarmingNow || priorityQueue.length > 0) return 'Ativo (Wi-Fi)';
-  return 'Pronto (Wi-Fi)';
+  const now = Date.now();
+  if (isRateLimitCooldownActive(now)) return 'Pausado (Rate limit)';
+  if (!isWithinPrewarmBudget(now)) return 'Pausado (Limite janela)';
+  const netLabel = isWifiConnection() ? 'Wi-Fi' : 'Dados móveis';
+  if (isPrewarmingNow || priorityQueue.length > 0) return `Ativo (${netLabel})`;
+  return `Pronto (${netLabel})`;
 }
 
 function schedulePrewarmTick(delayOverrideMs?: number): void {
@@ -264,11 +422,12 @@ function schedulePrewarmTick(delayOverrideMs?: number): void {
   if (!canRunPrewarmerNow()) return;
   if (priorityQueue.length === 0) return;
 
-  const elapsed = lastPrewarmCompletedAt > 0 ? Date.now() - lastPrewarmCompletedAt : prewarmIntervalMs;
+  const intervalMs = getEffectivePrewarmIntervalMs();
+  const elapsed = lastPrewarmCompletedAt > 0 ? Date.now() - lastPrewarmCompletedAt : intervalMs;
   const delay =
     delayOverrideMs !== undefined
       ? Math.max(0, delayOverrideMs)
-      : Math.max(0, prewarmIntervalMs - elapsed);
+      : Math.max(0, intervalMs - elapsed);
 
   const scheduledGen = generation;
   prewarmTimer = setTimeout(() => {
@@ -353,19 +512,35 @@ async function runNextPrewarmStep(runGen: number): Promise<void> {
       return;
     }
     const ok = await prefetchHeadForStream({ ...stream, videoId: nextTrackId });
-    if (!ok && runGen === generation) {
-      failedPrewarmAt.set(nextTrackId, Date.now());
-    }
-  } catch {
     if (runGen === generation) {
-      failedPrewarmAt.set(nextTrackId, Date.now());
+      prewarmWindowTimestamps.push(Date.now());
+      if (ok) {
+        consecutivePrewarmFailures = 0;
+      } else {
+        failedPrewarmAt.set(nextTrackId, Date.now());
+        consecutivePrewarmFailures += 1;
+        if (consecutivePrewarmFailures >= CONSECUTIVE_FAILURE_LIMIT) {
+          rateLimitPausedUntil = Date.now() + FAILURE_BURST_COOLDOWN_MS;
+        }
+      }
+    }
+  } catch (err: unknown) {
+    if (runGen === generation) {
+      const failNow = Date.now();
+      failedPrewarmAt.set(nextTrackId, failNow);
+      consecutivePrewarmFailures += 1;
+      if (isRateLimitError(err)) {
+        rateLimitPausedUntil = failNow + RATE_LIMIT_COOLDOWN_MS;
+      } else if (consecutivePrewarmFailures >= CONSECUTIVE_FAILURE_LIMIT) {
+        rateLimitPausedUntil = failNow + FAILURE_BURST_COOLDOWN_MS;
+      }
     }
   } finally {
     if (runGen === generation) {
       isPrewarmingNow = false;
       lastPrewarmCompletedAt = Date.now();
       if (priorityQueue.length > 0 && canRunPrewarmerNow()) {
-        schedulePrewarmTick(prewarmIntervalMs);
+        schedulePrewarmTick(getEffectivePrewarmIntervalMs());
       }
     }
   }
@@ -451,6 +626,9 @@ export async function initGenjutsuProxy(): Promise<{
         });
       }
 
+      if (requestLogEnabled && nativeMod.setRequestLogEnabled) {
+        void nativeMod.setRequestLogEnabled(true).catch(() => {});
+      }
       rebuildPriorityQueue();
       schedulePrewarmTick(0);
       return { ready: true, port: proxyPort, cachedCount: cachedHeadIds.size };
@@ -516,19 +694,20 @@ export function tryBuildGenjutsuPlaybackUrl(trackId: string): GenjutsuPlaybackHa
 }
 
 /**
- * Alimenta o cache de cabeça após um MISS quando estamos no Wi-Fi, acelerando os próximos plays.
+ * Alimenta o cache de cabeça após um MISS (Wi-Fi ou dados móveis saudáveis), acelerando os próximos plays.
  */
 export function cacheHeadFromStream(stream: AudioStreamResult): void {
   if (!stream?.videoId || !stream.streamUrl) return;
-  if (!isProxyReady || !isWifiConnection() || isCurrentlyOffline()) return;
+  if (!isProxyReady || !isAllowedPrewarmConnection() || isRateLimitCooldownActive()) return;
   if (knownDownloadedIds.has(stream.videoId) || isLocalDeviceTrackId(stream.videoId)) return;
   if (cachedHeadIds.has(stream.videoId)) return;
+  if (deferHeadIfStartWindowActive(stream)) return;
   void prefetchHeadForStream(stream);
 }
 
 /**
  * Atualiza a fila de prioridades do pre-warmer em background:
- * 1) 10 últimas ouvidas -> 2) 10 recomendadas "Para você" -> 3) playlists (Favoritos primeiro) -> 4) Top 3 busca.
+ * 1) 10 últimas ouvidas -> 2) 10 recomendadas -> 3) contexto aberto (Top 3 artista/álbum) -> 4) playlists -> 5) Top 3 busca.
  */
 export function updatePrewarmPriorityQueue(candidates: PrewarmCandidatesInput): void {
   if (candidates.downloadedIds !== undefined) {
@@ -544,6 +723,9 @@ export function updatePrewarmPriorityQueue(candidates: PrewarmCandidatesInput): 
     recommendedBucket = candidates.recommendedIds
       .filter(Boolean)
       .slice(0, PREWARM_MAX_RECOMMENDED);
+  }
+  if (candidates.contextTrackIds !== undefined) {
+    contextBucket = candidates.contextTrackIds.filter(Boolean).slice(0, PREWARM_MAX_CONTEXT);
   }
   if (candidates.playlistTrackIds !== undefined) {
     playlistBucket = candidates.playlistTrackIds.filter(Boolean);
@@ -607,13 +789,15 @@ export function notifyTrackDownloaded(trackId: string): void {
 
 /**
  * Prefetch sob demanda no toque inicial do dedo (`onPressIn`).
- * - Wi-Fi e 4G/5G: dispara `getAudioStream(trackId)` silenciosamente (alimentando cache + inFlightPromises).
- * - Wi-Fi: se ainda não estiver em `head_cache`, também grava o head-chunk de 160 KB.
+ * - Wi-Fi e Dados Móveis (4G/5G): dispara `getAudioStream(trackId)` silenciosamente e grava head-chunk de 160 KB
+ *   se a rede estiver saudável (online, fora de rate-limit cooldown).
  */
 export function prefetchOnTouch(trackId: string): void {
+  if (trackId) markPressIn(trackId);
   if (!trackId || isLocalDeviceTrackId(trackId)) return;
   if (isCurrentlyOffline()) return;
   if (knownDownloadedIds.has(trackId)) return;
+  if (isRateLimitCooldownActive()) return;
 
   const now = Date.now();
   const lastAt = lastTouchPrefetchAt.get(trackId) ?? 0;
@@ -623,8 +807,11 @@ export function prefetchOnTouch(trackId: string): void {
   void api
     .getAudioStream(trackId)
     .then((stream) => {
-      if (isWifiConnection() && isProxyReady && !cachedHeadIds.has(trackId)) {
-        return prefetchHeadForStream({ ...stream, videoId: trackId });
+      if (isAllowedPrewarmConnection() && isProxyReady && !cachedHeadIds.has(trackId)) {
+        const touched = { ...stream, videoId: trackId };
+        // Se o toque virou play, não disputa banda com o ExoPlayer: baixa o head após State.Playing
+        if (deferHeadIfStartWindowActive(touched)) return false;
+        return prefetchHeadForStream(touched);
       }
       return false;
     })
@@ -690,6 +877,38 @@ export async function getGenjutsuDiagnostics(): Promise<GenjutsuDiagnostics> {
   };
 }
 
+/**
+ * Liga/desliga o log de requisições do micro-proxy nativo (somente Modo Desenvolvedor).
+ * A flag é reaplicada automaticamente quando o proxy termina de iniciar.
+ */
+export function setGenjutsuRequestLogEnabled(enabled: boolean): void {
+  requestLogEnabled = Boolean(enabled);
+  const nativeMod = getNativeStreamProxy();
+  if (isProxyReady && nativeMod?.setRequestLogEnabled) {
+    void nativeMod.setRequestLogEnabled(requestLogEnabled).catch(() => {});
+  }
+}
+
+/**
+ * Lê o ring buffer de requisições do proxy (vazio se o build nativo ainda não expõe o log).
+ */
+export async function getProxyRequestLog(): Promise<ProxyRequestLogEntry[]> {
+  const nativeMod = getNativeStreamProxy();
+  if (!nativeMod?.getRequestLog) return [];
+  try {
+    const entries = await nativeMod.getRequestLog();
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function clearProxyRequestLog(): Promise<void> {
+  const nativeMod = getNativeStreamProxy();
+  if (!nativeMod?.clearRequestLog) return;
+  await nativeMod.clearRequestLog().catch(() => {});
+}
+
 export async function clearGenjutsuCache(): Promise<void> {
   clearPrewarmTimer();
   cachedHeadIds.clear();
@@ -711,7 +930,11 @@ export async function clearGenjutsuCache(): Promise<void> {
  * Helpers exclusivos para testes automatizados.
  */
 export function setPrewarmIntervalForTest(ms: number): void {
-  prewarmIntervalMs = Math.max(0, ms);
+  prewarmIntervalOverrideMs = Math.max(0, ms);
+}
+
+export function setPrewarmBudgetForTest(maxPerWindow: number | null): void {
+  prewarmBudgetOverride = maxPerWindow;
 }
 
 export function getPrewarmQueueForTest(): string[] {
@@ -744,15 +967,26 @@ export function resetHeadCacheForTest(): void {
   lastTouchPrefetchAt.clear();
   recentBucket = [];
   recommendedBucket = [];
+  contextBucket = [];
   playlistBucket = [];
   searchBucket = [];
   priorityQueue = [];
   isAppActive = true;
   isPlaybackBuffering = false;
   explicitActiveDownloads = false;
-  prewarmIntervalMs = DEFAULT_PREWARM_INTERVAL_MS;
+  prewarmIntervalOverrideMs = null;
+  prewarmBudgetOverride = null;
   isPrewarmingNow = false;
   lastPrewarmCompletedAt = 0;
+  prewarmWindowTimestamps = [];
+  consecutivePrewarmFailures = 0;
+  rateLimitPausedUntil = 0;
   lastActiveConnectionType = 'unknown';
+  if (playbackStartWindow?.timer) {
+    clearTimeout(playbackStartWindow.timer);
+  }
+  playbackStartWindow = null;
+  deferredHeadStreams.clear();
+  requestLogEnabled = false;
   lastStartMetric = null;
 }

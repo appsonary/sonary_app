@@ -75,6 +75,16 @@ class TrackPlayerMock extends EventEmitter {
     this.removeAllListeners();
   }
 
+  // Paridade com TrackPlayer.addEventListener do RNTP v4 (retorna subscription com remove())
+  addEventListener(event, handler) {
+    this.on(event, handler);
+    return {
+      remove: () => {
+        this.off(event, handler);
+      },
+    };
+  }
+
   async setupPlayer(options) {
     this.callLog.push({ method: 'setupPlayer', options });
     this.isInitialized = true;
@@ -94,6 +104,28 @@ class TrackPlayerMock extends EventEmitter {
     this.position = 0;
     this.emit(Event.PlaybackState, { state: State.None });
     this.emit(Event.PlaybackActiveTrackChanged, { index: -1, track: null });
+  }
+
+  async setQueue(tracks) {
+    const list = Array.isArray(tracks) ? [...tracks] : [tracks];
+    this.callLog.push({ method: 'setQueue', tracks: list });
+    this.queue = [...list];
+    this.position = 0;
+    if (this.queue.length > 0) {
+      this.activeTrackIndex = 0;
+      this.duration = this.queue[0].duration || 180;
+      this.emit(Event.PlaybackActiveTrackChanged, {
+        index: 0,
+        track: this.queue[0],
+      });
+    } else {
+      this.activeTrackIndex = -1;
+      this.duration = 180;
+      this.emit(Event.PlaybackActiveTrackChanged, {
+        index: -1,
+        track: null,
+      });
+    }
   }
 
   async add(tracks, insertBeforeIndex) {

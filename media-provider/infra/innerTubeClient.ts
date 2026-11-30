@@ -58,53 +58,73 @@ export function createInnerTubeClient({
   http,
   visitorCache,
 }: InnerTubeClientDeps): InnerTubeClient {
+  let inFlightVisitorPromise: Promise<string> | null = null;
+
   async function getVisitorData(): Promise<string> {
     const cached = visitorCache.get(VISITOR_CACHE_KEY);
     if (cached) return cached;
 
-    const response = await http.fetch(
-      'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': INNERTUBE_USER_AGENT,
-          'X-Goog-Api-Format-Version': '2',
-        },
-        body: JSON.stringify({
-          context: {
-            client: {
-              clientName: 'VISIONOS',
-              clientVersion: '1.04',
-              deviceMake: 'Apple',
-              deviceModel: 'RealityDevice17,1',
-              osName: 'visionOS',
-              osVersion: '26.6.0.23O770',
-              platform: 'MOBILE',
-              hl: 'en',
-              gl: 'US',
-            },
+    if (inFlightVisitorPromise) {
+      return inFlightVisitorPromise;
+    }
+
+    let requestPromise: Promise<string> | null = null;
+    requestPromise = (async (): Promise<string> => {
+      const response = await http.fetch(
+        'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': INNERTUBE_USER_AGENT,
+            'X-Goog-Api-Format-Version': '2',
           },
-        }),
-      },
-      7000
-    );
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: 'VISIONOS',
+                clientVersion: '1.04',
+                deviceMake: 'Apple',
+                deviceModel: 'RealityDevice17,1',
+                osName: 'visionOS',
+                osVersion: '26.6.0.23O770',
+                platform: 'MOBILE',
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+          }),
+        },
+        7000
+      );
 
-    if (!response.ok) {
-      throw new Error(`InnerTube visitor_id HTTP ${response.status}`);
+      if (!response.ok) {
+        throw new Error(`InnerTube visitor_id HTTP ${response.status}`);
+      }
+
+      const data = (await response.json()) as {
+        responseContext?: { visitorData?: string };
+      };
+
+      const visitorData = data?.responseContext?.visitorData;
+      if (!visitorData) {
+        throw new Error('InnerTube visitorData ausente na resposta');
+      }
+
+      if (inFlightVisitorPromise === requestPromise) {
+        visitorCache.set(VISITOR_CACHE_KEY, visitorData);
+      }
+      return visitorData;
+    })();
+
+    inFlightVisitorPromise = requestPromise;
+    try {
+      return await requestPromise;
+    } finally {
+      if (inFlightVisitorPromise === requestPromise) {
+        inFlightVisitorPromise = null;
+      }
     }
-
-    const data = (await response.json()) as {
-      responseContext?: { visitorData?: string };
-    };
-
-    const visitorData = data?.responseContext?.visitorData;
-    if (!visitorData) {
-      throw new Error('InnerTube visitorData ausente na resposta');
-    }
-
-    visitorCache.set(VISITOR_CACHE_KEY, visitorData);
-    return visitorData;
   }
 
   return {
@@ -112,6 +132,7 @@ export function createInnerTubeClient({
 
     clearVisitorCache(): void {
       visitorCache.clear();
+      inFlightVisitorPromise = null;
     },
 
     async postPlayer(videoId: string): Promise<any> {

@@ -165,6 +165,14 @@ export function invalidateStreamCache(mediaId?: string): void {
   getMediaProvider().invalidateStreamCache(mediaId);
 }
 
+export async function warmUpMediaProvider(): Promise<void> {
+  try {
+    await getMediaProvider().warmUp?.();
+  } catch {
+    // Best-effort silencioso no boot
+  }
+}
+
 export async function getRelatedTracks(
   mediaId: string,
   trackTitle?: string,

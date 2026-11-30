@@ -149,6 +149,9 @@ export function createDefaultMediaProvider(hooks?: MediaProviderHooks): MediaPro
     searchArtists,
     getAudioStream: streamUseCase.execute,
     invalidateStreamCache: streamUseCase.invalidateCache,
+    async warmUp(): Promise<void> {
+      await innerTube.getVisitorData().catch(() => undefined);
+    },
     getRelatedTracks: radioAndRelated.getRelatedTracks,
     getRelatedContent: radioAndRelated.getRelatedContent,
     getTrackRadio: radioAndRelated.getTrackRadio,

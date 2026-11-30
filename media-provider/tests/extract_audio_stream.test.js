@@ -2,12 +2,21 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { createTtlCache } = require('../infra/ttlCache');
+const { createInnerTubeClient } = require('../infra/innerTubeClient');
 const { createFallbackInstancesClient } = require('../infra/fallbackInstances');
+const { createDefaultMediaProvider } = require('../index');
 const {
   createExtractAudioStreamUseCase,
   createInnerTubeAudioStrategy,
 } = require('../use-cases/extractAudioStream');
-const { MediaProviderUnavailableError } = require('../../services/mediaProvider');
+const {
+  MediaProviderUnavailableError,
+  getMediaProvider,
+  hasRegisteredMediaProvider,
+  registerMediaProvider,
+  resetMediaProvider,
+} = require('../../services/mediaProvider');
+const { warmUpMediaProvider } = require('../../services/api');
 
 function makeStream(id, streamUrl = 'https://cdn.example.com/audio.m4a') {
   return {
@@ -333,4 +342,188 @@ test('ExtractAudioStream: Fallback Piped and Invidious clients resolve Art Track
   assert.strictEqual(invCoverRes.artist, 'Jorja Smith');
   assert.strictEqual(invCoverRes.rawAuthor, 'BBC Radio 1');
   assert.strictEqual(invCoverRes.isOfficialArtTrack, false);
+});
+
+test('InnerTubeClient: getVisitorData deduplicates concurrent requests and clearVisitorCache clears cache and in-flight', async () => {
+  let fetchCount = 0;
+  const resolvers = [];
+  const client = createInnerTubeClient({
+    visitorCache: createTtlCache(60_000),
+    http: {
+      async fetch() {
+        const callIndex = ++fetchCount;
+        await new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              responseContext: {
+                visitorData: `visitor-token-${callIndex}`,
+              },
+            };
+          },
+        };
+      },
+    },
+  });
+
+  // 1) Duas chamadas simultâneas compartilham a mesma requisição HTTP
+  const p1 = client.getVisitorData();
+  const p2 = client.getVisitorData();
+  assert.strictEqual(fetchCount, 1, 'Chamadas concorrentes devem deduplicar visitor_id');
+
+  resolvers.shift()();
+  const [v1, v2] = await Promise.all([p1, p2]);
+  assert.strictEqual(v1, 'visitor-token-1');
+  assert.strictEqual(v2, 'visitor-token-1');
+
+  // 2) Chamada subsequente acerta o cache TTL sem novo fetch
+  const vCached = await client.getVisitorData();
+  assert.strictEqual(vCached, 'visitor-token-1');
+  assert.strictEqual(fetchCount, 1);
+
+  // 3) clearVisitorCache limpa cache e também uma requisição in-flight
+  client.clearVisitorCache();
+  const staleInFlight = client.getVisitorData();
+  assert.strictEqual(fetchCount, 2);
+
+  client.clearVisitorCache();
+  const freshAfterClear = client.getVisitorData();
+  assert.strictEqual(fetchCount, 3, 'Novo getVisitorData após clearVisitorCache deve disparar novo fetch');
+
+  // Resolve a antiga primeiro, depois a nova -> o cache deve conter o token fresco (3), não o antigo (2)
+  resolvers.shift()();
+  const staleVal = await staleInFlight;
+  assert.strictEqual(staleVal, 'visitor-token-2');
+
+  resolvers.shift()();
+  const freshVal = await freshAfterClear;
+  assert.strictEqual(freshVal, 'visitor-token-3');
+
+  const cachedFinal = await client.getVisitorData();
+  assert.strictEqual(cachedFinal, 'visitor-token-3');
+  assert.strictEqual(fetchCount, 3);
+});
+
+test('MediaProvider warmUp: createDefaultMediaProvider().warmUp() aquece visitorData e tolera erros', async () => {
+  const originalFetch = global.fetch;
+  let visitorCalls = 0;
+  let playerCalls = 0;
+  let capturedPlayerBody = null;
+
+  try {
+    global.fetch = async (url, init) => {
+      if (String(url).includes('/visitor_id')) {
+        visitorCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { responseContext: { visitorData: 'warmed-visitor-123' } };
+          },
+        };
+      }
+      if (String(url).includes('/player')) {
+        playerCalls += 1;
+        capturedPlayerBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              playabilityStatus: { status: 'OK' },
+              videoDetails: {
+                title: 'Warm Track',
+                author: 'Warm Artist - Topic',
+                lengthSeconds: '200',
+              },
+              streamingData: {
+                adaptiveFormats: [
+                  {
+                    itag: 140,
+                    url: 'https://rr1---sn.googlevideo.com/videoplayback?warm=1',
+                    mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                    bitrate: 128000,
+                    contentLength: '3200000',
+                  },
+                ],
+              },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const provider = createDefaultMediaProvider();
+    await provider.warmUp();
+    assert.strictEqual(visitorCalls, 1);
+
+    // Próximo getAudioStream deve reutilizar o visitorData aquecido sem chamar visitor_id de novo
+    const stream = await provider.getAudioStream('dQw4w9WgXcQ');
+    assert.strictEqual(visitorCalls, 1);
+    assert.strictEqual(playerCalls, 1);
+    assert.strictEqual(capturedPlayerBody.context.client.visitorData, 'warmed-visitor-123');
+    assert.strictEqual(stream.contentLength, 3200000);
+
+    // Tolerância a erro: falha de rede no warmUp não propaga exceção
+    global.fetch = async () => {
+      throw new Error('Network offline');
+    };
+    const failingProvider = createDefaultMediaProvider();
+    await assert.doesNotReject(() => failingProvider.warmUp());
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('warmUpMediaProvider: tolera MediaProvider mockado sem warmUp e erros internos', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  try {
+    registerMediaProvider({
+      id: 'minimal-mock-provider',
+      extractDirectMediaId: () => null,
+      searchTracksPage: async () => ({ tracks: [], continuationToken: null }),
+      searchTracks: async () => [],
+      searchArtists: async () => [],
+      getAudioStream: async () => makeStream('x'),
+      invalidateStreamCache: () => {},
+      getRelatedTracks: async () => [],
+      getRelatedContent: async () => ({ videoId: '', relatedTracks: [] }),
+      getTrackRadio: async () => ({ seedId: '', title: '', tracks: [] }),
+      getArtistRadio: async () => ({ seedId: '', title: '', tracks: [] }),
+      getArtistTopTracks: async () => [],
+      getArtistProfile: async () => ({ name: '', avatarUrl: '', topTracks: [], albums: [], singles: [] }),
+      getAlbumDetail: async () => ({
+        browseId: '',
+        title: '',
+        artist: '',
+        type: 'album',
+        thumbnailUrl: '',
+        trackCount: 0,
+        totalDuration: 0,
+        tracks: [],
+      }),
+      clearArtistAndAlbumCaches: () => {},
+    });
+
+    await assert.doesNotReject(() => warmUpMediaProvider());
+
+    registerMediaProvider({
+      ...getMediaProvider(),
+      warmUp: async () => {
+        throw new Error('warmUp exploded');
+      },
+    });
+    await assert.doesNotReject(() => warmUpMediaProvider());
+  } finally {
+    if (prevProvider) {
+      registerMediaProvider(prevProvider);
+    } else {
+      resetMediaProvider();
+    }
+  }
 });

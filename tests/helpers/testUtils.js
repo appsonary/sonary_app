@@ -12,6 +12,9 @@ const { clearStorageCache } = require('../../services/storage');
 const { resetBackHandlersForTest } = require('../../services/backNavigation');
 const { resetNetworkStatusForTest } = require('../../services/networkStatus');
 const { resetHeadCacheForTest } = require('../../services/headCache');
+const { resetDevModeForTest } = require('../../services/devMode');
+const { resetQueueMirrorForTest } = require('../../services/player');
+const { resetPlaybackTimelineForTest } = require('../../services/playbackTimeline');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -171,6 +174,9 @@ function resetAllMocks() {
   netInfoMock.__resetState();
   resetNetworkStatusForTest();
   resetHeadCacheForTest();
+  resetDevModeForTest();
+  resetQueueMirrorForTest();
+  resetPlaybackTimelineForTest();
 }
 
 module.exports = {

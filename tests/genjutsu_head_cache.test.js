@@ -37,8 +37,10 @@ const {
   cacheHeadFromStream,
   recordStartMetric,
   getGenjutsuDiagnostics,
+  getPrewarmerStateLabel,
   clearGenjutsuCache,
   setPrewarmIntervalForTest,
+  setPrewarmBudgetForTest,
   getPrewarmQueueForTest,
   resetHeadCacheForTest,
 } = require('../services/headCache');
@@ -49,7 +51,13 @@ const {
 const { createTtlCache } = require('../media-provider/infra/ttlCache');
 const withStreamHeadCacheProxy = require('../plugins/withStreamHeadCacheProxy');
 const { DevMenuModal } = require('../components/DevMenuModal');
-const App = require('../App').default;
+const { ArtistProfileModal } = require('../components/ArtistProfileModal');
+const { PlaylistDetailModal } = require('../components/PlaylistDetailModal');
+const { createPlaylist, addTrackToPlaylist } = require('../services/database');
+const { setDevModeEnabledForTest, resetDevModeForTest } = require('../services/devMode');
+const appModule = require('../App');
+const App = appModule.default;
+const { setPostPlayQueueDelayForTest } = appModule;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -219,7 +227,7 @@ test('extractAudioStream: extrai contentLength e deduplica chamadas simultâneas
   assert.strictEqual(postPlayerCalls, 1);
 });
 
-test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locais), pausa em 4G/offline/buffering/downloads e throttle', async () => {
+test('Pre-warmer Genjutsu: funciona em Wi-Fi e Dados Móveis (4G/5G), respeita prioridade/filtros e pausa em 2G/buffering/downloads/background', async () => {
   const nativeMock = createMockNativeProxy();
   NativeModules.SonaryStreamProxy = nativeMock;
 
@@ -241,8 +249,13 @@ test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locai
     };
   };
 
-  // Começa em 4G -> não deve rodar pre-warmer ainda
-  netInfoMock.__emitNetInfoState({ type: 'cellular', isConnected: true, isInternetReachable: true });
+  // Começa em 2G (conexão fraca) -> deve permanecer pausado
+  netInfoMock.__emitNetInfoState({
+    type: 'cellular',
+    isConnected: true,
+    isInternetReachable: true,
+    details: { cellularGeneration: '2g' },
+  });
   startNetworkMonitor();
   await sleep(20);
   assert.strictEqual(getConnectionType(), 'cellular');
@@ -253,12 +266,14 @@ test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locai
 
   const recentIds = Array.from({ length: 12 }, (_, i) => `recent_${i + 1}`);
   const recommendedIds = Array.from({ length: 12 }, (_, i) => `reco_${i + 1}`);
+  const contextTrackIds = ['artist_1', 'artist_2', 'artist_3', 'artist_4'];
   const playlistTrackIds = ['pl_fav_1', 'local_999', 'dl_1', 'pl_other_2'];
   const topSearchIds = ['search_1', 'search_2', 'search_3', 'search_4'];
 
   updatePrewarmPriorityQueue({
     recentIds,
     recommendedIds,
+    contextTrackIds,
     playlistTrackIds,
     topSearchIds,
     downloadedIds: new Set(['dl_1', 'recent_2']),
@@ -270,6 +285,7 @@ test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locai
   assert.ok(!queueSnapshot.includes('recent_2'), 'Deve pular faixa baixada');
   assert.ok(!queueSnapshot.includes('local_999'), 'Deve pular faixa local_*');
   assert.ok(!queueSnapshot.includes('dl_1'), 'Deve pular faixa baixada da playlist');
+  assert.ok(!queueSnapshot.includes('artist_4'), 'Deve limitar contexto (artista/álbum) ao Top 3');
   assert.ok(!queueSnapshot.includes('search_4'), 'Deve limitar busca ao Top 3');
   assert.strictEqual(queueSnapshot[0], 'recent_1');
   assert.ok(
@@ -277,21 +293,31 @@ test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locai
     'Recentes vêm antes de Para você'
   );
   assert.ok(
-    queueSnapshot.indexOf('reco_10') < queueSnapshot.indexOf('pl_fav_1'),
-    'Para você vem antes de playlists'
+    queueSnapshot.indexOf('reco_10') < queueSnapshot.indexOf('artist_1'),
+    'Para você vem antes de contexto aberto (artista/álbum)'
+  );
+  assert.ok(
+    queueSnapshot.indexOf('artist_3') < queueSnapshot.indexOf('pl_fav_1'),
+    'Contexto aberto (artista/álbum) vem antes de playlists'
   );
   assert.ok(
     queueSnapshot.indexOf('pl_other_2') < queueSnapshot.indexOf('search_1'),
     'Playlists vêm antes do Top 3 da busca'
   );
 
-  // Em 4G não deve ter disparado nenhum pre-warm
+  // Em 2G (weak) não deve ter disparado nenhum pre-warm
   await sleep(60);
-  assert.strictEqual(prefetchedOrder.length, 0, 'Pre-warmer deve permanecer pausado no 4G');
+  assert.strictEqual(prefetchedOrder.length, 0, 'Pre-warmer deve permanecer pausado em 2G (weak)');
+  assert.strictEqual(getPrewarmerStateLabel(), 'Pausado (Conexão fraca)');
 
-  // Ativa Wi-Fi, mas com playback em buffering -> continua pausado
+  // Sobe para 4G saudável, mas com playback em buffering -> continua pausado
   setGenjutsuPlaybackBuffering(true);
-  netInfoMock.__emitNetInfoState({ type: 'wifi', isConnected: true, isInternetReachable: true });
+  netInfoMock.__emitNetInfoState({
+    type: 'cellular',
+    isConnected: true,
+    isInternetReachable: true,
+    details: { cellularGeneration: '4g' },
+  });
   await sleep(50);
   assert.strictEqual(prefetchedOrder.length, 0, 'Pre-warmer deve pausar durante buffering');
 
@@ -307,16 +333,20 @@ test('Pre-warmer Genjutsu: respeita ordem de prioridade, filtros (baixadas/locai
   await sleep(50);
   assert.strictEqual(prefetchedOrder.length, 0, 'Pre-warmer deve pausar fora de foco');
 
-  // App ativo + Wi-Fi + sem downloads + sem buffering -> começa a aquecer em ordem de prioridade!
+  // App ativo + 4G saudável + sem downloads + sem buffering -> começa a aquecer em Dados Móveis!
   setGenjutsuAppActive(true);
+  assert.ok(
+    getPrewarmerStateLabel().includes('Dados móveis'),
+    `Esperava status Dados móveis, veio: ${getPrewarmerStateLabel()}`
+  );
   await sleep(90);
-  assert.ok(prefetchedOrder.length >= 2, `Esperava >=2 faixas aquecidas, veio ${prefetchedOrder.length}`);
+  assert.ok(prefetchedOrder.length >= 2, `Esperava >=2 faixas aquecidas em 4G, veio ${prefetchedOrder.length}`);
   assert.strictEqual(prefetchedOrder[0], 'recent_1');
   assert.strictEqual(prefetchedOrder[1], 'recent_3');
   assert.ok(nativeMock.calls.prefetchHead.length >= 2);
 });
 
-test('prefetchOnTouch: no 4G aquece apenas getAudioStream; no Wi-Fi aquece getAudioStream + prefetchHead', async () => {
+test('prefetchOnTouch: grava head-chunk em 4G/5G saudável e Wi-Fi, mas evita head-chunk em 2G (weak)', async () => {
   const nativeMock = createMockNativeProxy();
   NativeModules.SonaryStreamProxy = nativeMock;
 
@@ -340,20 +370,38 @@ test('prefetchOnTouch: no 4G aquece apenas getAudioStream; no Wi-Fi aquece getAu
   startNetworkMonitor();
   await initGenjutsuProxy();
 
-  // 4G: dispara getAudioStream mas não chama prefetchHead
-  netInfoMock.__emitNetInfoState({ type: 'cellular', isConnected: true, isInternetReachable: true });
-  prefetchOnTouch('touch_4g_track');
+  // 2G (weak): aquece apenas getAudioStream, não grava head-chunk
+  netInfoMock.__emitNetInfoState({
+    type: 'cellular',
+    isConnected: true,
+    isInternetReachable: true,
+    details: { cellularGeneration: '2g' },
+  });
+  prefetchOnTouch('touch_2g_track');
   await sleep(30);
-  assert.deepStrictEqual(streamCalls, ['touch_4g_track']);
+  assert.deepStrictEqual(streamCalls, ['touch_2g_track']);
   assert.strictEqual(nativeMock.calls.prefetchHead.length, 0);
 
-  // Wi-Fi: dispara getAudioStream e grava head-chunk
+  // 4G/5G saudável: aquece getAudioStream e grava head-chunk
+  netInfoMock.__emitNetInfoState({
+    type: 'cellular',
+    isConnected: true,
+    isInternetReachable: true,
+    details: { cellularGeneration: '4g' },
+  });
+  prefetchOnTouch('touch_4g_track');
+  await sleep(30);
+  assert.deepStrictEqual(streamCalls, ['touch_2g_track', 'touch_4g_track']);
+  assert.strictEqual(nativeMock.calls.prefetchHead.length, 1);
+  assert.strictEqual(nativeMock.calls.prefetchHead[0].videoId, 'touch_4g_track');
+
+  // Wi-Fi: aquece getAudioStream e grava head-chunk
   netInfoMock.__emitNetInfoState({ type: 'wifi', isConnected: true, isInternetReachable: true });
   prefetchOnTouch('touch_wifi_track');
   await sleep(30);
-  assert.deepStrictEqual(streamCalls, ['touch_4g_track', 'touch_wifi_track']);
-  assert.strictEqual(nativeMock.calls.prefetchHead.length, 1);
-  assert.strictEqual(nativeMock.calls.prefetchHead[0].videoId, 'touch_wifi_track');
+  assert.deepStrictEqual(streamCalls, ['touch_2g_track', 'touch_4g_track', 'touch_wifi_track']);
+  assert.strictEqual(nativeMock.calls.prefetchHead.length, 2);
+  assert.strictEqual(nativeMock.calls.prefetchHead[1].videoId, 'touch_wifi_track');
 });
 
 test('Fluxo HIT no App.tsx: inicia TrackPlayer imediatamente via 127.0.0.1 antes de getAudioStream resolver e envia tail em paralelo', async () => {
@@ -611,8 +659,8 @@ test('CNG Plugin withStreamHeadCacheProxy: gera arquivos Kotlin, network_securit
 });
 
 test('DevMenuModal: exibe card Cache Instantâneo (Genjutsu), TTFA e limpa cache ao tocar no botão', async () => {
-  const prevDev = global.__DEV__;
-  global.__DEV__ = true;
+  const { setDevModeEnabledForTest } = require('../services/devMode');
+  setDevModeEnabledForTest(true);
   try {
     const nativeMock = createMockNativeProxy(['song_a', 'song_b', 'song_c']);
     NativeModules.SonaryStreamProxy = nativeMock;
@@ -666,7 +714,7 @@ test('DevMenuModal: exibe card Cache Instantâneo (Genjutsu), TTFA e limpa cache
       tree.unmount();
     });
   } finally {
-    global.__DEV__ = prevDev;
+    setDevModeEnabledForTest(false);
   }
 });
 
@@ -982,4 +1030,744 @@ test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite a
   await actAsync(async () => {
     tree.unmount();
   });
+});
+
+test('Anti-Rate-Limit: HTTP 429 ativa circuit breaker imediato e cota por janela impede rajadas', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+
+  let calls = 0;
+  api.getAudioStream = async () => {
+    calls += 1;
+    throw new Error('HTTP 429: Too Many Requests');
+  };
+
+  netInfoMock.__emitNetInfoState({ type: 'wifi', isConnected: true, isInternetReachable: true });
+  startNetworkMonitor();
+  await sleep(20);
+  setPrewarmIntervalForTest(10);
+  await initGenjutsuProxy();
+
+  updatePrewarmPriorityQueue({
+    recentIds: ['rl_1', 'rl_2', 'rl_3', 'rl_4'],
+  });
+
+  await sleep(90);
+  assert.strictEqual(calls, 1, 'HTTP 429 deve pausar imediatamente sem martelar a fila');
+  assert.strictEqual(getPrewarmerStateLabel(), 'Pausado (Rate limit)');
+
+  // Reseta para validar teto por janela (budget)
+  resetHeadCacheForTest();
+  NativeModules.SonaryStreamProxy = nativeMock;
+  let successCalls = 0;
+  api.getAudioStream = async (id) => {
+    successCalls += 1;
+    return {
+      videoId: id,
+      title: id,
+      artist: 'Artist',
+      duration: 180,
+      thumbnailUrl: '',
+      streamUrl: `https://cdn.example.com/${id}.m4a`,
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+      contentLength: 2_000_000,
+    };
+  };
+
+  netInfoMock.__emitNetInfoState({ type: 'cellular', isConnected: true, isInternetReachable: true });
+  setPrewarmIntervalForTest(10);
+  setPrewarmBudgetForTest(2);
+  await initGenjutsuProxy();
+
+  updatePrewarmPriorityQueue({
+    recentIds: ['b_1', 'b_2', 'b_3', 'b_4', 'b_5'],
+  });
+
+  await sleep(120);
+  assert.strictEqual(successCalls, 2, 'Cota por janela deve limitar rajada exatamente a 2 faixas');
+  assert.strictEqual(getPrewarmerStateLabel(), 'Pausado (Limite janela)');
+});
+
+test('Busca Carregar Mais + Perfil do Artista alimentam a fila Genjutsu com Top 3 de cada contexto', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+  setPrewarmBudgetForTest(0); // Mantém fila inspecionável sem drenar durante o teste
+  api.getAudioStream = async (id) => ({
+    videoId: id,
+    title: id,
+    artist: 'Artist',
+    duration: 180,
+    thumbnailUrl: '',
+    streamUrl: `https://cdn.example.com/${id}.m4a`,
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 128000,
+    contentLength: 2_000_000,
+  });
+
+  let pageCalls = 0;
+  api.searchTracksPage = async (_q, opts) => {
+    pageCalls += 1;
+    if (!opts?.continuationToken) {
+      return {
+        tracks: [
+          { id: 'p1_1', title: 'Page 1 Song 1', artist: 'A', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+          { id: 'p1_2', title: 'Page 1 Song 2', artist: 'A', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+          { id: 'p1_3', title: 'Page 1 Song 3', artist: 'A', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+          { id: 'p1_4', title: 'Page 1 Song 4', artist: 'A', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+        ],
+        artists: [],
+        continuationToken: 'next-page-token',
+      };
+    }
+    return {
+      tracks: [
+        { id: 'p2_1', title: 'Page 2 Song 1', artist: 'B', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+        { id: 'p2_2', title: 'Page 2 Song 2', artist: 'B', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+        { id: 'p2_3', title: 'Page 2 Song 3', artist: 'B', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+        { id: 'p2_4', title: 'Page 2 Song 4', artist: 'B', duration: 180, formattedDuration: '3:00', thumbnailUrl: '' },
+      ],
+      artists: [],
+      continuationToken: null,
+    };
+  };
+
+  let appTree;
+  await actAsync(async () => {
+    appTree = renderer.create(React.createElement(App));
+  });
+
+  const input = findInputByPlaceholder(appTree.root, 'Buscar');
+  await actAsync(async () => {
+    input.props.onChangeText('rock');
+  });
+  const searchBtn = findSearchActionButton(appTree.root);
+  await actAsync(async () => {
+    await searchBtn.props.onPress();
+  });
+
+  assert.deepStrictEqual(getPrewarmQueueForTest().slice(0, 3), ['p1_1', 'p1_2', 'p1_3']);
+
+  const loadMoreBtn = findButtonByText(appTree.root, 'Carregar mais');
+  assert.ok(loadMoreBtn, 'Botão Carregar mais deve estar visível');
+  await actAsync(async () => {
+    await loadMoreBtn.props.onPress();
+  });
+
+  assert.strictEqual(pageCalls, 2);
+  const afterLoadMore = getPrewarmQueueForTest();
+  assert.deepStrictEqual(
+    afterLoadMore,
+    ['p2_1', 'p2_2', 'p2_3'],
+    'Carregar mais deve atualizar topSearchIds com o Top 3 da nova página'
+  );
+
+  await actAsync(async () => {
+    appTree.unmount();
+  });
+
+  // Perfil do Artista: enfileira Top 3 de profile.topTracks em contextTrackIds e limpa ao fechar
+  let artistTree;
+  await actAsync(async () => {
+    artistTree = renderer.create(
+      React.createElement(ArtistProfileModal, {
+        visible: true,
+        onClose: () => {},
+        artistName: 'Paramore',
+        channelId: 'UC_paramore',
+        initialProfile: {
+          name: 'Paramore',
+          channelId: 'UC_paramore',
+          avatarUrl: '',
+          topTracks: [
+            { id: 'art_1', title: 'Decode', artist: 'Paramore', duration: 260, formattedDuration: '4:20', thumbnailUrl: '' },
+            { id: 'art_2', title: 'Misery Business', artist: 'Paramore', duration: 211, formattedDuration: '3:31', thumbnailUrl: '' },
+            { id: 'art_3', title: 'Still Into You', artist: 'Paramore', duration: 216, formattedDuration: '3:36', thumbnailUrl: '' },
+            { id: 'art_4', title: 'Hard Times', artist: 'Paramore', duration: 182, formattedDuration: '3:02', thumbnailUrl: '' },
+          ],
+          albums: [],
+          singles: [],
+        },
+        onPlayTrack: () => {},
+        onStartArtistRadio: () => {},
+      })
+    );
+  });
+
+  const queueWithArtist = getPrewarmQueueForTest();
+  assert.ok(queueWithArtist.includes('art_1'));
+  assert.ok(queueWithArtist.includes('art_2'));
+  assert.ok(queueWithArtist.includes('art_3'));
+  assert.ok(!queueWithArtist.includes('art_4'), 'Perfil do artista deve limitar pre-warm ao Top 3');
+
+  await actAsync(async () => {
+    artistTree.unmount();
+  });
+  assert.ok(
+    !getPrewarmQueueForTest().includes('art_1'),
+    'Fechar/desmontar perfil do artista deve limpar contextTrackIds'
+  );
+});
+
+test('Fluxo MISS no App.tsx: aplica range=0-(len-1) no TrackPlayer mas mantém URL limpa no cacheHeadFromStream/prefetchHead', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+  setPrewarmBudgetForTest(0); // Garante MISS real (impede pre-warmer de aquecer antes do toque)
+
+  const cleanStreamUrl = 'https://rr3---sn.googlevideo.com/videoplayback?expire=999&itag=140';
+  const track = {
+    id: 'miss_range_01',
+    title: 'Unthrottled Miss Song',
+    artist: 'Range Artist',
+    duration: 210,
+    formattedDuration: '3:30',
+    thumbnailUrl: 'https://i.ytimg.com/vi/miss_range_01/hqdefault.jpg',
+  };
+
+  api.searchTracksPage = async () => ({
+    tracks: [track],
+    artists: [],
+    continuationToken: null,
+  });
+
+  api.getAudioStream = async (id) => ({
+    videoId: id,
+    title: track.title,
+    artist: track.artist,
+    duration: 210,
+    thumbnailUrl: track.thumbnailUrl,
+    streamUrl: cleanStreamUrl,
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 128000,
+    contentLength: 4_000_000,
+    headers: { 'User-Agent': 'SonaryTestUA' },
+  });
+
+  netInfoMock.__emitNetInfoState({ type: 'wifi', isConnected: true, isInternetReachable: true });
+  startNetworkMonitor();
+  await sleep(20);
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+
+  const input = findInputByPlaceholder(tree.root, 'Buscar');
+  await actAsync(async () => {
+    input.props.onChangeText('unthrottled');
+  });
+  const searchBtn = findSearchActionButton(tree.root);
+  await actAsync(async () => {
+    await searchBtn.props.onPress();
+  });
+
+  assert.strictEqual(hasCachedHead('miss_range_01'), false, 'Faixa deve começar em estado MISS');
+
+  const trackBtn = findButtonByText(tree.root, 'Unthrottled Miss Song');
+  await actAsync(async () => {
+    await trackBtn.props.onPress();
+  });
+  await sleep(20);
+
+  assert.strictEqual(mockPlayer.state, State.Playing);
+  const queued = mockPlayer.queue.find((t) => t.id === 'miss_range_01');
+  assert.ok(queued, 'Faixa deve ter sido entregue ao TrackPlayer');
+  assert.strictEqual(
+    queued.url,
+    `${cleanStreamUrl}&range=0-3999999`,
+    'TrackPlayer deve receber URL com range=0-(contentLength-1)'
+  );
+
+  assert.strictEqual(nativeMock.calls.prefetchHead.length, 1);
+  assert.strictEqual(
+    nativeMock.calls.prefetchHead[0].streamUrl,
+    cleanStreamUrl,
+    'cacheHeadFromStream / prefetchHead deve manter streamUrl limpa sem range='
+  );
+  assert.strictEqual(nativeMock.calls.prefetchHead[0].streamUrl.includes('range='), false);
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
+});
+
+test('Paralelização no MISS: getAudioStream dispara antes de FileSystem.getInfoAsync resolver', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+  setPrewarmBudgetForTest(0); // Garante MISS real (impede pre-warmer de aquecer antes do toque)
+
+  const track = {
+    id: 'parallel_miss_01',
+    title: 'Parallel Miss Song',
+    artist: 'Parallel Artist',
+    duration: 200,
+    formattedDuration: '3:20',
+    thumbnailUrl: 'https://i.ytimg.com/vi/parallel_miss_01/hqdefault.jpg',
+  };
+
+  api.searchTracksPage = async () => ({
+    tracks: [track],
+    artists: [],
+    continuationToken: null,
+  });
+
+  let streamCalled = false;
+  api.getAudioStream = async (id) => {
+    streamCalled = true;
+    return {
+      videoId: id,
+      title: track.title,
+      artist: track.artist,
+      duration: 200,
+      thumbnailUrl: track.thumbnailUrl,
+      streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?parallel=1',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+      contentLength: 2_500_000,
+    };
+  };
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+
+  const input = findInputByPlaceholder(tree.root, 'Buscar');
+  await actAsync(async () => {
+    input.props.onChangeText('parallel');
+  });
+  const searchBtn = findSearchActionButton(tree.root);
+  await actAsync(async () => {
+    await searchBtn.props.onPress();
+  });
+
+  assert.strictEqual(hasCachedHead('parallel_miss_01'), false, 'Faixa deve estar em MISS antes do toque');
+
+  const origGetInfo = FileSystem.getInfoAsync;
+  let resolveFsInfo;
+  let fsChecked = false;
+  let streamAlreadyStartedWhenFsChecked = false;
+  FileSystem.getInfoAsync = async (uri) => {
+    if (typeof uri === 'string' && uri.includes('parallel_miss_01')) {
+      fsChecked = true;
+      streamAlreadyStartedWhenFsChecked = streamCalled;
+      await new Promise((resolve) => {
+        resolveFsInfo = resolve;
+      });
+    }
+    return origGetInfo(uri);
+  };
+
+  try {
+    const trackBtn = findButtonByText(tree.root, 'Parallel Miss Song');
+    let pressPromise;
+    await actAsync(async () => {
+      pressPromise = trackBtn.props.onPress();
+    });
+
+    assert.strictEqual(fsChecked, true, 'FileSystem.getInfoAsync deve ter sido chamado no MISS');
+    assert.strictEqual(
+      streamCalled,
+      true,
+      'getAudioStream deve ter disparado antes de FileSystem.getInfoAsync resolver'
+    );
+    assert.strictEqual(
+      streamAlreadyStartedWhenFsChecked,
+      true,
+      'getAudioStream deve ser iniciado em paralelo antes da conclusão do FileSystem'
+    );
+
+    await actAsync(async () => {
+      resolveFsInfo?.();
+      await pressPromise;
+    });
+
+    assert.strictEqual(mockPlayer.queue[0]?.id, 'parallel_miss_01');
+  } finally {
+    FileSystem.getInfoAsync = origGetInfo;
+  }
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
+});
+
+test('Contenção pós-play: adia rádio pelo delay configurado, cancela ao trocar de faixa e dispara apenas para a faixa final', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+
+  const trackA = {
+    id: 'delay_track_a',
+    title: 'Delay Song A',
+    artist: 'Artist A',
+    duration: 180,
+    formattedDuration: '3:00',
+    thumbnailUrl: '',
+  };
+  const trackB = {
+    id: 'delay_track_b',
+    title: 'Delay Song B',
+    artist: 'Artist B',
+    duration: 190,
+    formattedDuration: '3:10',
+    thumbnailUrl: '',
+  };
+
+  api.searchTracksPage = async () => ({
+    tracks: [trackA, trackB],
+    artists: [],
+    continuationToken: null,
+  });
+
+  api.getAudioStream = async (id) => ({
+    videoId: id,
+    title: id === 'delay_track_a' ? trackA.title : trackB.title,
+    artist: id === 'delay_track_a' ? trackA.artist : trackB.artist,
+    duration: 180,
+    thumbnailUrl: '',
+    streamUrl: `https://cdn.example.com/${id}.m4a`,
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 128000,
+    contentLength: 1_500_000,
+  });
+
+  const radioCalls = [];
+  api.getTrackRadio = async (seedId) => {
+    radioCalls.push(seedId);
+    return { seedId, title: 'Radio', tracks: [] };
+  };
+
+  setPostPlayQueueDelayForTest(60);
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+
+    const input = findInputByPlaceholder(tree.root, 'Buscar');
+    await actAsync(async () => {
+      input.props.onChangeText('delay');
+    });
+    const searchBtn = findSearchActionButton(tree.root);
+    await actAsync(async () => {
+      await searchBtn.props.onPress();
+    });
+
+    // Toca faixa A -> rádio NÃO deve disparar antes do delay de 60 ms
+    const btnA = findButtonByText(tree.root, 'Delay Song A');
+    await actAsync(async () => {
+      await btnA.props.onPress();
+    });
+    await sleep(15);
+    assert.deepStrictEqual(radioCalls, [], 'Rádio não deve disparar antes do delay pós-play');
+
+    // Troca para faixa B antes dos 60 ms -> cancela o timer da faixa A
+    const btnB = findButtonByText(tree.root, 'Delay Song B');
+    await actAsync(async () => {
+      await btnB.props.onPress();
+    });
+    await sleep(15);
+    assert.deepStrictEqual(radioCalls, [], 'Rádio da faixa A deve ter sido cancelado e o da B ainda aguarda');
+
+    // Após > 60 ms, dispara rádio apenas para a faixa B
+    await actAsync(async () => {
+      await sleep(80);
+    });
+    assert.deepStrictEqual(
+      radioCalls,
+      ['delay_track_b'],
+      'Apenas a faixa final (B) deve disparar rádio após o delay pós-play'
+    );
+  } finally {
+    setPostPlayQueueDelayForTest(null);
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
+  }
+});
+
+test('PlaylistDetailModal: popula contextTrackIds com Top 3 elegível, limpa ao desmontar e ignora quando offlineOnly=true', async () => {
+  const nativeMock = createMockNativeProxy();
+  NativeModules.SonaryStreamProxy = nativeMock;
+  setPrewarmBudgetForTest(0); // Mantém fila inspecionável sem drenar
+
+  const created = await createPlaylist('Treino Genjutsu');
+  await addTrackToPlaylist(created.id, {
+    id: 'pl_dl_1',
+    title: 'Downloaded Song',
+    artist: 'A',
+    duration: 180,
+    thumbnailUrl: '',
+  });
+  await addTrackToPlaylist(created.id, {
+    id: 'local_device_01',
+    title: 'Local MP3',
+    artist: 'Local',
+    duration: 200,
+    thumbnailUrl: '',
+  });
+  await addTrackToPlaylist(created.id, {
+    id: 'pl_online_1',
+    title: 'Online 1',
+    artist: 'A',
+    duration: 180,
+    thumbnailUrl: '',
+  });
+  await addTrackToPlaylist(created.id, {
+    id: 'pl_online_2',
+    title: 'Online 2',
+    artist: 'A',
+    duration: 180,
+    thumbnailUrl: '',
+  });
+  await addTrackToPlaylist(created.id, {
+    id: 'pl_online_3',
+    title: 'Online 3',
+    artist: 'A',
+    duration: 180,
+    thumbnailUrl: '',
+  });
+  await addTrackToPlaylist(created.id, {
+    id: 'pl_online_4',
+    title: 'Online 4',
+    artist: 'A',
+    duration: 180,
+    thumbnailUrl: '',
+  });
+
+  // 1) offlineOnly={true}: não popula contextTrackIds
+  let offlineTree;
+  await actAsync(async () => {
+    offlineTree = renderer.create(
+      React.createElement(PlaylistDetailModal, {
+        visible: true,
+        offlineOnly: true,
+        playlistId: created.id,
+        downloadedTrackIds: new Set(['pl_dl_1']),
+        onClose: () => {},
+        onPlayTrack: () => {},
+        onPlayAll: () => {},
+      })
+    );
+  });
+  assert.deepStrictEqual(
+    getPrewarmQueueForTest(),
+    [],
+    'PlaylistDetailModal com offlineOnly=true não deve popular contextTrackIds'
+  );
+  await actAsync(async () => {
+    offlineTree.unmount();
+  });
+
+  // 2) Modo normal: popula Top 3 elegível (pulando baixada e local_*) e limpa ao desmontar
+  let onlineTree;
+  await actAsync(async () => {
+    onlineTree = renderer.create(
+      React.createElement(PlaylistDetailModal, {
+        visible: true,
+        offlineOnly: false,
+        playlistId: created.id,
+        downloadedTrackIds: new Set(['pl_dl_1']),
+        onClose: () => {},
+        onPlayTrack: () => {},
+        onPlayAll: () => {},
+      })
+    );
+  });
+
+  assert.deepStrictEqual(
+    getPrewarmQueueForTest(),
+    ['pl_online_1', 'pl_online_2', 'pl_online_3'],
+    'PlaylistDetailModal deve popular contextTrackIds com Top 3 elegível (pulando baixadas e local_*)'
+  );
+
+  await actAsync(async () => {
+    onlineTree.unmount();
+  });
+  assert.deepStrictEqual(
+    getPrewarmQueueForTest(),
+    [],
+    'Desmontar PlaylistDetailModal deve limpar contextTrackIds'
+  );
+});
+
+test('Spinner visual com debounce de 250ms: não pisca em troca rápida, aparece se atrasar >250ms e some imediatamente em State.Playing', async () => {
+  api.searchTracksPage = async () => ({
+    tracks: [
+      {
+        id: 'spin_track_01',
+        title: 'Self aware',
+        artist: 'Temper city',
+        duration: 184,
+        formattedDuration: '3:04',
+        thumbnailUrl: 'https://i.ytimg.com/vi/spin_track_01/hqdefault.jpg',
+      },
+    ],
+    artists: [],
+    continuationToken: null,
+  });
+
+  let resolveStream;
+  api.getAudioStream = async (id) => {
+    await new Promise((res) => {
+      resolveStream = res;
+    });
+    return {
+      videoId: id,
+      title: 'Self aware',
+      artist: 'Temper city',
+      duration: 184,
+      thumbnailUrl: 'https://i.ytimg.com/vi/spin_track_01/hqdefault.jpg',
+      streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?id=spin1',
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+      contentLength: 2_900_000,
+    };
+  };
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+
+  const input = findInputByPlaceholder(tree.root, 'Buscar');
+  await actAsync(async () => {
+    input.props.onChangeText('self aware');
+  });
+  const searchBtn = findSearchActionButton(tree.root);
+  await actAsync(async () => {
+    await searchBtn.props.onPress();
+  });
+
+  const trackBtn = findButtonByText(tree.root, 'Self aware');
+  let pendingPress;
+  await actAsync(async () => {
+    pendingPress = trackBtn.props.onPress();
+  });
+
+  const findMini = () =>
+    tree.root.find((n) => n.props && 'activeTrack' in n.props && 'onExpand' in n.props);
+
+  // Nos primeiros <250ms (ex.: troca instantânea), não pisca spinner e já mostra estado tocando otimista
+  const miniImmediate = findMini();
+  assert.strictEqual(miniImmediate.props.isBuffering, false, 'Não deve piscar spinner antes de 250ms');
+  assert.strictEqual(miniImmediate.props.isLoadingAudio, false, 'isLoadingAudio visual respeita debounce');
+  assert.strictEqual(miniImmediate.props.isPlaying, true, 'Deve exibir estado tocando otimista sem flash de Play');
+
+  // Se demorar >250ms sem tocar, o spinner aparece normalmente
+  await actAsync(async () => {
+    await sleep(280);
+  });
+  const miniAfterDelay = findMini();
+  assert.strictEqual(miniAfterDelay.props.isBuffering, true, 'Após >250ms pendente, spinner deve aparecer');
+
+  // Assim que o stream resolve e entra em State.Playing, spinner some imediatamente
+  await actAsync(async () => {
+    resolveStream();
+    await pendingPress;
+  });
+  const miniPlaying = findMini();
+  assert.strictEqual(miniPlaying.props.isBuffering, false, 'Em State.Playing, spinner deve sumir na hora');
+  assert.strictEqual(miniPlaying.props.isPlaying, true);
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
+});
+
+test('Toast informativo de TTFA (ms): só aparece quando Modo Desenvolvedor está ativo', async () => {
+  const nativeMock = createMockNativeProxy(['dev_toast_hit_01']);
+  NativeModules.SonaryStreamProxy = nativeMock;
+
+  api.searchTracksPage = async () => ({
+    tracks: [
+      {
+        id: 'dev_toast_hit_01',
+        title: 'Dev Telemetry Track',
+        artist: 'Telemetry Artist',
+        duration: 190,
+        formattedDuration: '3:10',
+        thumbnailUrl: 'https://i.ytimg.com/vi/dev_toast_hit_01/hqdefault.jpg',
+      },
+    ],
+    artists: [],
+    continuationToken: null,
+  });
+
+  api.getAudioStream = async (id) => ({
+    videoId: id,
+    title: 'Dev Telemetry Track',
+    artist: 'Telemetry Artist',
+    duration: 190,
+    thumbnailUrl: 'https://i.ytimg.com/vi/dev_toast_hit_01/hqdefault.jpg',
+    streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?id=devtoast1',
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 128000,
+    contentLength: 2_800_000,
+  });
+
+  try {
+    // 1) Modo Desenvolvedor DESATIVADO -> não exibe toast de ms
+    setDevModeEnabledForTest(false);
+    let treeOff;
+    await actAsync(async () => {
+      treeOff = renderer.create(React.createElement(App));
+    });
+    const inputOff = findInputByPlaceholder(treeOff.root, 'Buscar');
+    await actAsync(async () => {
+      inputOff.props.onChangeText('dev telemetry');
+    });
+    await actAsync(async () => {
+      await findSearchActionButton(treeOff.root).props.onPress();
+    });
+    await actAsync(async () => {
+      await findButtonByText(treeOff.root, 'Dev Telemetry Track').props.onPress();
+    });
+
+    assert.ok(
+      !getAllText(treeOff.root).includes('Início em '),
+      'Com Modo Desenvolvedor desativado, não deve exibir toast de tempo de início'
+    );
+    await actAsync(async () => {
+      treeOff.unmount();
+    });
+
+    // 2) Modo Desenvolvedor ATIVADO -> exibe toast informativo apenas com o tempo em ms
+    mockPlayer.resetState();
+    setDevModeEnabledForTest(true);
+    let treeOn;
+    await actAsync(async () => {
+      treeOn = renderer.create(React.createElement(App));
+    });
+    const inputOn = findInputByPlaceholder(treeOn.root, 'Buscar');
+    await actAsync(async () => {
+      inputOn.props.onChangeText('dev telemetry');
+    });
+    await actAsync(async () => {
+      await findSearchActionButton(treeOn.root).props.onPress();
+    });
+    await actAsync(async () => {
+      await findButtonByText(treeOn.root, 'Dev Telemetry Track').props.onPress();
+    });
+
+    const textOn = getAllText(treeOn.root);
+    assert.ok(
+      /Início em \d+ ms(?! \()/.test(textOn),
+      `Esperava toast informativo de TTFA apenas com ms em modo dev, texto encontrado: ${textOn}`
+    );
+    await actAsync(async () => {
+      treeOn.unmount();
+    });
+  } finally {
+    resetDevModeForTest();
+  }
 });

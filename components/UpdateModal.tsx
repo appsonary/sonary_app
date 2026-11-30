@@ -38,7 +38,7 @@ import {
   UpdateDownloadState,
 } from '../services/updater';
 import { useBackModalLock } from '../services/backNavigation';
-import { isDevMenuEnabled } from './DevMenuModal';
+import { useDevMode } from '../services/devMode';
 import { useBottomSheetController } from './sheetMotion';
 
 export interface UpdateModalProps {
@@ -146,7 +146,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   onClose,
 }) => {
   useBackModalLock(visible);
-  const isDev = isDevMenuEnabled();
+  const isDev = useDevMode();
   const [stage, setStage] = useState<UpdateStage>('idle');
   const [progress, setProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -168,6 +168,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   }, []);
 
   useEffect(() => clearSimulationTimer, [clearSimulationTimer]);
+
+  useEffect(() => {
+    if (!isDev && simulatedRelease) {
+      clearSimulationTimer();
+      setSimulatedRelease(null);
+      setStage('idle');
+    }
+  }, [isDev, simulatedRelease, clearSimulationTimer]);
 
   const {
     translateY,

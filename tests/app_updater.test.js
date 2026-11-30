@@ -513,15 +513,12 @@ test('Updater App: aba Apoiar não exibe botão de atualizações e menu lateral
   }
 });
 
-test('Updater UI: botão de simular atualização aparece apenas em desenvolvimento e simula tela de update', async () => {
-  const prevDev = global.__DEV__;
-  const envKey = 'EXPO_PUBLIC_DEV_MENU';
-  const prevEnv = process.env[envKey];
+test('Updater UI: botão de simular atualização aparece apenas com Modo Desenvolvedor ativo e simula tela de update', async () => {
+  const { setDevModeEnabledForTest } = require('../services/devMode');
 
   try {
-    // 1. Produção: botão de simular NÃO deve existir
-    global.__DEV__ = false;
-    delete process.env[envKey];
+    // 1. Modo Desenvolvedor desativado: botão de simular NÃO deve existir
+    setDevModeEnabledForTest(false);
 
     let prodTree;
     await actAsync(async () => {
@@ -542,8 +539,8 @@ test('Updater UI: botão de simular atualização aparece apenas em desenvolvime
     );
     assert.strictEqual(prodSimButtons.length, 0);
 
-    // 2. Desenvolvimento: botão aparece e simula atualização disponível
-    global.__DEV__ = true;
+    // 2. Modo Desenvolvedor ativo: botão aparece e simula atualização disponível
+    setDevModeEnabledForTest(true);
     let devTree;
     await actAsync(async () => {
       devTree = renderer.create(
@@ -574,10 +571,7 @@ test('Updater UI: botão de simular atualização aparece apenas em desenvolvime
     assert.ok(simText.includes('124.3 MB'));
     assert.ok(simText.includes('Atualizar agora (124.3 MB)'));
   } finally {
-    if (prevDev === undefined) delete global.__DEV__;
-    else global.__DEV__ = prevDev;
-    if (prevEnv === undefined) delete process.env[envKey];
-    else process.env[envKey] = prevEnv;
+    setDevModeEnabledForTest(false);
   }
 });
 
@@ -1140,13 +1134,10 @@ test('Updater App: deep link com.sonarypro.app://update abre UpdateModal pronto 
 });
 
 test('Updater UI Dev: clicar em "Atualizar agora" na tela simulada executa download de 5s + instalação com sucesso', async (t) => {
-  const prevDev = global.__DEV__;
-  const envKey = 'EXPO_PUBLIC_DEV_MENU';
-  const prevEnv = process.env[envKey];
+  const { setDevModeEnabledForTest } = require('../services/devMode');
 
   try {
-    global.__DEV__ = true;
-    delete process.env[envKey];
+    setDevModeEnabledForTest(true);
     t.mock.timers.enable({ apis: ['setInterval'] });
 
     let devTree;
@@ -1198,10 +1189,7 @@ test('Updater UI Dev: clicar em "Atualizar agora" na tela simulada executa downl
       devTree.unmount();
     });
   } finally {
-    if (prevDev === undefined) delete global.__DEV__;
-    else global.__DEV__ = prevDev;
-    if (prevEnv === undefined) delete process.env[envKey];
-    else process.env[envKey] = prevEnv;
+    setDevModeEnabledForTest(false);
   }
 });
 

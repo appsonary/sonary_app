@@ -32,7 +32,7 @@ import type {
   UpdateDownloadState,
 } from '../services/updater';
 import { getEaseOutCubic } from '../theme';
-import { isDevMenuEnabled } from './DevMenuModal';
+import { useDevMode } from '../services/devMode';
 
 const HEADER_LOGO = require('../assets/brand-logo-header.png');
 const ANDROID_STATUS_BAR_HEIGHT =
@@ -98,6 +98,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   const progress = externalProgress ?? internalProgress;
 
   const [shouldRender, setShouldRender] = useState(visible);
+  const runtimeDevMode = useDevMode();
   const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
   const isClosingRef = useRef(false);
   const onCloseRef = useRef(onClose);
@@ -280,7 +281,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   const hasUpdate = Boolean(availableUpdate || isDownloadingUpdate || isUpdateReady);
   const showDevItem =
     Boolean(isDevMode) &&
-    isDevMenuEnabled() &&
+    runtimeDevMode &&
     typeof onOpenDevMenu === 'function';
 
   const groupedItems: Array<{

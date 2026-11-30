@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const {
+  PLAYER_SETUP_OPTIONS,
+  buildUnthrottledPlaybackUrl,
   setupPlayer,
   playTrack,
   playTrackPreservingQueue,
@@ -29,12 +31,24 @@ test.beforeEach(() => {
   mockPlayer.resetState();
 });
 
-test('Player: setupPlayer initializes TrackPlayer successfully', async () => {
+test('Player: setupPlayer initializes TrackPlayer successfully with PLAYER_SETUP_OPTIONS', async () => {
   const result = await setupPlayer();
   assert.strictEqual(result, true);
   assert.strictEqual(mockPlayer.isInitialized, true);
   assert.ok(mockPlayer.options);
   assert.ok(mockPlayer.options.capabilities.length > 0);
+
+  const setupCall = mockPlayer.callLog.find((c) => c.method === 'setupPlayer');
+  assert.ok(setupCall, 'TrackPlayer.setupPlayer deve ter sido chamado');
+  assert.deepStrictEqual(setupCall.options, PLAYER_SETUP_OPTIONS);
+  assert.deepStrictEqual(PLAYER_SETUP_OPTIONS, {
+    autoHandleInterruptions: true,
+    playBuffer: 0.5,
+    minBuffer: 15,
+    maxBuffer: 50,
+    backBuffer: 5,
+    maxCacheSize: 51200,
+  });
 });
 
 test('Player: playTrack resets queue and starts playback', async () => {
@@ -478,4 +492,149 @@ test('Player: enableShuffle and disableShuffle mid-queue only shuffle upcoming t
   assert.strictEqual(restoredMidShuffle.length, 5);
   assert.strictEqual(restoredMidShuffle[advancedIdx].id, advancedActive.id);
   assert.strictEqual(restoredMidShuffle[4].id, expectedRemainingId);
+});
+
+test('Player: buildUnthrottledPlaybackUrl appends range=0-(len-1) only for eligible googlevideo URLs', () => {
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl(
+      'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140',
+      5000
+    ),
+    'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140&range=0-4999'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://googlevideo.com/videoplayback', 1024),
+    'https://googlevideo.com/videoplayback?range=0-1023'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl(
+      'https://rr2---sn.googlevideo.com/videoplayback?id=xyz#section',
+      2048.9
+    ),
+    'https://rr2---sn.googlevideo.com/videoplayback?id=xyz&range=0-2047#section'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl(
+      'https://rr1---sn.googlevideo.com/videoplayback?id=xyz&range=0-100',
+      5000
+    ),
+    'https://rr1---sn.googlevideo.com/videoplayback?id=xyz&range=0-100'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl(
+      'https://rr1---sn.googlevideo.com/videoplayback?range=0-100',
+      5000
+    ),
+    'https://rr1---sn.googlevideo.com/videoplayback?range=0-100'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://cdn.example.com/audio.m4a?a=1', 5000),
+    'https://cdn.example.com/audio.m4a?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://evil-googlevideo.com/videoplayback?a=1', 5000),
+    'https://evil-googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1'),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', 0),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', -50),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', Number.NaN),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', Number.POSITIVE_INFINITY),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(
+    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', 0.5),
+    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
+  );
+  assert.strictEqual(buildUnthrottledPlaybackUrl('', 5000), '');
+});
+
+test('Player: playTrack uses setQueue without calling reset', async () => {
+  mockPlayer.callLog = [];
+
+  await playTrack({
+    id: 'fast_set_queue',
+    url: 'https://stream.example.com/fast.m4a',
+    title: 'Fast Track',
+    artist: 'Fast Artist',
+    duration: 185,
+  });
+
+  const methods = mockPlayer.callLog.map((entry) => entry.method);
+  assert.ok(methods.includes('setQueue'), 'playTrack deve usar TrackPlayer.setQueue');
+  assert.strictEqual(
+    methods.includes('reset'),
+    false,
+    'playTrack não deve chamar TrackPlayer.reset quando setQueue está disponível'
+  );
+  assert.strictEqual(mockPlayer.queue.length, 1);
+  assert.strictEqual(mockPlayer.queue[0].id, 'fast_set_queue');
+  assert.strictEqual(mockPlayer.state, State.Playing);
+});
+
+test('Player: playTrackPreservingQueue reuses queueSnapshot without extra getQueue/getActiveTrackIndex calls', async () => {
+  await playTrackList(
+    [
+      { id: 'curr', url: 'https://ex.com/curr', title: 'Curr', artist: 'A' },
+      { id: 'up1', url: 'https://ex.com/up1', title: 'Up1', artist: 'A' },
+    ],
+    0
+  );
+
+  const snapshot = {
+    queue: await getQueue(),
+    activeIndex: await getActiveTrackIndex(),
+  };
+
+  let getQueueCalls = 0;
+  let getActiveIdxCalls = 0;
+  const origGetQueue = mockPlayer.getQueue.bind(mockPlayer);
+  const origGetActiveIdx = mockPlayer.getActiveTrackIndex.bind(mockPlayer);
+  mockPlayer.getQueue = async () => {
+    getQueueCalls += 1;
+    return origGetQueue();
+  };
+  mockPlayer.getActiveTrackIndex = async () => {
+    getActiveIdxCalls += 1;
+    return origGetActiveIdx();
+  };
+
+  try {
+    const res = await playTrackPreservingQueue(
+      {
+        id: 'inserted',
+        url: 'https://ex.com/inserted',
+        title: 'Inserted',
+        artist: 'B',
+      },
+      snapshot
+    );
+    assert.strictEqual(res.preservedUpcomingCount, 1);
+    assert.strictEqual(getQueueCalls, 0, 'Não deve chamar getQueue quando queueSnapshot é fornecido');
+    assert.strictEqual(
+      getActiveIdxCalls,
+      0,
+      'Não deve chamar getActiveTrackIndex quando queueSnapshot é fornecido'
+    );
+    assert.deepStrictEqual(
+      mockPlayer.queue.map((t) => t.id),
+      ['curr', 'inserted', 'up1']
+    );
+  } finally {
+    mockPlayer.getQueue = origGetQueue;
+    mockPlayer.getActiveTrackIndex = origGetActiveIdx;
+  }
 });

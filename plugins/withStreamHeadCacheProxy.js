@@ -376,6 +376,28 @@ data class PrefetchResult(
   val evictedIds: List<String> = emptyList(),
 )
 
+/**
+ * Telemetria por requisição do proxy (somente Modo Desenvolvedor).
+ * Timestamps em System.currentTimeMillis() para correlação direta com Date.now() do JS.
+ */
+class ProxyRequestTrace(val acceptedAt: Long) {
+  var videoId: String = ""
+  var method: String = ""
+  var rangeHeader: String? = null
+  var branch: String = "pending"
+  var status: Int = 0
+  var firstByteAt: Long = 0L
+  var headBytes: Long = 0L
+  var totalBytes: Long = 0L
+  var tailWaitStartAt: Long = 0L
+  var tailReadyAt: Long = 0L
+  var upstreamStartAt: Long = 0L
+  var upstreamResponseAt: Long = 0L
+  var upstreamStatus: Int = 0
+  var endedAt: Long = 0L
+  var error: String? = null
+}
+
 class SonaryStreamProxyServer(
   private val store: SonaryHeadCacheStore,
 ) {
@@ -388,6 +410,7 @@ class SonaryStreamProxyServer(
     private const val STREAM_BUFFER_BYTES = 16 * 1024
     private const val MAX_TAIL_CONTINUATIONS = 8
     private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+    private const val REQUEST_LOG_MAX = 60
     private val RANGE_REGEX = Regex("^bytes=(\\\\d+)-(\\\\d*)$", RegexOption.IGNORE_CASE)
     private val CONTENT_RANGE_TOTAL_REGEX = Regex("/(\\\\d+)$")
   }
@@ -418,6 +441,33 @@ class SonaryStreamProxyServer(
     get() = serverSocket?.let { !it.isClosed } == true && port > 0
 
   private val tailSlots = HashMap<String, TailSlot>()
+
+  @Volatile
+  var requestLogEnabled: Boolean = false
+
+  private val requestLogLock = Any()
+  private val requestLog = ArrayDeque<ProxyRequestTrace>()
+
+  private fun recordTrace(trace: ProxyRequestTrace) {
+    synchronized(requestLogLock) {
+      requestLog.addLast(trace)
+      while (requestLog.size > REQUEST_LOG_MAX) {
+        requestLog.removeFirst()
+      }
+    }
+  }
+
+  fun getRequestLogSnapshot(): List<ProxyRequestTrace> {
+    synchronized(requestLogLock) {
+      return requestLog.toList()
+    }
+  }
+
+  fun clearRequestLog() {
+    synchronized(requestLogLock) {
+      requestLog.clear()
+    }
+  }
 
   fun start(): Pair<Int, String> {
     synchronized(serverLock) {
@@ -638,9 +688,11 @@ class SonaryStreamProxyServer(
     val rangeStart: Long?,
     val rangeEnd: Long?,
     val hasRangeHeader: Boolean,
+    val rawRangeHeader: String? = null,
   )
 
   private suspend fun handleClient(client: Socket) {
+    val trace = if (requestLogEnabled) ProxyRequestTrace(System.currentTimeMillis()) else null
     client.soTimeout = READ_TIMEOUT_MS
     try {
       client.use { sock ->
@@ -648,22 +700,33 @@ class SonaryStreamProxyServer(
         val output = BufferedOutputStream(sock.getOutputStream())
         val req = readHttpRequest(input)
         if (req == null) {
+          trace?.branch = "error"
+          trace?.status = 400
           writeError(output, 400, "Bad Request")
           return
         }
+        trace?.method = req.method
+        trace?.videoId = req.videoId
+        trace?.rangeHeader = req.rawRangeHeader
 
         if (req.token == null || req.token != sessionToken) {
+          trace?.branch = "error"
+          trace?.status = 403
           writeError(output, 403, "Forbidden")
           return
         }
 
         if (req.method != "GET" && req.method != "HEAD") {
+          trace?.branch = "error"
+          trace?.status = 405
           writeError(output, 405, "Method Not Allowed")
           return
         }
 
         val safeId = SonaryHeadCacheStore.sanitizeId(req.videoId)
         if (safeId == null) {
+          trace?.branch = "error"
+          trace?.status = 400
           writeError(output, 400, "Invalid ID")
           return
         }
@@ -677,17 +740,27 @@ class SonaryStreamProxyServer(
             req = req,
             startOffset = startOffset,
             output = output,
+            trace = trace,
           )
         } else {
           serveDirectTail(
             videoId = safeId,
             req = req,
             output = output,
+            trace = trace,
           )
         }
       }
-    } catch (_: Throwable) {
+    } catch (err: Throwable) {
       // Socket closed by ExoPlayer (seek/skip/stop) or upstream abort
+      if (trace != null && trace.error == null) {
+        trace.error = err.javaClass.simpleName
+      }
+    } finally {
+      if (trace != null) {
+        trace.endedAt = System.currentTimeMillis()
+        recordTrace(trace)
+      }
     }
   }
 
@@ -696,12 +769,13 @@ class SonaryStreamProxyServer(
     req: ParsedRequest,
     startOffset: Long,
     output: OutputStream,
+    trace: ProxyRequestTrace? = null,
   ) {
     val headBytes = FileInputStream(entry.headFile).use { it.readBytes() }
     val headLen = headBytes.size.toLong()
     if (headLen < SonaryHeadCacheStore.MIN_HEAD_BYTES) {
       store.remove(entry.videoId)
-      serveDirectTail(entry.videoId, req, output)
+      serveDirectTail(entry.videoId, req, output, trace)
       return
     }
 
@@ -710,9 +784,10 @@ class SonaryStreamProxyServer(
       startOffset >= headLen ||
       (knownTotal <= 0L && req.hasRangeHeader && (startOffset > 0L || req.rangeEnd != null))
     ) {
-      serveDirectTail(entry.videoId, req, output)
+      serveDirectTail(entry.videoId, req, output, trace)
       return
     }
+    trace?.branch = "head"
     val effectiveEnd = when {
       req.rangeEnd != null && knownTotal > 0L -> minOf(req.rangeEnd, knownTotal - 1L)
       req.rangeEnd != null -> req.rangeEnd
@@ -721,11 +796,13 @@ class SonaryStreamProxyServer(
     }
 
     if (effectiveEnd >= 0L && effectiveEnd < startOffset) {
+      trace?.status = 416
       writeError(output, 416, "Range Not Satisfiable")
       return
     }
 
     val headers = StringBuilder()
+    trace?.status = if (req.hasRangeHeader && effectiveEnd >= 0L && knownTotal > 0L) 206 else 200
     if (req.hasRangeHeader && effectiveEnd >= 0L && knownTotal > 0L) {
       val contentLen = effectiveEnd - startOffset + 1L
       headers.append("HTTP/1.1 206 Partial Content\\r\\n")
@@ -762,6 +839,11 @@ class SonaryStreamProxyServer(
     if (headChunkWriteLen > 0) {
       output.write(headBytes, startOffset.toInt(), headChunkWriteLen)
       output.flush()
+      if (trace != null) {
+        if (trace.firstByteAt == 0L) trace.firstByteAt = System.currentTimeMillis()
+        trace.headBytes = headChunkWriteLen.toLong()
+        trace.totalBytes += headChunkWriteLen.toLong()
+      }
     }
 
     // Se o range pedido já foi satisfeito inteiramente pelo head, encerra sem abrir cauda
@@ -770,14 +852,18 @@ class SonaryStreamProxyServer(
     }
 
     // Aguarda URL fresca da cauda enviada em paralelo pelo JS
+    trace?.tailWaitStartAt = System.currentTimeMillis()
     val tailInfo = try {
       awaitTailStream(entry.videoId)
-    } catch (_: Throwable) {
+    } catch (err: Throwable) {
+      trace?.error = "tail_unavailable:" + err.javaClass.simpleName
       return
     }
+    trace?.tailReadyAt = System.currentTimeMillis()
 
     // Valida integridade de contentLength antes da emenda
     if (knownTotal > 0L && tailInfo.contentLength > 0L && knownTotal != tailInfo.contentLength) {
+      trace?.error = "length_mismatch"
       store.remove(entry.videoId)
       return
     }
@@ -795,6 +881,7 @@ class SonaryStreamProxyServer(
       requestedEnd = finalEnd,
       expectedTotalLength = knownTotal,
       output = output,
+      trace = trace,
     )
   }
 
@@ -802,13 +889,19 @@ class SonaryStreamProxyServer(
     videoId: String,
     req: ParsedRequest,
     output: OutputStream,
+    trace: ProxyRequestTrace? = null,
   ) {
+    trace?.branch = "direct"
+    trace?.tailWaitStartAt = System.currentTimeMillis()
     val tailInfo = try {
       awaitTailStream(videoId)
-    } catch (_: Throwable) {
+    } catch (err: Throwable) {
+      trace?.status = 504
+      trace?.error = "tail_timeout:" + err.javaClass.simpleName
       writeError(output, 504, "Gateway Timeout")
       return
     }
+    trace?.tailReadyAt = System.currentTimeMillis()
 
     val startOffset = req.rangeStart ?: 0L
     val targetEnd = when {
@@ -819,6 +912,7 @@ class SonaryStreamProxyServer(
     }
 
     if (targetEnd >= 0L && targetEnd < startOffset) {
+      trace?.status = 416
       writeError(output, 416, "Range Not Satisfiable")
       return
     }
@@ -831,13 +925,18 @@ class SonaryStreamProxyServer(
 
     var conn: HttpURLConnection? = null
     try {
+      trace?.upstreamStartAt = System.currentTimeMillis()
       conn = openUpstreamConnection(
         streamUrl = tailInfo.streamUrl,
         headers = tailInfo.headers,
         rangeHeader = rangeHeader,
       )
       val status = conn.responseCode
+      trace?.upstreamResponseAt = System.currentTimeMillis()
+      trace?.upstreamStatus = status
+      trace?.status = status
       if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL) {
+        trace?.error = "upstream_status"
         writeError(output, status, "Upstream Error")
         return
       }
@@ -874,7 +973,8 @@ class SonaryStreamProxyServer(
         return
       }
 
-      val written = copyStream(conn.inputStream, output)
+      val written = copyStream(conn.inputStream, output, trace)
+      if (trace != null) trace.totalBytes += written
       val nextOffset = startOffset + written
       val expectedEnd = if (targetEnd >= 0L) {
         targetEnd
@@ -894,6 +994,7 @@ class SonaryStreamProxyServer(
           requestedEnd = expectedEnd,
           expectedTotalLength = upstreamTotal,
           output = output,
+          trace = trace,
         )
       }
     } finally {
@@ -911,6 +1012,7 @@ class SonaryStreamProxyServer(
     requestedEnd: Long,
     expectedTotalLength: Long,
     output: OutputStream,
+    trace: ProxyRequestTrace? = null,
   ) {
     var cursor = initialStart
     var attempts = 0
@@ -927,13 +1029,20 @@ class SonaryStreamProxyServer(
 
       var conn: HttpURLConnection? = null
       try {
+        val isFirstUpstream = trace != null && trace.upstreamStartAt == 0L
+        if (isFirstUpstream) trace?.upstreamStartAt = System.currentTimeMillis()
         conn = openUpstreamConnection(
           streamUrl = tailInfo.streamUrl,
           headers = tailInfo.headers,
           rangeHeader = rangeHeader,
         )
         val status = conn.responseCode
+        if (isFirstUpstream) {
+          trace?.upstreamResponseAt = System.currentTimeMillis()
+          trace?.upstreamStatus = status
+        }
         if (status != HttpURLConnection.HTTP_PARTIAL) {
+          trace?.error = "tail_upstream_status_" + status
           // Só remove .head em 416 (offset incompatível); 403/5xx são expiração/IP da URL de cauda
           if (status == HTTP_RANGE_NOT_SATISFIABLE && expectedTotalLength > 0L) {
             store.remove(videoId)
@@ -944,12 +1053,14 @@ class SonaryStreamProxyServer(
 
         val cdnTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
         if (expectedTotalLength > 0L && cdnTotal > 0L && cdnTotal != expectedTotalLength) {
+          trace?.error = "cdn_length_mismatch"
           store.remove(videoId)
           evictCompletedTailSlot(videoId, tailInfo)
           return
         }
 
-        val written = copyStream(conn.inputStream, output)
+        val written = copyStream(conn.inputStream, output, trace)
+        if (trace != null) trace.totalBytes += written
         if (written <= 0L) break
         cursor += written
 
@@ -1051,7 +1162,11 @@ class SonaryStreamProxyServer(
     return conn
   }
 
-  private fun copyStream(input: InputStream, output: OutputStream): Long {
+  private fun copyStream(
+    input: InputStream,
+    output: OutputStream,
+    trace: ProxyRequestTrace? = null,
+  ): Long {
     val buffer = ByteArray(STREAM_BUFFER_BYTES)
     var total = 0L
     while (true) {
@@ -1059,6 +1174,9 @@ class SonaryStreamProxyServer(
       if (read <= 0) break
       output.write(buffer, 0, read)
       output.flush()
+      if (trace != null && trace.firstByteAt == 0L) {
+        trace.firstByteAt = System.currentTimeMillis()
+      }
       total += read
     }
     return total
@@ -1090,6 +1208,7 @@ class SonaryStreamProxyServer(
     var rangeStart: Long? = null
     var rangeEnd: Long? = null
     var hasRangeHeader = false
+    var rawRangeHeader: String? = null
 
     while (true) {
       val line = readAsciiLine(input) ?: break
@@ -1100,6 +1219,7 @@ class SonaryStreamProxyServer(
       val value = line.substring(colonIdx + 1).trim()
       if (name.equals("Range", ignoreCase = true)) {
         hasRangeHeader = true
+        rawRangeHeader = value
         val match = RANGE_REGEX.matchEntire(value)
         if (match != null) {
           rangeStart = match.groupValues[1].toLongOrNull()
@@ -1115,6 +1235,7 @@ class SonaryStreamProxyServer(
       rangeStart = rangeStart,
       rangeEnd = rangeEnd,
       hasRangeHeader = hasRangeHeader,
+      rawRangeHeader = rawRangeHeader,
     )
   }
 
@@ -1354,6 +1475,54 @@ class SonaryStreamProxyModule(
         promise.resolve(null)
       } catch (err: Throwable) {
         promise.reject("STREAM_PROXY_CLEAR_FAILED", err.message ?: "Falha ao limpar cache", err)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun setRequestLogEnabled(enabled: Boolean, promise: Promise) {
+    server.requestLogEnabled = enabled
+    if (!enabled) {
+      server.clearRequestLog()
+    }
+    promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun clearRequestLog(promise: Promise) {
+    server.clearRequestLog()
+    promise.resolve(null)
+  }
+
+  @ReactMethod
+  fun getRequestLog(promise: Promise) {
+    scope.launch {
+      try {
+        val entries = server.getRequestLogSnapshot()
+        val arr = Arguments.createArray()
+        for (t in entries) {
+          val map = Arguments.createMap()
+          map.putString("videoId", t.videoId)
+          map.putString("method", t.method)
+          map.putString("rangeHeader", t.rangeHeader)
+          map.putString("branch", t.branch)
+          map.putInt("status", t.status)
+          map.putDouble("acceptedAt", t.acceptedAt.toDouble())
+          map.putDouble("firstByteAt", t.firstByteAt.toDouble())
+          map.putDouble("headBytes", t.headBytes.toDouble())
+          map.putDouble("totalBytes", t.totalBytes.toDouble())
+          map.putDouble("tailWaitStartAt", t.tailWaitStartAt.toDouble())
+          map.putDouble("tailReadyAt", t.tailReadyAt.toDouble())
+          map.putDouble("upstreamStartAt", t.upstreamStartAt.toDouble())
+          map.putDouble("upstreamResponseAt", t.upstreamResponseAt.toDouble())
+          map.putInt("upstreamStatus", t.upstreamStatus)
+          map.putDouble("endedAt", t.endedAt.toDouble())
+          map.putString("error", t.error)
+          arr.pushMap(map)
+        }
+        promise.resolve(arr)
+      } catch (err: Throwable) {
+        promise.reject("STREAM_PROXY_LOG_FAILED", err.message ?: "Falha ao ler log do proxy", err)
       }
     }
   }

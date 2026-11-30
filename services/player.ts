@@ -1,12 +1,150 @@
 import TrackPlayer, {
   AppKilledPlaybackBehavior,
   Capability,
+  Event,
   RepeatMode,
   State,
   Track,
 } from 'react-native-track-player';
 
 export { RepeatMode, Track };
+
+/**
+ * Espelho JS da fila nativa (evita `getQueue`/`getActiveTrackIndex` no caminho crítico do toque).
+ * Versionado: qualquer mutação da fila (por este módulo) ou evento nativo de troca de faixa
+ * invalida o espelho; ele só volta a ser válido após um `refreshQueueSnapshot()` sem mutação concorrente.
+ */
+let queueMirror: Track[] = [];
+let activeIndexMirror: number | undefined;
+let queueMirrorVersion = 0;
+let queueMirrorValid = false;
+
+export interface VersionedQueueSnapshot {
+  queue: Track[];
+  activeIndex: number | undefined;
+  version: number;
+}
+
+export function invalidateQueueMirror(): void {
+  queueMirrorVersion += 1;
+  queueMirrorValid = false;
+}
+
+/** Retorna o espelho da fila se estiver consistente com a fila nativa; senão `null`. */
+export function getFreshQueueSnapshot(): VersionedQueueSnapshot | null {
+  if (!queueMirrorValid) return null;
+  return {
+    queue: [...queueMirror],
+    activeIndex: activeIndexMirror,
+    version: queueMirrorVersion,
+  };
+}
+
+export function isQueueMirrorVersionCurrent(version: number): boolean {
+  return queueMirrorValid && version === queueMirrorVersion;
+}
+
+/**
+ * Lê fila + índice ativo da ponte nativa (em paralelo, 1 round-trip efetivo) e atualiza o espelho
+ * se nenhuma mutação ocorreu durante a leitura.
+ */
+export async function refreshQueueSnapshot(): Promise<{
+  queue: Track[];
+  activeIndex: number | undefined;
+}> {
+  // Versão capturada antes de qualquer await: mutações concorrentes desde a chamada invalidam a leitura
+  const startedVersion = queueMirrorVersion;
+  await setupPlayer();
+  const [queue, activeIndex] = await Promise.all([
+    TrackPlayer.getQueue(),
+    TrackPlayer.getActiveTrackIndex(),
+  ]);
+  if (startedVersion === queueMirrorVersion) {
+    queueMirror = [...queue];
+    activeIndexMirror = activeIndex;
+    queueMirrorValid = true;
+  }
+  return { queue, activeIndex };
+}
+
+export function resetQueueMirrorForTest(): void {
+  queueMirror = [];
+  activeIndexMirror = undefined;
+  queueMirrorVersion += 1;
+  queueMirrorValid = false;
+}
+
+async function withQueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+  invalidateQueueMirror();
+  try {
+    return await fn();
+  } finally {
+    invalidateQueueMirror();
+  }
+}
+
+/**
+ * Assina mudanças de estado do player direto no emissor nativo (fora do ciclo de render do React),
+ * para timestamps precisos de TTFA.
+ */
+export function subscribePlaybackStateEvents(
+  listener: (state: string, at: number) => void
+): () => void {
+  const subscribe = (TrackPlayer as { addEventListener?: unknown }).addEventListener;
+  if (typeof subscribe !== 'function') {
+    return () => {};
+  }
+  const sub = TrackPlayer.addEventListener(Event.PlaybackState, (evt: { state?: unknown }) => {
+    listener(String(evt?.state ?? ''), Date.now());
+  });
+  return () => {
+    try {
+      sub?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
+}
+
+export const PLAYER_SETUP_OPTIONS = {
+  autoHandleInterruptions: true,
+  playBuffer: 0.5,
+  minBuffer: 15,
+  maxBuffer: 50,
+  backBuffer: 5,
+  maxCacheSize: 51200,
+} as const;
+
+const GOOGLEVIDEO_HOST_REGEX = /^https?:\/\/(?:[^/?#]+\.)?googlevideo\.com(?:[:/?#]|$)/i;
+const RANGE_PARAM_REGEX = /[?&]range=/i;
+
+/**
+ * Anexa `range=0-(contentLength-1)` em URLs diretas do googlevideo.com para evitar
+ * throttling inicial no ExoPlayer sem alterar URLs já particionadas ou de outros domínios.
+ */
+export function buildUnthrottledPlaybackUrl(
+  streamUrl: string,
+  contentLength?: number
+): string {
+  if (!streamUrl || !contentLength || !Number.isFinite(contentLength) || contentLength <= 0) {
+    return streamUrl;
+  }
+  const endByte = Math.floor(contentLength) - 1;
+  if (endByte < 0) {
+    return streamUrl;
+  }
+  if (!GOOGLEVIDEO_HOST_REGEX.test(streamUrl)) {
+    return streamUrl;
+  }
+  const hashIdx = streamUrl.indexOf('#');
+  const base = hashIdx >= 0 ? streamUrl.slice(0, hashIdx) : streamUrl;
+  const fragment = hashIdx >= 0 ? streamUrl.slice(hashIdx) : '';
+  if (RANGE_PARAM_REGEX.test(base)) {
+    return streamUrl;
+  }
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}range=0-${endByte}${fragment}`;
+}
 
 // Controle de concorrência e estado da inicialização singleton
 let setupPlayerPromise: Promise<boolean> | null = null;
@@ -29,9 +167,7 @@ export async function setupPlayer(): Promise<boolean> {
   setupPlayerPromise = (async () => {
     try {
       try {
-        await TrackPlayer.setupPlayer({
-          autoHandleInterruptions: true, // Gerenciamento nativo de interrupções de áudio
-        });
+        await TrackPlayer.setupPlayer(PLAYER_SETUP_OPTIONS);
       } catch (nativeError: unknown) {
         // Trata Fast Refresh / Re-execuções em desenvolvimento onde o serviço nativo já foi instanciado
         const errorMessage = nativeError instanceof Error ? nativeError.message : String(nativeError);
@@ -159,6 +295,17 @@ function normalizeQueueTrack(t: Track): Track {
   };
 }
 
+async function replaceNativeQueue(tracks: Track[]): Promise<void> {
+  if (typeof TrackPlayer.setQueue === 'function') {
+    await TrackPlayer.setQueue(tracks);
+    return;
+  }
+  await TrackPlayer.reset();
+  if (tracks.length > 0) {
+    await TrackPlayer.add(tracks);
+  }
+}
+
 /**
  * Carrega uma única faixa no TrackPlayer e dispara a reprodução imediata.
  * Injeta headers e User-Agent de alta fidelidade para streams remotos prevenindo 403.
@@ -167,9 +314,34 @@ export async function playTrack(params: PlayTrackParams): Promise<void> {
   await setupPlayer();
   const track = buildNormalizedTrack(params);
 
-  await TrackPlayer.reset();
-  await TrackPlayer.add(track);
+  await withQueueMutation(() => replaceQueueAndPlay([track]));
+}
+
+/**
+ * Substitui a fila e dispara play em pipeline no bridge (sem round-trip intermediário).
+ * Seguro porque o MusicModule do RNTP despacha cada @ReactMethod em ordem FIFO no MainScope
+ * e os corpos de setQueue/add/skip/play não possuem pontos de suspensão.
+ */
+async function replaceQueueAndPlay(tracks: Track[], initialIndex: number = 0): Promise<void> {
+  if (typeof TrackPlayer.setQueue === 'function') {
+    const pending: Promise<unknown>[] = [TrackPlayer.setQueue(tracks)];
+    if (initialIndex > 0 && initialIndex < tracks.length) {
+      pending.push(TrackPlayer.skip(initialIndex));
+    }
+    pending.push(TrackPlayer.play());
+    await Promise.all(pending);
+    return;
+  }
+  await replaceNativeQueue(tracks);
+  if (initialIndex > 0 && initialIndex < tracks.length) {
+    await TrackPlayer.skip(initialIndex);
+  }
   await TrackPlayer.play();
+}
+
+export interface PlayTrackQueueSnapshot {
+  queue: Track[];
+  activeIndex: number | undefined;
 }
 
 /**
@@ -178,51 +350,54 @@ export async function playTrack(params: PlayTrackParams): Promise<void> {
  * Só reinicia a fila quando não houver nenhuma outra faixa na sequência.
  */
 export async function playTrackPreservingQueue(
-  params: PlayTrackParams
+  params: PlayTrackParams,
+  queueSnapshot?: PlayTrackQueueSnapshot
 ): Promise<{ preservedUpcomingCount: number }> {
   await setupPlayer();
   const track = buildNormalizedTrack(params);
 
-  const queue = await TrackPlayer.getQueue();
-  const activeIdx = await TrackPlayer.getActiveTrackIndex();
-  const hasValidActive =
-    activeIdx !== undefined && activeIdx >= 0 && activeIdx < queue.length;
+  const [queue, activeIdx] = queueSnapshot
+    ? ([queueSnapshot.queue, queueSnapshot.activeIndex] as const)
+    : await Promise.all([
+        TrackPlayer.getQueue(),
+        TrackPlayer.getActiveTrackIndex(),
+      ]);
 
-  if (!hasValidActive) {
-    await TrackPlayer.reset();
-    await TrackPlayer.add(track);
-    await TrackPlayer.play();
-    return { preservedUpcomingCount: 0 };
-  }
-
-  const duplicateIndices: number[] = [];
-  let remainingUpcomingCount = 0;
-  for (let i = activeIdx + 1; i < queue.length; i++) {
-    if (queue[i].id === track.id) {
-      duplicateIndices.push(i);
-    } else {
-      remainingUpcomingCount++;
+  return withQueueMutation(async () => {
+    if (activeIdx === undefined || activeIdx < 0 || activeIdx >= queue.length) {
+      await replaceQueueAndPlay([track]);
+      return { preservedUpcomingCount: 0 };
     }
-  }
 
-  if (remainingUpcomingCount === 0) {
-    await TrackPlayer.reset();
-    await TrackPlayer.add(track);
-    await TrackPlayer.play();
-    return { preservedUpcomingCount: 0 };
-  }
+    const duplicateIndices: number[] = [];
+    let remainingUpcomingCount = 0;
+    for (let i = activeIdx + 1; i < queue.length; i++) {
+      if (queue[i].id === track.id) {
+        duplicateIndices.push(i);
+      } else {
+        remainingUpcomingCount++;
+      }
+    }
 
-  // Remove em ordem decrescente para manter os índices anteriores intactos
-  for (let i = duplicateIndices.length - 1; i >= 0; i--) {
-    await TrackPlayer.remove(duplicateIndices[i]);
-  }
+    if (remainingUpcomingCount === 0) {
+      await replaceQueueAndPlay([track]);
+      return { preservedUpcomingCount: 0 };
+    }
 
-  const insertIndex = activeIdx + 1;
-  await TrackPlayer.add(track, insertIndex);
-  await TrackPlayer.skip(insertIndex);
-  await TrackPlayer.play();
+    // Pipeline no bridge (FIFO no MainScope do RNTP): remoções em ordem decrescente para manter
+    // os índices anteriores intactos, depois add -> skip -> play sem round-trips intermediários.
+    const pending: Promise<unknown>[] = [];
+    for (let i = duplicateIndices.length - 1; i >= 0; i--) {
+      pending.push(TrackPlayer.remove(duplicateIndices[i]));
+    }
+    const insertIndex = activeIdx + 1;
+    pending.push(TrackPlayer.add(track, insertIndex));
+    pending.push(TrackPlayer.skip(insertIndex));
+    pending.push(TrackPlayer.play());
+    await Promise.all(pending);
 
-  return { preservedUpcomingCount: remainingUpcomingCount };
+    return { preservedUpcomingCount: remainingUpcomingCount };
+  });
 }
 
 /**
@@ -233,17 +408,8 @@ export async function playTrackList(tracks: Track[], initialIndex: number = 0): 
   if (!tracks || tracks.length === 0) return;
 
   await setupPlayer();
-  await TrackPlayer.reset();
-
   const normalizedTracks = tracks.map(normalizeQueueTrack);
-
-  await TrackPlayer.add(normalizedTracks);
-
-  if (initialIndex > 0 && initialIndex < tracks.length) {
-    await TrackPlayer.skip(initialIndex);
-  }
-
-  await TrackPlayer.play();
+  await withQueueMutation(() => replaceQueueAndPlay(normalizedTracks, initialIndex));
 }
 
 /**
@@ -255,7 +421,7 @@ export async function addTracksToQueue(tracks: Track[]): Promise<void> {
 
   const normalizedTracks = tracks.map(normalizeQueueTrack);
 
-  await TrackPlayer.add(normalizedTracks);
+  await withQueueMutation(() => TrackPlayer.add(normalizedTracks));
 }
 
 /**
@@ -265,7 +431,7 @@ export async function addTracksToQueue(tracks: Track[]): Promise<void> {
 export async function skipToNext(): Promise<boolean> {
   try {
     await setupPlayer();
-    await TrackPlayer.skipToNext();
+    await withQueueMutation(() => TrackPlayer.skipToNext());
     return true;
   } catch (err) {
     console.warn('[Player] Fim da fila ou erro no skipToNext:', err);
@@ -286,7 +452,7 @@ export async function skipToPrevious(forcePreviousTrack: boolean = false): Promi
       const activeIdx = await TrackPlayer.getActiveTrackIndex();
       if (activeIdx !== undefined && activeIdx > 0) {
         // Usa skip(index) direto porque TrackPlayer.skipToPrevious() no KotlinAudio/ExoPlayer também reinicia a faixa após 3s
-        await TrackPlayer.skip(activeIdx - 1);
+        await withQueueMutation(() => TrackPlayer.skip(activeIdx - 1));
         return true;
       }
       return false;
@@ -296,7 +462,7 @@ export async function skipToPrevious(forcePreviousTrack: boolean = false): Promi
       await TrackPlayer.seekTo(0);
       return true;
     }
-    await TrackPlayer.skipToPrevious();
+    await withQueueMutation(() => TrackPlayer.skipToPrevious());
     return true;
   } catch (err) {
     if (forcePreviousTrack !== true) {
@@ -355,7 +521,7 @@ export async function getQueue(): Promise<Track[]> {
  */
 export async function resetPlayer(): Promise<void> {
   await setupPlayer();
-  await TrackPlayer.reset();
+  await withQueueMutation(() => TrackPlayer.reset());
 }
 
 /**
@@ -434,11 +600,13 @@ export async function playNextTrack(track: Track): Promise<void> {
 
   const normalizedTrack = normalizeQueueTrack(track);
 
-  if (activeIdx === undefined || activeIdx < 0 || queue.length === 0) {
-    await TrackPlayer.add(normalizedTrack);
-  } else {
-    await TrackPlayer.add(normalizedTrack, activeIdx + 1);
-  }
+  await withQueueMutation(async () => {
+    if (activeIdx === undefined || activeIdx < 0 || queue.length === 0) {
+      await TrackPlayer.add(normalizedTrack);
+    } else {
+      await TrackPlayer.add(normalizedTrack, activeIdx + 1);
+    }
+  });
 }
 
 /**
@@ -447,7 +615,7 @@ export async function playNextTrack(track: Track): Promise<void> {
 export async function addTrackToEndOfQueue(track: Track): Promise<void> {
   await setupPlayer();
   const normalizedTrack = normalizeQueueTrack(track);
-  await TrackPlayer.add(normalizedTrack);
+  await withQueueMutation(() => TrackPlayer.add(normalizedTrack));
 }
 
 /**
@@ -467,7 +635,7 @@ export async function removeTrackFromQueue(index: number): Promise<boolean> {
     return false;
   }
 
-  await TrackPlayer.remove(index);
+  await withQueueMutation(() => TrackPlayer.remove(index));
   return true;
 }
 
@@ -503,12 +671,14 @@ export async function moveTrackInQueue(fromIndex: number, toIndex: number): Prom
         (fromIndex > activeIdx && toIndex > activeIdx) ||
         (fromIndex < activeIdx && toIndex < activeIdx));
 
-    if (canReorderViaRemoveAdd) {
-      await TrackPlayer.remove(fromIndex);
-      await TrackPlayer.add(trackToMove, toIndex);
-    } else {
-      await TrackPlayer.move(fromIndex, toIndex);
-    }
+    await withQueueMutation(async () => {
+      if (canReorderViaRemoveAdd) {
+        await TrackPlayer.remove(fromIndex);
+        await TrackPlayer.add(trackToMove, toIndex);
+      } else {
+        await TrackPlayer.move(fromIndex, toIndex);
+      }
+    });
     moved = true;
   };
 
@@ -522,7 +692,7 @@ export async function moveTrackInQueue(fromIndex: number, toIndex: number): Prom
  */
 export async function skipToIndex(index: number): Promise<void> {
   await setupPlayer();
-  await TrackPlayer.skip(index);
+  await withQueueMutation(() => TrackPlayer.skip(index));
 }
 
 /**
@@ -570,10 +740,12 @@ export async function enableShuffle(
 
   const shuffledList = [...prefix, ...remaining];
 
-  await TrackPlayer.removeUpcomingTracks();
-  if (remaining.length > 0) {
-    await TrackPlayer.add(remaining);
-  }
+  await withQueueMutation(async () => {
+    await TrackPlayer.removeUpcomingTracks();
+    if (remaining.length > 0) {
+      await TrackPlayer.add(remaining);
+    }
+  });
 
   return shuffledList;
 }
@@ -628,10 +800,12 @@ export async function disableShuffle(
     remainingOriginal = originalTracks.slice(startIdx + 1);
   }
 
-  await TrackPlayer.removeUpcomingTracks();
-  if (remainingOriginal.length > 0) {
-    await TrackPlayer.add(remainingOriginal);
-  }
+  await withQueueMutation(async () => {
+    await TrackPlayer.removeUpcomingTracks();
+    if (remainingOriginal.length > 0) {
+      await TrackPlayer.add(remainingOriginal);
+    }
+  });
 
   return hasValidNativeIdx
     ? [...queue.slice(0, nativeIdx + 1), ...remainingOriginal]
@@ -659,11 +833,13 @@ export async function shuffleUpcomingQueue(): Promise<void> {
  */
 export async function replaceUpcomingQueue(tracks: Track[]): Promise<void> {
   await setupPlayer();
-  await TrackPlayer.removeUpcomingTracks();
+  await withQueueMutation(async () => {
+    await TrackPlayer.removeUpcomingTracks();
 
-  if (!tracks || tracks.length === 0) return;
+    if (!tracks || tracks.length === 0) return;
 
-  const normalizedTracks = tracks.map(normalizeQueueTrack);
+    const normalizedTracks = tracks.map(normalizeQueueTrack);
 
-  await TrackPlayer.add(normalizedTracks);
+    await TrackPlayer.add(normalizedTracks);
+  });
 }

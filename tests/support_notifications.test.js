@@ -305,14 +305,14 @@ test('Notification tap on cold start opens Apoiar tab directly', async () => {
   });
 });
 
-test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModal and tests notifications when __DEV__ is true', async () => {
+test('Dev menu button: hidden when dev feature flag is off, opens DevMenuModal and tests notifications when enabled', async () => {
   const { SideDrawerMenu } = require('../components/SideDrawerMenu');
   const { DevMenuModal } = require('../components/DevMenuModal');
-  const prevDev = global.__DEV__;
+  const { setDevModeEnabledForTest } = require('../services/devMode');
 
   try {
-    // 1. Produção (__DEV__ = false): item dev no drawer e modal NÃO existem
-    global.__DEV__ = false;
+    // 1. Flag desativada: item dev no drawer e modal NÃO existem
+    setDevModeEnabledForTest(false);
     let prodTree;
     await actAsync(async () => {
       prodTree = renderer.create(React.createElement(App));
@@ -326,7 +326,7 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
     const prodDevBtns = prodTree.root.findAll(
       (n) => n.props && n.props.accessibilityLabel === 'Modo Desenvolvedor'
     );
-    assert.strictEqual(prodDevBtns.length, 0, 'Dev item must not exist in production');
+    assert.strictEqual(prodDevBtns.length, 0, 'Dev item must not exist when dev flag is off');
 
     let prodDrawerTree;
     await actAsync(async () => {
@@ -357,7 +357,7 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
         React.createElement(DevMenuModal, { visible: true, onClose: () => {} })
       );
     });
-    assert.strictEqual(prodModalTree.toJSON(), null, 'DevMenuModal must render null outside dev');
+    assert.strictEqual(prodModalTree.toJSON(), null, 'DevMenuModal must render null when dev flag is off');
 
     await actAsync(async () => {
       prodTree.unmount();
@@ -365,8 +365,8 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
       prodModalTree.unmount();
     });
 
-    // 2. Desenvolvimento (__DEV__ = true): item no menu lateral abre DevMenuModal e testa notificações
-    global.__DEV__ = true;
+    // 2. Flag ativada em runtime: item no menu lateral abre DevMenuModal e testa notificações
+    setDevModeEnabledForTest(true);
     let devTree;
     await actAsync(async () => {
       devTree = renderer.create(React.createElement(App));
@@ -382,7 +382,7 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
     const devBtn = devTree.root.find(
       (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Modo Desenvolvedor'
     );
-    assert.ok(devBtn, 'Dev menu item with Code2 icon should render when __DEV__ is true');
+    assert.ok(devBtn, 'Dev menu item with Code2 icon should render when dev flag is enabled');
 
     await actAsync(async () => {
       devBtn.props.onPress();
@@ -435,11 +435,7 @@ test('Dev menu button: hidden when __DEV__ is false/undefined, opens DevMenuModa
       devTree.unmount();
     });
   } finally {
-    if (prevDev === undefined) {
-      delete global.__DEV__;
-    } else {
-      global.__DEV__ = prevDev;
-    }
+    setDevModeEnabledForTest(false);
   }
 });
 
@@ -525,85 +521,41 @@ test('Notification fallback: dataString JSON parsing, Linking cold start, AppSta
   });
 });
 
-test('APK build profiles: EXPO_PUBLIC_DEV_MENU=1 enables dev button in APK dev build and prod hides it', async () => {
-  const path = require('path');
-  const vm = require('vm');
-  const babel = require('@babel/core');
-  const { resolveBuildEnv } = require('../scripts/build-apk');
-
-  const devEnv = resolveBuildEnv('dev', { PATH: 'x', EXPO_PUBLIC_DEV_MENU: '0' });
-  const prodEnv = resolveBuildEnv('prod', { PATH: 'x', EXPO_PUBLIC_DEV_MENU: '1' });
-  assert.strictEqual(devEnv.EXPO_PUBLIC_DEV_MENU, '1');
-  assert.strictEqual(prodEnv.EXPO_PUBLIC_DEV_MENU, undefined);
-
-  const envKey = 'EXPO_PUBLIC_DEV_MENU';
+test('Unified APK & runtime dev flag: __DEV__ alone does not unlock Dev Menu until toggled in Settings', async () => {
+  const { isDevMenuEnabled } = require('../components/DevMenuModal');
   const prevDev = global.__DEV__;
-  const prevFlag = process.env[envKey];
-
-  const evalDevMenuEnabled = (flagValue) => {
-    if (flagValue === undefined) delete process.env[envKey];
-    else process.env[envKey] = flagValue;
-
-    const modalFile = path.resolve(__dirname, '../components/DevMenuModal.tsx');
-    const transformed = babel.transformFileSync(modalFile, {
-      configFile: path.resolve(__dirname, '../babel.config.js'),
-    });
-    const fakeModule = { exports: {} };
-    const stubReq = (id) => {
-      if (id === 'react') return React;
-      if (id === 'react-native') return { StyleSheet: { create: (s) => s } };
-      if (id === 'lucide-react-native' || id.startsWith('..')) return {};
-      return require(id);
-    };
-    vm.runInNewContext(transformed.code, {
-      module: fakeModule,
-      exports: fakeModule.exports,
-      require: stubReq,
-      process: { env: {} },
-      __DEV__: false,
-    });
-    return fakeModule.exports.isDevMenuEnabled();
-  };
 
   try {
+    global.__DEV__ = true;
     assert.strictEqual(
-      evalDevMenuEnabled('1'),
-      true,
-      'Babel compile with EXPO_PUBLIC_DEV_MENU=1 must inline true even with __DEV__=false'
-    );
-    assert.strictEqual(
-      evalDevMenuEnabled(undefined),
+      isDevMenuEnabled(),
       false,
-      'Babel compile in prod without EXPO_PUBLIC_DEV_MENU must inline false when __DEV__=false'
+      'Dev Menu must remain disabled by default even when __DEV__=true'
     );
 
-    global.__DEV__ = false;
-    delete process.env[envKey];
-    let apkProdTree;
+    let appTree;
     await actAsync(async () => {
-      apkProdTree = renderer.create(React.createElement(App));
+      appTree = renderer.create(React.createElement(App));
     });
-    const apkMenuBtn = apkProdTree.root.find(
+    const menuBtn = appTree.root.find(
       (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir menu'
     );
     await actAsync(async () => {
-      apkMenuBtn.props.onPress();
+      menuBtn.props.onPress();
     });
     assert.strictEqual(
-      apkProdTree.root.findAll(
+      appTree.root.findAll(
         (n) => n.props && n.props.accessibilityLabel === 'Modo Desenvolvedor'
       ).length,
       0,
-      'Prod APK (__DEV__=false without EXPO_PUBLIC_DEV_MENU) must hide dev menu item'
+      'SideDrawerMenu must hide Modo Desenvolvedor by default regardless of __DEV__'
     );
     await actAsync(async () => {
-      apkProdTree.unmount();
+      appTree.unmount();
     });
   } finally {
     if (prevDev === undefined) delete global.__DEV__;
     else global.__DEV__ = prevDev;
-    if (prevFlag === undefined) delete process.env[envKey];
-    else process.env[envKey] = prevFlag;
   }
 });
 
