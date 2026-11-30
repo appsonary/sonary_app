@@ -506,8 +506,10 @@ test('NetworkStatus: reportRemoteBuffering marca weak após 7s contínuos e canc
   }
 });
 
-test('HttpClient + ProviderBootstrap: timeout via AbortController reporta conexão fraca automaticamente', async () => {
+test('HttpClient + ProviderBootstrap: timeout via AbortController reporta conexão fraca automaticamente', async (t) => {
   const originalFetch = global.fetch;
+  // Fake timers evitam que o timeoutId.unref() do HttpClient encerre o event loop no Node 22 antes do abort
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   global.fetch = (_url, init) =>
     new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => {
@@ -519,10 +521,15 @@ test('HttpClient + ProviderBootstrap: timeout via AbortController reporta conex�
 
   try {
     const client = createHttpClient(25);
-    await assert.rejects(() => client.fetch('https://example.test/timeout'), { name: 'AbortError' });
+    const rejectionCheck = assert.rejects(() => client.fetch('https://example.test/timeout'), {
+      name: 'AbortError',
+    });
+    t.mock.timers.tick(25);
+    await rejectionCheck;
     assert.strictEqual(getNetworkStatus(), 'weak');
     assert.strictEqual(getNetworkSnapshot().weakAlertId, 1);
   } finally {
+    t.mock.timers.reset();
     global.fetch = originalFetch;
   }
 });
