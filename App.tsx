@@ -263,6 +263,7 @@ import {
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
 import { hydrateDevMode, isDevModeEnabled, useDevMode } from './services/devMode';
+import { hydratePlayerButtonStyle } from './services/playerButtonStyle';
 import {
   getNetworkSnapshot,
   isCurrentlyOffline,
@@ -1588,6 +1589,7 @@ export default function App() {
       console.error('Falha ao inicializar TrackPlayer nativo:', err);
     });
     void hydrateDevMode();
+    void hydratePlayerButtonStyle();
     void initGenjutsuProxy();
     if (
       !isCurrentlyOffline() &&

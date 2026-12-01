@@ -13,10 +13,14 @@ import {
   View,
 } from 'react-native';
 import {
+  Check,
   ChevronRight,
   Code2,
   KeyRound,
+  Play,
   Settings,
+  SkipBack,
+  SkipForward,
   X,
 } from 'lucide-react-native';
 import {
@@ -24,6 +28,11 @@ import {
   enableDevModeWithPasskey,
   useDevMode,
 } from '../services/devMode';
+import {
+  PlayerButtonStyle,
+  setPlayerButtonStyle,
+  usePlayerButtonStyle,
+} from '../services/playerButtonStyle';
 import { useBackModalLock } from '../services/backNavigation';
 import { MaterialTextInput } from './MaterialTextInput';
 import { useBottomSheetController } from './sheetMotion';
@@ -49,6 +58,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   useBackModalLock(visible);
   const isDevMode = useDevMode();
+  const playerButtonStyle = usePlayerButtonStyle();
   const { height: windowHeight } = useWindowDimensions();
 
   const [isPromptingPasskey, setIsPromptingPasskey] = useState(false);
@@ -102,6 +112,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       dismissSheet(afterDismiss);
     },
     [dismissSheet]
+  );
+
+  const handleSelectPlayerButtonStyle = useCallback(
+    async (nextStyle: PlayerButtonStyle) => {
+      if (nextStyle === playerButtonStyle) return;
+      try {
+        await setPlayerButtonStyle(nextStyle);
+      } catch {
+        onShowToast?.('Não foi possível salvar o estilo dos botões.', 'error');
+      }
+    },
+    [onShowToast, playerButtonStyle]
   );
 
   const handleToggleDevMode = useCallback(async () => {
@@ -246,7 +268,98 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
               >
-                <Text style={styles.sectionLabel}>AVANÇADO</Text>
+                <Text style={styles.sectionLabel}>APARÊNCIA</Text>
+
+                <View style={[styles.settingCard, styles.appearanceCard]}>
+                  <Text style={styles.settingTitle}>Botões do player</Text>
+                  <Text style={styles.settingSubtitle}>
+                    Escolha o visual dos controles de reprodução
+                  </Text>
+
+                  <View style={styles.styleOptionsRow} accessibilityRole="radiogroup">
+                    {(
+                      [
+                        {
+                          id: 'outline' as const,
+                          label: 'Contornado',
+                          testID: 'settings-player-style-outline',
+                        },
+                        {
+                          id: 'filled' as const,
+                          label: 'Preenchido',
+                          testID: 'settings-player-style-filled',
+                        },
+                      ]
+                    ).map((option) => {
+                      const isSelected = playerButtonStyle === option.id;
+                      const isOutline = option.id === 'outline';
+                      return (
+                        <TouchableOpacity
+                          key={option.id}
+                          style={[
+                            styles.styleOptionCard,
+                            isSelected && styles.styleOptionCardSelected,
+                          ]}
+                          onPress={() => void handleSelectPlayerButtonStyle(option.id)}
+                          activeOpacity={0.8}
+                          accessibilityRole="radio"
+                          accessibilityLabel={`Estilo ${option.label}`}
+                          accessibilityState={{ selected: isSelected, checked: isSelected }}
+                          testID={option.testID}
+                        >
+                          <View style={styles.stylePreviewRow}>
+                            <SkipBack
+                              color="#FFFFFF"
+                              size={16}
+                              fill={isOutline ? 'none' : '#FFFFFF'}
+                              strokeWidth={isOutline ? 1.75 : 2}
+                            />
+                            <View
+                              style={[
+                                styles.stylePreviewPlayCircle,
+                                isOutline
+                                  ? styles.stylePreviewPlayCircleOutline
+                                  : styles.stylePreviewPlayCircleFilled,
+                              ]}
+                            >
+                              <Play
+                                color={isOutline ? '#FFFFFF' : '#030303'}
+                                fill={isOutline ? 'none' : '#030303'}
+                                size={15}
+                                strokeWidth={isOutline ? 1.75 : 2}
+                                style={{ marginLeft: 1.5 }}
+                              />
+                            </View>
+                            <SkipForward
+                              color="#FFFFFF"
+                              size={16}
+                              fill={isOutline ? 'none' : '#FFFFFF'}
+                              strokeWidth={isOutline ? 1.75 : 2}
+                            />
+                          </View>
+
+                          <View style={styles.styleOptionFooter}>
+                            <Text
+                              style={[
+                                styles.styleOptionLabel,
+                                isSelected && styles.styleOptionLabelSelected,
+                              ]}
+                            >
+                              {option.label}
+                            </Text>
+                            {isSelected && (
+                              <View style={styles.styleOptionCheck}>
+                                <Check color="#FFFFFF" size={11} strokeWidth={3} />
+                              </View>
+                            )}
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <Text style={[styles.sectionLabel, styles.sectionLabelSpaced]}>AVANÇADO</Text>
 
                 <View style={styles.settingCard}>
                   <View style={styles.settingRow}>
@@ -468,6 +581,76 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 0.8,
     marginBottom: 10,
+  },
+  sectionLabelSpaced: {
+    marginTop: 18,
+  },
+  appearanceCard: {
+    gap: 4,
+  },
+  styleOptionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 10,
+  },
+  styleOptionCard: {
+    flex: 1,
+    backgroundColor: '#1A1A1E',
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    gap: 10,
+  },
+  styleOptionCardSelected: {
+    borderColor: theme.colors.brandPrimary,
+    backgroundColor: 'rgba(255, 0, 0, 0.08)',
+  },
+  stylePreviewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    height: 36,
+  },
+  stylePreviewPlayCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stylePreviewPlayCircleOutline: {
+    backgroundColor: 'transparent',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+  },
+  stylePreviewPlayCircleFilled: {
+    backgroundColor: '#FFFFFF',
+  },
+  styleOptionFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  styleOptionLabel: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  styleOptionLabelSelected: {
+    color: theme.colors.textPrimary,
+  },
+  styleOptionCheck: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: theme.colors.brandPrimary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   settingCard: {
     backgroundColor: '#121214',

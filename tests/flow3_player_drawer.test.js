@@ -1943,3 +1943,88 @@ test('YT Music Morph: BEGAN->FAILED tap during enter/close does not freeze, and 
   }
 });
 
+test('Now Playing Drawer: Shuffle and Repeat render red icon and bottom dot when active', async () => {
+  const sampleTrack = {
+    id: 'track_sr_1',
+    url: 'https://example.com/sr.m4a',
+    title: 'Jaded',
+    artist: 'Drake',
+    duration: 262,
+  };
+
+  const renderModal = (isShuffleActive, repeatMode) =>
+    React.createElement(NowPlayingModal, {
+      visible: true,
+      onClose: () => {},
+      track: sampleTrack,
+      isPlaying: true,
+      isBuffering: false,
+      onTogglePlay: () => {},
+      onSkipNext: () => {},
+      onSkipPrevious: () => {},
+      onToggleShuffle: () => {},
+      isShuffleActive,
+      onToggleRepeat: () => {},
+      repeatMode,
+      queue: [sampleTrack],
+    });
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(renderModal(false, RepeatMode.Off));
+  });
+
+  try {
+    const root = tree.root;
+    const findShuffleBtn = () =>
+      root.find((n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Ordem aleatória');
+    const findRepeatBtn = () =>
+      root.find((n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Repetir');
+
+    const countDot = (id) =>
+      root.findAll((n) => n.type === 'View' && n.props?.testID === id).length;
+
+    // Inactive state: white icon, no dots
+    assert.strictEqual(
+      findShuffleBtn().find((n) => n.type === 'LucideIcon' && n.props.name === 'Shuffle').props.color,
+      '#FFFFFF'
+    );
+    assert.strictEqual(
+      findRepeatBtn().find((n) => n.type === 'LucideIcon' && n.props.name === 'Repeat').props.color,
+      '#FFFFFF'
+    );
+    assert.strictEqual(countDot('now-playing-shuffle-active-dot'), 0);
+    assert.strictEqual(countDot('now-playing-repeat-active-dot'), 0);
+
+    // Active Shuffle + Repeat Queue: red icon + red bottom dot
+    await actAsync(async () => {
+      tree.update(renderModal(true, RepeatMode.Queue));
+    });
+    assert.strictEqual(
+      findShuffleBtn().find((n) => n.type === 'LucideIcon' && n.props.name === 'Shuffle').props.color,
+      '#FF0000'
+    );
+    assert.strictEqual(
+      findRepeatBtn().find((n) => n.type === 'LucideIcon' && n.props.name === 'Repeat').props.color,
+      '#FF0000'
+    );
+    assert.strictEqual(countDot('now-playing-shuffle-active-dot'), 1);
+    assert.strictEqual(countDot('now-playing-repeat-active-dot'), 1);
+
+    // Repeat Track: Repeat1 in red + red bottom dot
+    await actAsync(async () => {
+      tree.update(renderModal(false, RepeatMode.Track));
+    });
+    assert.strictEqual(
+      findRepeatBtn().find((n) => n.type === 'LucideIcon' && n.props.name === 'Repeat1').props.color,
+      '#FF0000'
+    );
+    assert.strictEqual(countDot('now-playing-shuffle-active-dot'), 0);
+    assert.strictEqual(countDot('now-playing-repeat-active-dot'), 1);
+  } finally {
+    await actAsync(async () => {
+      tree.unmount();
+    });
+  }
+});
+

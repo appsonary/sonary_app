@@ -462,14 +462,14 @@ export const LyricsViewer = React.memo(function LyricsViewer({
         )}
       </TouchableOpacity>
 
-      {/* Corpo compacto das letras (somente leitura; tocar no card com letra abre tela cheia) */}
+      {/* Corpo compacto das letras (somente leitura; sem scroll interno manual para não conflitar com a tela do player) */}
       <ScrollView
         ref={lyricsScrollRef}
         style={styles.embeddedLyricsScroll}
         contentContainerStyle={styles.embeddedLyricsContent}
-        nestedScrollEnabled={true}
+        scrollEnabled={false}
+        nestedScrollEnabled={false}
         showsVerticalScrollIndicator={false}
-        onScrollBeginDrag={handleUserScrollInteraction}
       >
         {hasRealLyrics ? (
           <TouchableOpacity

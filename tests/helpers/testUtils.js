@@ -13,6 +13,7 @@ const { resetBackHandlersForTest } = require('../../services/backNavigation');
 const { resetNetworkStatusForTest } = require('../../services/networkStatus');
 const { resetHeadCacheForTest } = require('../../services/headCache');
 const { resetDevModeForTest } = require('../../services/devMode');
+const { resetPlayerButtonStyleForTest } = require('../../services/playerButtonStyle');
 const { resetQueueMirrorForTest } = require('../../services/player');
 const { resetPlaybackTimelineForTest } = require('../../services/playbackTimeline');
 
@@ -175,6 +176,7 @@ function resetAllMocks() {
   resetNetworkStatusForTest();
   resetHeadCacheForTest();
   resetDevModeForTest();
+  resetPlayerButtonStyleForTest();
   resetQueueMirrorForTest();
   resetPlaybackTimelineForTest();
 }

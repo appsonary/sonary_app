@@ -96,6 +96,7 @@ import {
 import { getEaseOutCubic, theme } from '../theme';
 import { useBackModalLock } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import { usePlayerButtonStyle } from '../services/playerButtonStyle';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ARTWORK_SIZE = Math.min(SCREEN_WIDTH - 64, 340);
@@ -948,6 +949,7 @@ export default function NowPlayingModal({
   persistentMode = false,
 }: NowPlayingModalProps) {
   const isOffline = useIsOffline();
+  const isOutlineButtons = usePlayerButtonStyle() === 'outline';
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [activePlayerTab, setActivePlayerTab] = useState<'cover' | 'upnext' | 'lyrics' | 'related'>('cover');
   const [isLyricsExpanded, setIsLyricsExpanded] = useState(false);
@@ -3132,12 +3134,19 @@ export default function NowPlayingModal({
                                 hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                                 accessibilityRole="button"
                                 accessibilityLabel="Ordem aleatória"
+                                accessibilityState={{ selected: isShuffleActive }}
                                 activeOpacity={0.7}
                               >
                                 <Shuffle
-                                  color={isShuffleActive ? '#FFFFFF' : '#717171'}
+                                  color={isShuffleActive ? theme.colors.brandPrimary : '#FFFFFF'}
                                   size={24}
                                 />
+                                {isShuffleActive && (
+                                  <View
+                                    style={styles.sideControlActiveDot}
+                                    testID="now-playing-shuffle-active-dot"
+                                  />
+                                )}
                               </TouchableOpacity>
                             ) : (
                               <View style={styles.sideControlButton} />
@@ -3151,26 +3160,43 @@ export default function NowPlayingModal({
                               accessibilityRole="button"
                               accessibilityLabel="Faixa anterior"
                             >
-                              <SkipBack color="#FFFFFF" size={32} fill="#FFFFFF" />
+                              <SkipBack
+                                color="#FFFFFF"
+                                size={32}
+                                fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                                strokeWidth={isOutlineButtons ? 1.75 : 2}
+                              />
                             </TouchableOpacity>
 
-                            {/* 3. Play / Pause Principal (Círculo Branco Maciço 72px) */}
+                            {/* 3. Play / Pause Principal (Círculo 72px: Contornado ou Maciço) */}
                             <TouchableOpacity
-                              style={styles.mainPlayButton}
+                              style={[
+                                styles.mainPlayButton,
+                                isOutlineButtons && styles.mainPlayButtonOutline,
+                              ]}
                               onPress={onTogglePlay}
                               activeOpacity={0.85}
                               accessibilityRole="button"
                               accessibilityLabel={isPlaying ? 'Pausar' : 'Tocar'}
                             >
                               {isBuffering ? (
-                                <ActivityIndicator color="#030303" size="large" />
+                                <ActivityIndicator
+                                  color={isOutlineButtons ? '#FFFFFF' : '#030303'}
+                                  size="large"
+                                />
                               ) : isPlaying ? (
-                                <Pause color="#030303" size={32} fill="#030303" />
+                                <Pause
+                                  color={isOutlineButtons ? '#FFFFFF' : '#030303'}
+                                  size={32}
+                                  fill={isOutlineButtons ? 'none' : '#030303'}
+                                  strokeWidth={isOutlineButtons ? 1.75 : 2}
+                                />
                               ) : (
                                 <Play
-                                  color="#030303"
+                                  color={isOutlineButtons ? '#FFFFFF' : '#030303'}
                                   size={32}
-                                  fill="#030303"
+                                  fill={isOutlineButtons ? 'none' : '#030303'}
+                                  strokeWidth={isOutlineButtons ? 1.75 : 2}
                                   style={{ marginLeft: 3 }}
                                 />
                               )}
@@ -3184,7 +3210,12 @@ export default function NowPlayingModal({
                               accessibilityRole="button"
                               accessibilityLabel="Próxima faixa"
                             >
-                              <SkipForward color="#FFFFFF" size={32} fill="#FFFFFF" />
+                              <SkipForward
+                                color="#FFFFFF"
+                                size={32}
+                                fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                                strokeWidth={isOutlineButtons ? 1.75 : 2}
+                              />
                             </TouchableOpacity>
 
                             {/* 5. Repeat na extrema direita */}
@@ -3195,14 +3226,21 @@ export default function NowPlayingModal({
                                 hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                                 accessibilityRole="button"
                                 accessibilityLabel="Repetir"
+                                accessibilityState={{ selected: repeatMode !== RepeatMode.Off }}
                                 activeOpacity={0.7}
                               >
                                 {repeatMode === RepeatMode.Track ? (
-                                  <Repeat1 color="#FF0000" size={24} />
+                                  <Repeat1 color={theme.colors.brandPrimary} size={24} />
                                 ) : (
                                   <Repeat
-                                    color={repeatMode === RepeatMode.Queue ? '#FFFFFF' : '#717171'}
+                                    color={repeatMode !== RepeatMode.Off ? theme.colors.brandPrimary : '#FFFFFF'}
                                     size={24}
+                                  />
+                                )}
+                                {repeatMode !== RepeatMode.Off && (
+                                  <View
+                                    style={styles.sideControlActiveDot}
+                                    testID="now-playing-repeat-active-dot"
                                   />
                                 )}
                               </TouchableOpacity>
@@ -3576,19 +3614,40 @@ export default function NowPlayingModal({
                       </View>
                     )}
                     <View style={styles.compactMiniIconBtn}>
-                      <SkipBack color="#FFFFFF" size={18} fill="#FFFFFF" />
+                      <SkipBack
+                        color="#FFFFFF"
+                        size={18}
+                        fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                        strokeWidth={isOutlineButtons ? 1.85 : 2}
+                      />
                     </View>
                     <View style={styles.compactMiniPlayBtn}>
                       {isBuffering ? (
                         <ActivityIndicator color="#FFFFFF" size="small" />
                       ) : isPlaying ? (
-                        <Pause color="#FFFFFF" size={22} fill="#FFFFFF" />
+                        <Pause
+                          color="#FFFFFF"
+                          size={22}
+                          fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                          strokeWidth={isOutlineButtons ? 1.85 : 2}
+                        />
                       ) : (
-                        <Play color="#FFFFFF" size={22} fill="#FFFFFF" style={{ marginLeft: 1.5 }} />
+                        <Play
+                          color="#FFFFFF"
+                          size={22}
+                          fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                          strokeWidth={isOutlineButtons ? 1.85 : 2}
+                          style={{ marginLeft: 1.5 }}
+                        />
                       )}
                     </View>
                     <View style={styles.compactMiniIconBtn}>
-                      <SkipForward color="#FFFFFF" size={18} fill="#FFFFFF" />
+                      <SkipForward
+                        color="#FFFFFF"
+                        size={18}
+                        fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                        strokeWidth={isOutlineButtons ? 1.85 : 2}
+                      />
                     </View>
                   </View>
                 </View>
@@ -3901,15 +3960,29 @@ export default function NowPlayingModal({
                         </View>
 
                         <TouchableOpacity
-                          style={styles.queueNowPlayingPlayBtn}
+                          style={[
+                            styles.queueNowPlayingPlayBtn,
+                            isOutlineButtons && styles.queueNowPlayingPlayBtnOutline,
+                          ]}
                           onPress={onTogglePlay}
                           accessibilityRole="button"
                           accessibilityLabel={isPlaying ? 'Pausar música atual' : 'Tocar música atual'}
                         >
                           {isPlaying ? (
-                            <Pause color="#030303" size={18} fill="#030303" />
+                            <Pause
+                              color={isOutlineButtons ? '#FFFFFF' : '#030303'}
+                              size={18}
+                              fill={isOutlineButtons ? 'none' : '#030303'}
+                              strokeWidth={isOutlineButtons ? 1.85 : 2}
+                            />
                           ) : (
-                            <Play color="#030303" size={18} fill="#030303" style={{ marginLeft: 2 }} />
+                            <Play
+                              color={isOutlineButtons ? '#FFFFFF' : '#030303'}
+                              size={18}
+                              fill={isOutlineButtons ? 'none' : '#030303'}
+                              strokeWidth={isOutlineButtons ? 1.85 : 2}
+                              style={{ marginLeft: 2 }}
+                            />
                           )}
                         </TouchableOpacity>
                       </View>
@@ -4879,6 +4952,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginLeft: 8,
   },
+  queueNowPlayingPlayBtnOutline: {
+    backgroundColor: 'transparent',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+  },
   queueSheetDivider: {
     height: 1,
     backgroundColor: 'rgba(255, 255, 255, 0.08)',
@@ -5168,6 +5246,15 @@ const styles = StyleSheet.create({
     height: 44,
     alignItems: 'center',
     justifyContent: 'center',
+    position: 'relative',
+  },
+  sideControlActiveDot: {
+    position: 'absolute',
+    bottom: 2,
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: theme.colors.brandPrimary,
   },
   seekButton: {
     alignItems: 'center',
@@ -5200,6 +5287,13 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.4,
     shadowRadius: 10,
     elevation: 8,
+  },
+  mainPlayButtonOutline: {
+    backgroundColor: 'transparent',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+    shadowOpacity: 0,
+    elevation: 0,
   },
   sheetTabsRow: {
     flexDirection: 'row',

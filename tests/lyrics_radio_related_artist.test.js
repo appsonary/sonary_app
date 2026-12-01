@@ -141,6 +141,10 @@ test('LRA-002: LyricsViewer eliminates static mock, supports Synced/Plain toggle
   assert.strictEqual(retried, true, 'Clicking retry button must trigger onRetry');
   assert.strictEqual(seekedTo, null, 'Clicking retry button must never seek playback');
 
+  const cardScroll = tree.root.find((n) => n.type === 'ScrollView');
+  assert.strictEqual(cardScroll.props.scrollEnabled, false, 'Embedded lyrics card must disable manual inner scroll');
+  assert.strictEqual(cardScroll.props.nestedScrollEnabled, false, 'Embedded lyrics card must disable nested scroll');
+
   // 2. Render in fullscreen mode with synced lyrics -> Toggle between Synced and Plain mode without seeking
   let toggledPlay = false;
   await actAsync(async () => {

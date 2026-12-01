@@ -24,6 +24,7 @@ import {
   VolumeX,
 } from 'lucide-react-native';
 import { RepeatMode } from '../services/player';
+import { usePlayerButtonStyle } from '../services/playerButtonStyle';
 import { useArtworkMiniPlayerColor } from './AmbientGlowBackground';
 import { MarqueeText } from './MarqueeText';
 import { theme } from '../theme';
@@ -127,6 +128,7 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
   onDragRelease,
   onDragCancel,
 }) => {
+  const isOutlineButtons = usePlayerButtonStyle() === 'outline';
   const [imageError, setImageError] = useState(false);
   const screenWidth = Dimensions.get('window').width;
   const isCompact = screenWidth < 680;
@@ -278,7 +280,12 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
             accessibilityLabel="Voltar faixa"
             activeOpacity={0.7}
           >
-            <SkipBack color="#FFFFFF" size={18} fill="#FFFFFF" />
+            <SkipBack
+              color="#FFFFFF"
+              size={18}
+              fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+              strokeWidth={isOutlineButtons ? 1.85 : 2}
+            />
           </TouchableOpacity>
 
           {/* Botão Tocar / Pausar */}
@@ -297,9 +304,20 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
             {isLoadingAudio || isBuffering ? (
               <ActivityIndicator color="#FFFFFF" size="small" />
             ) : isPlaying ? (
-              <Pause color="#FFFFFF" size={22} fill="#FFFFFF" />
+              <Pause
+                color="#FFFFFF"
+                size={22}
+                fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                strokeWidth={isOutlineButtons ? 1.85 : 2}
+              />
             ) : (
-              <Play color="#FFFFFF" size={22} fill="#FFFFFF" style={{ marginLeft: 1.5 }} />
+              <Play
+                color="#FFFFFF"
+                size={22}
+                fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                strokeWidth={isOutlineButtons ? 1.85 : 2}
+                style={{ marginLeft: 1.5 }}
+              />
             )}
           </TouchableOpacity>
 
@@ -316,7 +334,12 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
             accessibilityLabel="Avançar faixa"
             activeOpacity={0.7}
           >
-            <SkipForward color="#FFFFFF" size={18} fill="#FFFFFF" />
+            <SkipForward
+              color="#FFFFFF"
+              size={18}
+              fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+              strokeWidth={isOutlineButtons ? 1.85 : 2}
+            />
           </TouchableOpacity>
 
           {/* Controles Desktop Avançados */}
@@ -330,13 +353,20 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Repetir"
+              accessibilityState={{ selected: repeatMode !== RepeatMode.Off }}
             >
               {repeatMode === RepeatMode.Track ? (
-                <Repeat1 color="#1DB954" size={18} />
+                <Repeat1 color={theme.colors.brandPrimary} size={18} />
               ) : (
                 <Repeat
-                  color={repeatMode === RepeatMode.Queue ? '#1DB954' : '#717171'}
+                  color={repeatMode !== RepeatMode.Off ? theme.colors.brandPrimary : '#FFFFFF'}
                   size={18}
+                />
+              )}
+              {repeatMode !== RepeatMode.Off && (
+                <View
+                  style={styles.activeControlDot}
+                  testID="mini-player-repeat-active-dot"
                 />
               )}
             </TouchableOpacity>
@@ -352,8 +382,15 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Ordem aleatória"
+              accessibilityState={{ selected: isShuffleActive }}
             >
-              <Shuffle color={isShuffleActive ? '#1DB954' : '#717171'} size={18} />
+              <Shuffle color={isShuffleActive ? theme.colors.brandPrimary : '#FFFFFF'} size={18} />
+              {isShuffleActive && (
+                <View
+                  style={styles.activeControlDot}
+                  testID="mini-player-shuffle-active-dot"
+                />
+              )}
             </TouchableOpacity>
           )}
 
@@ -489,6 +526,15 @@ const styles = StyleSheet.create({
     padding: 6,
     alignItems: 'center',
     justifyContent: 'center',
+    position: 'relative',
+  },
+  activeControlDot: {
+    position: 'absolute',
+    bottom: 0,
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: theme.colors.brandPrimary,
   },
   playButton: {
     padding: 6,
