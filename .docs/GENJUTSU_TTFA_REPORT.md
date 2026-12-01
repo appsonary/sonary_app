@@ -251,7 +251,117 @@ O log do proxy veio vazio porque a pasta `android/` ainda tinha o Kotlin antigo 
 | 1 | **Aquecer o espelho da fila no boot** | Pequeno | Chamar `syncPlayerQueue()` / `refreshQueueSnapshot()` logo após `setupPlayer()` no efeito de inicialização do `App.tsx`. Assim o 1º toque da sessão também usa o início nativo imediato. |
 | 2 | **Coletar amostras MISS** | Só medição | Tocar cerca de 10 faixas nunca aquecidas (buscas novas) com o Modo Dev ativo e exportar o JSON. Os campos-chave são `tap→URL pronta`, `URL pronta→chamada nativa` e `nativa→1º byte`. Esses dados decidem a ordem entre a Fase 2 (proxy no MISS / OkHttp / pré-conexão) e a Fase 3 (tier URL-only). |
 | 3 | **Confirmar a hipótese do `SimpleCache`** | Só medição | Tocar faixas **nunca tocadas na sessão**: cada uma deve gerar uma linha no log do proxy. Se repetições não geram linha, isso confirma que o ExoPlayer está servindo do próprio cache (efeito positivo). |
-| 4 | **Medição final em aparelho físico com APK release** | Só medição | Usar `npm run build:apk`. O modo debug + emulador infla os tempos de JS/render **[inferido]**. Observar se o outlier da main thread (item 2 acima) se repete. |
+| 4 | ~~**Medição final em aparelho físico com APK release**~~ **Concluído em 2026-12-01 (ver seção 7)** | Só medição | Usar `npm run build:apk`. O modo debug + emulador infla os tempos de JS/render **[inferido]**. Observar se o outlier da main thread (item 2 acima) se repete. |
 | 5 | **Investigar o outlier da main thread** | Médio | Somente se ele se repetir no aparelho físico. Candidatos: animações Skia/Reanimated (`AmbientGlowBackground`), polling de `useProgress` (250/500 ms em vários componentes) e GC. |
 | 6 | **Reduzir o lag da UI (re-render do `App` por evento)** | Grande | Refatoração separada do Genjutsu: isolar os consumidores de `usePlaybackState`/`useActiveTrack`/`useProgress` em componentes memoizados, para que eventos do player não re-renderizem o `App` inteiro. Alternativa de maior escopo: migrar para a New Architecture (concurrent root). |
 | 7 | **Fases 2 a 4 do plano original** | Médio–grande | Aguardam os dados do item 2 (MISS). Robustez (`prepareTailStream` não cancelar o `deferred` aguardado; formato não-DRC determinístico) pode entrar junto com a Fase 2. |
+
+---
+
+## 7. Aparelho físico (APK release): bug do toque em playlist e pendências do cache maior
+
+> Data: 2026-12-01. Medições em aparelho Android físico, APK gerado por `npm run build:apk` e instalado por cima da versão anterior (cache preservado).
+
+### Contexto: tentativa de aumentar o cache (revertida)
+
+- Foi implementado um índice LRU em memória no `SonaryHeadCacheStore` e o teto subiu de 30 MB para 100 MB.
+- No aparelho, os toques pareceram mais lentos: 600–860 ms, a maioria como MISS. **A mudança foi revertida e o teto voltou a 30 MB.**
+- A análise do código não encontrou nada no índice capaz de somar ~500 ms ao play:
+  - o caminho do play faz um único `store.get(touch=true)`, que ficou mais barato;
+  - o JS só usa `HEAD_CACHE_MAX_BYTES` no diagnóstico.
+- A timeline mostrou depois que a lentidão vinha de **faixas tocadas a partir de playlists**, com qualquer tamanho de cache. Ou seja, **o índice não foi a causa comprovada**. Mesmo assim, ele volta a ser testado isoladamente (etapa A, abaixo).
+
+### Timeline antes da correção (aparelho físico)
+
+| Faixa | Origem | Toque → fila pronta | Toque → chamada nativa | Toque → play aceito | pressIn → 1º áudio |
+|---|---|---|---|---|---|
+| CAN'T SAY | playlist, **HIT** | 155 ms | 670 ms | 730 ms | 1.313 ms |
+| Boss Life | playlist, **HIT** | 124 ms | 596 ms | 677 ms | 1.520 ms |
+| Hot (Remix) | playlist, **HIT** | 120 ms | 658 ms | 699 ms | 1.621 ms |
+| Breakn' a Sweat | busca, MISS | 151 ms | 288 ms | 314 ms | 1.511 ms |
+| Burial | busca, MISS | 147 ms | 321 ms | 364 ms | 1.491 ms |
+| Rock n' Roll | busca, MISS | 152 ms | 266 ms | 294 ms | 1.557 ms |
+
+**Leitura**: as faixas de playlist eram HIT, mas levavam o dobro do tempo dos MISS da busca. Os ~500 ms ficavam entre "fila pronta" e a chamada nativa, um trecho só de JS, sem rede.
+
+### Causa raiz
+
+Em `handleSelectTrack` (`App.tsx`), a decisão "a faixa tem arquivo baixado?" era feita com `'localUri' in track`. Todo `PlaylistTrackItem` vem de `getPlaylistById` (`services/database.ts`) com `localUri: null` quando não foi baixado. A chave existe, então o teste dava verdadeiro para **toda faixa de playlist**. A faixa era tratada como "download apagado por fora", e a cada toque o app:
+
+1. desligava o fast-path do HIT (`isKnownOnlineGenjutsuHit = false`) e fazia o render síncrono do `App` (`setOptimisticTrack` + `setIsLoadingAudio`) **antes** do play (custo medido na seção 5);
+2. não abria a janela crítica de início (`beginPlaybackStartWindow`), deixando pre-warmer e head-chunks livres para competir com o play;
+3. no MISS, não disparava o `getAudioStream` em paralelo;
+4. chamava `deleteDownloadedTrack` (`services/storage.ts`), que apaga 3 arquivos, remove a faixa do SQLite e **cancela um download pendente da faixa**, que também é um bug funcional;
+5. recarregava toda a lista offline (`loadOfflineTracks`: várias consultas SQL e mais `setState`).
+
+Faixas da busca não têm a chave `localUri`, por isso não eram afetadas.
+
+### Correção
+
+- Nova condição `claimsLocalFile`: só é verdadeira com `localUri` preenchido (string não vazia). Ela substitui os 4 usos de `'localUri' in track` em `handleSelectTrack`.
+- Faixas realmente baixadas seguem pelo mesmo caminho de antes.
+- **Teste de regressão** em `tests/genjutsu_head_cache.test.js`: "Playlist (faixa não baixada, localUri=null): HIT usa fast-path e nada apaga registro offline/download antes do play". O teste falha no código anterior e passa com a correção. A suíte completa tem 371 testes, todos passando.
+
+### Timeline depois da correção (aparelho físico, 9 HITs, 7 a partir de playlist)
+
+| Etapa | Antes (playlist HIT) | Depois (playlist HIT) |
+|---|---|---|
+| Toque → fila pronta | 120–155 ms | **0–1 ms** |
+| Toque → chamada nativa | 596–670 ms | **0–1 ms** |
+| Toque → play aceito | 677–730 ms | **8–39 ms** (1º toque da sessão: 228 ms) |
+| pressIn → **1º áudio real** | 1.313–1.621 ms | **194–289 ms** (1º toque da sessão: 562 ms) |
+
+O tempo até o 1º áudio real ficou cerca de **6× menor**. Ele também ficou dentro da expectativa da seção 3 para o HIT (150–250 ms, com piso de hardware de ~60–120 ms).
+
+### Outras observações
+
+- **Proxy**: o 1º byte do head sai 5–17 ms após o `accept`. A cauda chega do upstream em ~110–140 ms (HTTP 206), muito antes de os ~10 s do head acabarem. Não há espera perceptível.
+- **Só 3 dos 9 inícios geraram linha no log do proxy.** Isso é compatível com a hipótese de o ExoPlayer servir repetições do próprio `SimpleCache` (seção 6, item 3) **[inferido]**.
+- **1º toque da sessão**: levou 228 ms entre a chamada nativa e o play aceito, com o pipeline nativo ainda frio. É pontual. Está relacionado ao item 1 da seção 6 (aquecer espelho/player no boot).
+- **A UI continua ~300 ms atrás do áudio** (`state_playing` vs `first_audio`), sem efeito no som (seção 6, item 6).
+
+### Cobertura do pre-warmer (por que o cache maior não basta sozinho)
+
+O pre-warmer segue esta prioridade (`rebuildPriorityQueue` em `services/headCache.ts`) e tem um orçamento de **25 faixas a cada 10 min no Wi-Fi** (12 em dados móveis):
+
+| Prioridade | Lista | Faixas |
+|---|---|---|
+| 1 | Ouvidas recentemente | 10 |
+| 2 | Para você | 10 |
+| 3 | Contexto aberto (top 3 de álbum, artista ou playlist) | 3 |
+| 4 | Todas as faixas de até 15 playlists | centenas |
+| 5 | Top 3 da busca | 3 |
+
+As prioridades 1 a 3 consomem 23 das 25 vagas. Sobram ~2 faixas por janela para todas as playlists. Hoje as playlists só ficam em cache quando a faixa já foi tocada antes, pelo `cacheHeadFromStream` no MISS. Com 30 MB (192 faixas), o cache já aparece cheio (`30.0 / 30 MB`).
+
+### Pendências: aumento do cache (testar uma etapa por APK)
+
+**Regras para todas as etapas**:
+
+- **Ambiente**: APK release (`npm run build:apk`), instalado por cima da versão anterior, **sem desinstalar** (desinstalar apaga o cache), em aparelho físico.
+- **Coleta**: tocar cerca de 10 HITs (incluindo playlists) e cerca de 5 MISS, e exportar o JSON pelo **Copiar timeline de início**.
+- **Critério de aprovação**: no HIT, toque → play aceito ≤ ~40 ms e pressIn → 1º áudio ≤ ~300 ms (valores atuais). O MISS não pode piorar.
+
+| Etapa | O que muda | O que medir | Status |
+|---|---|---|---|
+| **A** | Só o **índice LRU em memória** no `SonaryHeadCacheStore`, **mantendo 30 MB** | HIT e MISS iguais aos atuais. O `put` não pode mais varrer o disco. | Pendente |
+| **B** | Só o **teto**: 30 → 60 MB e, se aprovado, → 100 MB. Mudar juntos `MAX_CACHE_BYTES` (Kotlin) e `HEAD_CACHE_MAX_BYTES` (`services/headCache.ts`). | Mesmos tempos. Acompanhar a taxa de HIT ao longo dos dias pelo card do Dev Menu. | Pendente (depende de A) |
+| **C** | **Pre-warmer alcança as playlists**: por exemplo, as primeiras faixas de cada playlist e as vizinhas da faixa em reprodução, com orçamento próprio ou repartido. | Taxa de HIT nas playlists sem piorar o início (a janela crítica deve continuar pausando o pre-warmer). | Pendente (depende de B) |
+
+**Desenho da etapa A** (já implementado e revertido uma vez; reaproveitar):
+
+- **Estrutura**:
+  - `LinkedHashMap<String, HeadCacheEntry>` em ordem de inserção, protegido pelo `lock`;
+  - carregado uma única vez (`ensureIndexLoadedLocked`) no primeiro acesso, que hoje é o `listCachedIds()` do `startServer`, em `Dispatchers.IO`.
+- **Leitura (`get`/`has`)**:
+  - validam `headFile.exists()` e `length() >= MIN_HEAD_BYTES`; se o arquivo sumiu, removem a entrada do índice (MISS limpo);
+  - `get(touch=true)` só promove em memória, **sem gravar o `.meta`**.
+- **Escrita e evicção**:
+  - `put` atualiza o índice;
+  - `evictIfNeededLocked` percorre o início do mapa, sem `listFiles()`;
+  - `getStats`/`listCachedIds` leem só o índice.
+- **Ordem LRU entre sessões**: toques pendentes (`dirtyTouchIds`) são gravados no `.meta` fora do caminho do play, no `put`, no início do `prefetchHead` e no `invalidate()`.
+- **Pasta apagada pelo Android**: se `head_cache` não existir mais, `getStats`/`listCachedIds`/`put` zeram o índice (checagem O(1)).
+- **Riscos residuais conhecidos**:
+  - `.part` órfão só é limpo no boot;
+  - `evictedIds` da evicção no boot não são enviados ao JS (o `startServer` já devolve a lista atualizada).
