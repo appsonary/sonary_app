@@ -2797,12 +2797,16 @@ export default function App() {
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
     const isLocalTrack = isLocalDeviceTrackId(track.id);
     const offlineNow = isCurrentlyOffline();
+    // Só conta como "faixa com arquivo local" se a URI estiver preenchida: itens de playlist
+    // sempre trazem a chave `localUri` (null quando não baixados) e não podem cair no ramo offline.
+    const claimsLocalFile =
+      'localUri' in track && typeof track.localUri === 'string' && track.localUri.length > 0;
 
     // Janela crítica de início: adia syncs de fila / head-chunks / pre-warmer até o áudio começar
     startInFlightEpochRef.current = selectionEpoch;
     beginStartTimeline({ trackId: track.id, trackTitle: track.title, tapAt: tapStartedAt });
     const isOnlineStreamCandidate =
-      !isLocalTrack && !downloadedIds.has(track.id) && !('localUri' in track) && !offlineNow;
+      !isLocalTrack && !downloadedIds.has(track.id) && !claimsLocalFile && !offlineNow;
     if (isOnlineStreamCandidate) {
       beginPlaybackStartWindow(track.id);
     }
@@ -2813,7 +2817,7 @@ export default function App() {
     const isKnownOnlineGenjutsuHit =
       !isLocalTrack &&
       !downloadedIds.has(track.id) &&
-      !('localUri' in track) &&
+      !claimsLocalFile &&
       !offlineNow &&
       hasCachedHead(track.id);
 
@@ -2861,7 +2865,7 @@ export default function App() {
     const shouldEagerFetchStream =
       !isLocalTrack &&
       !downloadedIds.has(track.id) &&
-      !('localUri' in track) &&
+      !claimsLocalFile &&
       !offlineNow &&
       !isKnownOnlineGenjutsuHit;
     const eagerStreamPromise: Promise<EagerStreamOutcome> | null = shouldEagerFetchStream
@@ -3043,7 +3047,8 @@ export default function App() {
           );
           return;
         }
-        if ('localUri' in track) {
+        if (claimsLocalFile) {
+          // Arquivo baixado apagado por fora: limpa registro offline (nunca para faixas só de playlist)
           await deleteDownloadedTrack(track.id);
           await loadOfflineTracks();
           if (queueGenerationRef.current !== selectionEpoch) return;

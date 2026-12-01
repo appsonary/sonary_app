@@ -1032,6 +1032,92 @@ test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite a
   });
 });
 
+test('Playlist (faixa não baixada, localUri=null): HIT usa fast-path e nada apaga registro offline/download antes do play', async () => {
+  const nativeMock = createMockNativeProxy(['pl_hit_0001']);
+  NativeModules.SonaryStreamProxy = nativeMock;
+
+  const streamCalls = [];
+  api.getAudioStream = async (id) => {
+    streamCalls.push(id);
+    return {
+      videoId: id,
+      title: id === 'pl_hit_0001' ? 'Playlist Hit Song' : 'Playlist Miss Song',
+      artist: 'Travis Scott',
+      duration: 200,
+      thumbnailUrl: '',
+      streamUrl: `https://rr1---sn.googlevideo.com/videoplayback?id=${id}`,
+      mimeType: 'audio/mp4',
+      format: 'm4a',
+      bitrate: 128000,
+      contentLength: 3_200_000,
+    };
+  };
+
+  const pl = await createPlaylist('Trap Session');
+  await addTrackToPlaylist(pl.id, { id: 'pl_hit_0001', title: 'Playlist Hit Song', artist: 'Travis Scott', duration: 200 });
+  await addTrackToPlaylist(pl.id, { id: 'pl_miss_0002', title: 'Playlist Miss Song', artist: 'Travis Scott', duration: 200 });
+
+  const origDelete = FileSystem.deleteAsync;
+  const origGetInfo = FileSystem.getInfoAsync;
+  const deletedForTracks = [];
+  const infoForHit = [];
+  FileSystem.deleteAsync = async (uri, opts) => {
+    if (typeof uri === 'string' && /pl_(hit|miss)_000/.test(uri)) deletedForTracks.push(uri);
+    return origDelete(uri, opts);
+  };
+  FileSystem.getInfoAsync = async (uri) => {
+    if (typeof uri === 'string' && uri.includes('pl_hit_0001')) infoForHit.push(uri);
+    return origGetInfo(uri);
+  };
+
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(App));
+    });
+    const root = tree.root;
+    const tabBtn = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Playlists')
+    );
+    await actAsync(async () => {
+      tabBtn[0].props.onPress();
+    });
+    const card = root.findAll(
+      (n) => n.type === 'TouchableOpacity' && getAllText(n).includes('Trap Session')
+    );
+    await actAsync(async () => {
+      card[0].props.onPress();
+    });
+
+    // 1) HIT a partir da playlist: fast-path (sem FileSystem) e proxy 127.0.0.1
+    const playAll = findButtonByText(root, 'Tocar');
+    await actAsync(async () => {
+      await playAll.props.onPress();
+    });
+    assert.strictEqual(mockPlayer.queue[0]?.id, 'pl_hit_0001');
+    assert.ok(
+      String(mockPlayer.queue[0]?.url).startsWith('http://127.0.0.1:'),
+      `HIT de playlist deve tocar pelo proxy Genjutsu, recebeu ${mockPlayer.queue[0]?.url}`
+    );
+    assert.strictEqual(infoForHit.length, 0, 'HIT de playlist não deve consultar FileSystem antes do play');
+
+    // 2) Nenhuma faixa só-de-playlist pode ser tratada como "download apagado por fora"
+    assert.deepStrictEqual(
+      deletedForTracks,
+      [],
+      'Tocar faixa de playlist não baixada não pode chamar deleteDownloadedTrack'
+    );
+  } finally {
+    FileSystem.deleteAsync = origDelete;
+    FileSystem.getInfoAsync = origGetInfo;
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
+  }
+});
+
 test('Anti-Rate-Limit: HTTP 429 ativa circuit breaker imediato e cota por janela impede rajadas', async () => {
   const nativeMock = createMockNativeProxy();
   NativeModules.SonaryStreamProxy = nativeMock;
