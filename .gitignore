@@ -1,6 +1,7 @@
 node_modules/
 .expo/
-dist/
+/dist/
+!media-provider/dist/
 dist-release/
 npm-debug.*
 *.jks

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "sonary-ytm-provider",
+  "name": "Sonary Media Provider (Dev)",
+  "version": "1.0.25",
+  "description": "Extensão de busca, catálogo, rádio e extração de áudio para validação na branch dev.",
+  "repo": "https://github.com/appsonary/sonary_app",
+  "entry": "./bundle.js",
+  "sha256": "95fa19e70897fb41ac3c2f61bf29388f0fc2147cb18444904a5d32f327042e6a",
+  "allowedHosts": [
+    "www.youtube.com",
+    "music.youtube.com",
+    "*.googlevideo.com",
+    "invidious.projectsegfau.lt",
+    "invidious.f5.si",
+    "inv.nadeko.net"
+  ],
+  "syncRules": {
+    "mediaIdPattern": "^[a-zA-Z0-9_-]{11}$",
+    "directLinkHosts": [
+      "youtube.com",
+      "www.youtube.com",
+      "m.youtube.com",
+      "music.youtube.com",
+      "youtu.be",
+      "www.youtu.be"
+    ],
+    "letterboxThumbSubstrings": [
+      "hqdefault.jpg",
+      "sddefault.jpg"
+    ],
+    "fallbackArtworkTemplate": "https://i.ytimg.com/vi/{id}/hqdefault.jpg",
+    "stripArtistSuffixes": [
+      "- Topic",
+      "VEVO",
+      "(VEVO)",
+      "[Topic]"
+    ],
+    "syntheticArtistNames": [
+      "Release - Topic",
+      "Various Artists - Topic",
+      "Vários Artistas - Topic"
+    ],
+    "versionSuffixes": [
+      "a colors show",
+      "colors show",
+      "tiny desk",
+      "tiny desk concert",
+      "live lounge"
+    ]
+  }
+}
