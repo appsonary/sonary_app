@@ -16,6 +16,7 @@ import {
   Guitar,
   Headphones,
   Moon,
+  Puzzle,
   RefreshCw,
   Sun,
   User,
@@ -71,6 +72,8 @@ export interface SearchDiscoveryHomeProps {
   onDownloadTrack: (track: TrackSummary) => void;
   onPlayNext: (track: TrackSummary) => void;
   onAddToQueue: (track: TrackSummary) => void;
+  hasMediaProvider?: boolean;
+  onOpenMediaProvider?: () => void;
 }
 
 export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
@@ -97,6 +100,8 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
   onDownloadTrack,
   onPlayNext,
   onAddToQueue,
+  hasMediaProvider = true,
+  onOpenMediaProvider,
 }) => {
   const { width } = useWindowDimensions();
   const isDesktop = width >= 768;
@@ -110,6 +115,33 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
 
   return (
     <View style={styles.container} testID="search-discovery-home">
+      {!hasMediaProvider && typeof onOpenMediaProvider === 'function' ? (
+        <View style={styles.providerMissingCard} testID="search-no-provider-card">
+          <View style={styles.providerMissingHeader}>
+            <View style={styles.providerMissingIconWrap}>
+              <Puzzle color="#FFFFFF" size={18} />
+            </View>
+            <View style={styles.providerMissingTextCol}>
+              <Text style={styles.providerMissingTitle}>Conecte um provedor de mídia</Text>
+              <Text style={styles.providerMissingSubtitle}>
+                Suas músicas baixadas e arquivos locais já funcionam. Para buscar e ouvir online,
+                instale uma extensão de provedor.
+              </Text>
+            </View>
+          </View>
+          <TouchableOpacity
+            style={styles.providerMissingCta}
+            onPress={onOpenMediaProvider}
+            activeOpacity={0.8}
+            accessibilityRole="button"
+            accessibilityLabel="Instalar provedor de mídia"
+            testID="search-install-provider-btn"
+          >
+            <Text style={styles.providerMissingCtaText}>Instalar provedor</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {/* 1. Chips de gênero fixos (Descoberta Rápida) */}
       <View style={styles.exploreSection}>
         <Text style={styles.sectionEyebrow}>DESCOBERTA RÁPIDA</Text>
@@ -349,6 +381,55 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingTop: 12,
     paddingBottom: 24,
+  },
+  providerMissingCard: {
+    marginHorizontal: 16,
+    marginBottom: 18,
+    backgroundColor: '#151518',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    padding: 14,
+    gap: 12,
+  },
+  providerMissingHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+  },
+  providerMissingIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#232328',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  providerMissingTextCol: {
+    flex: 1,
+    gap: 4,
+  },
+  providerMissingTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  providerMissingSubtitle: {
+    color: '#AAAAAA',
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  providerMissingCta: {
+    alignSelf: 'flex-start',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 999,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+  },
+  providerMissingCtaText: {
+    color: '#030303',
+    fontSize: 13,
+    fontWeight: '700',
   },
   exploreSection: {
     paddingHorizontal: 16,

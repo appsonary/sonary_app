@@ -290,6 +290,26 @@ Module._load = function (request, parent, isMain) {
       withSpring: (val) => val,
     };
   }
+  if (request === 'react-native-webview') {
+    const MockWebView = React.forwardRef((props, ref) => {
+      React.useImperativeHandle(ref, () => ({
+        injectJavaScript: (code) => {
+          global.__sonaryWebViewMock?.onInjectJavaScript?.(code, props);
+        },
+        postMessage: (data) => {
+          global.__sonaryWebViewMock?.onPostMessage?.(data, props);
+        },
+        reload: () => {},
+      }));
+      return React.createElement('WebView', props, props.children);
+    });
+    MockWebView.displayName = 'WebView';
+    return {
+      __esModule: true,
+      default: MockWebView,
+      WebView: MockWebView,
+    };
+  }
   if (request === 'react-native-svg') {
     return new Proxy(
       {},
@@ -314,3 +334,26 @@ global.flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
 global.fetch = function blockedTestFetch(url) {
   return Promise.reject(new Error(`[test] Unmocked fetch blocked: ${String(url)}`));
 };
+
+// Harness somente para testes legados (o app real em services/providerBootstrap.ts NÃO importa media-provider)
+// Carrega providerBootstrap antes para que o bootstrap de teste não seja sobrescrito por setMediaProviderBootstrap(null)
+require('../services/providerBootstrap');
+const {
+  getMediaProviderHooks,
+  hasRegisteredMediaProvider,
+  registerMediaProvider,
+  setMediaProviderBootstrap,
+} = require('../services/mediaProvider');
+const { createDefaultMediaProvider } = require('../media-provider');
+const { setHttpNetworkSampleReporter } = require('../media-provider/infra/httpClient');
+const { reportNetworkSample } = require('../services/networkStatus');
+
+setHttpNetworkSampleReporter((sample) => {
+  reportNetworkSample(sample);
+});
+
+setMediaProviderBootstrap(() => {
+  if (!hasRegisteredMediaProvider()) {
+    registerMediaProvider(createDefaultMediaProvider(getMediaProviderHooks()));
+  }
+});

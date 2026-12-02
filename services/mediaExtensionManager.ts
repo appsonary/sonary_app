@@ -1,0 +1,927 @@
+/**
+ * Gerenciador de ciclo de vida, integridade (SHA-256) e firewall de rede
+ * para extensões de provedor de mídia executadas em WebView isolada.
+ */
+
+import * as FileSystem from 'expo-file-system';
+import { getAppSetting, setAppSetting } from './database';
+import { resetMediaProvider } from './mediaProvider';
+import { reportNetworkSample } from './networkStatus';
+import { sha256Hex } from './sha256';
+
+export const EXTENSION_SETTINGS_KEY = 'media_provider_extension_v1';
+export const DEV_PROVISIONAL_MANIFEST_URL =
+  'https://raw.githubusercontent.com/appsonary/sonary_app/dev/media-provider/dist/manifest.json';
+
+const EXTENSIONS_DIR = `${FileSystem.documentDirectory}extensions/active/`;
+const BUNDLE_FILE_URI = `${EXTENSIONS_DIR}bundle.js`;
+const BUNDLE_PART_URI = `${EXTENSIONS_DIR}bundle.js.part`;
+
+const MAX_MANIFEST_BYTES = 128 * 1024; // 128 KB
+const MAX_BUNDLE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_FETCH_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_ALLOWED_HOSTS = 50;
+const DEFAULT_EXTENSION_FETCH_TIMEOUT_MS = 10_000;
+
+const ALLOWED_GITHUB_ORIGIN_HOSTS = new Set([
+  'github.com',
+  'raw.githubusercontent.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{3,64}$/;
+const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/i;
+const GITHUB_REPO_URL_REGEX = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/i;
+const SAFE_HOST_PATTERN_REGEX = /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+export interface ExtensionSyncRules {
+  mediaIdPattern?: string;
+  directLinkHosts?: string[];
+  letterboxThumbSubstrings?: string[];
+  fallbackArtworkTemplate?: string;
+  stripArtistSuffixes?: string[];
+  syntheticArtistNames?: string[];
+  versionSuffixes?: string[];
+}
+
+export interface ExtensionManifest {
+  schemaVersion: 1;
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  repo: string;
+  entry: string;
+  sha256: string;
+  allowedHosts: string[];
+  syncRules?: ExtensionSyncRules;
+}
+
+export interface PendingExtensionReview {
+  manifestUrl: string;
+  bundleUrl: string;
+  manifest: ExtensionManifest;
+  isUpdate: boolean;
+  isReplacement: boolean;
+  previousVersion?: string;
+}
+
+export interface InstalledExtensionRecord {
+  manifestUrl: string;
+  bundleUrl: string;
+  bundleUri: string;
+  manifest: ExtensionManifest;
+  enabled: boolean;
+  installedAt: number;
+  updatedAt: number;
+}
+
+export type ExtensionRuntimeStatus =
+  | 'not_installed'
+  | 'disabled'
+  | 'loading'
+  | 'active'
+  | 'error';
+
+export interface ExtensionManagerSnapshot {
+  status: ExtensionRuntimeStatus;
+  installed: InstalledExtensionRecord | null;
+  bundleCode: string | null;
+  error: string | null;
+  hydrated: boolean;
+}
+
+export interface ExtensionFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface ExtensionFetchResponsePayload {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  url: string;
+  headers: Record<string, string>;
+  bodyText: string;
+}
+
+type ExtensionSnapshotListener = (snapshot: ExtensionManagerSnapshot) => void;
+
+let currentState: ExtensionManagerSnapshot = {
+  status: 'not_installed',
+  installed: null,
+  bundleCode: null,
+  error: null,
+  hydrated: false,
+};
+
+const listeners = new Set<ExtensionSnapshotListener>();
+
+function emitSnapshot(): void {
+  const snap = getExtensionManagerSnapshot();
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(snap);
+    } catch {
+      // Isola falhas de assinantes
+    }
+  }
+}
+
+export function getExtensionManagerSnapshot(): ExtensionManagerSnapshot {
+  return {
+    ...currentState,
+    installed: currentState.installed
+      ? {
+          ...currentState.installed,
+          manifest: {
+            ...currentState.installed.manifest,
+            allowedHosts: [...currentState.installed.manifest.allowedHosts],
+          },
+        }
+      : null,
+  };
+}
+
+export function subscribeExtensionManager(
+  listener: ExtensionSnapshotListener
+): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function resetExtensionManagerForTest(): void {
+  currentState = {
+    status: 'not_installed',
+    installed: null,
+    bundleCode: null,
+    error: null,
+    hydrated: false,
+  };
+  emitSnapshot();
+}
+
+/**
+ * Detecta endereços locais, loopback, link-local ou redes privadas (anti-SSRF).
+ * Protege o micro-proxy local Genjutsu (127.0.0.1) e dispositivos da LAN do usuário.
+ */
+export function isPrivateOrLocalHost(rawHostname: string): boolean {
+  const host = (rawHostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1'
+  ) {
+    return true;
+  }
+
+  // IPv6 local/privado (fc00::/7, fe80::/10, ::ffff:127.x / 10.x / 192.168.x)
+  if (host.includes(':')) {
+    if (
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('::ffff:')
+    ) {
+      return true;
+    }
+    return true; // Bloqueia IPv6 literal em geral para evitar bypass de allowlist por domínio
+  }
+
+  // IPv4 literal ou notação numérica inteira/hex
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return true; // Bloqueia qualquer IPv4 literal: extensões devem declarar domínios públicos
+  }
+
+  return false;
+}
+
+/**
+ * Valida se `hostname` corresponde a um domínio público permitido em `allowedHosts`.
+ */
+export function isHostAllowedByAllowlist(
+  hostname: string,
+  allowedHosts: readonly string[]
+): boolean {
+  const normalized = (hostname || '').trim().toLowerCase();
+  if (!normalized || isPrivateOrLocalHost(normalized)) {
+    return false;
+  }
+
+  for (const rawPattern of allowedHosts) {
+    const pattern = (rawPattern || '').trim().toLowerCase();
+    if (!pattern) continue;
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(2);
+      if (
+        suffix.includes('.') &&
+        normalized.endsWith(`.${suffix}`) &&
+        normalized.length > suffix.length + 1
+      ) {
+        return true;
+      }
+    } else if (normalized === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Valida e normaliza uma URL pública do GitHub para o `manifest.json` da extensão.
+ */
+export function normalizeGitHubManifestUrl(rawInput: string): string {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) {
+    throw new Error('Informe a URL do repositório ou manifest.json no GitHub.');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('URL inválida. Informe um link completo começando com https://');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Apenas conexões HTTPS são permitidas para instalar extensões.');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_GITHUB_ORIGIN_HOSTS.has(host)) {
+    throw new Error('Por segurança, apenas extensões hospedadas no GitHub (github.com) são aceitas.');
+  }
+
+  if (host === 'raw.githubusercontent.com') {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length < 4) {
+      throw new Error('URL raw do GitHub incompleta. Informe o caminho até o manifest.json.');
+    }
+    if (!parsed.pathname.endsWith('.json')) {
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/manifest.json`;
+    }
+    return parsed.toString();
+  }
+
+  if (host === 'github.com') {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length < 2) {
+      throw new Error('Informe um repositório válido: https://github.com/usuario/repositorio');
+    }
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, '');
+
+    // https://github.com/owner/repo/blob/<ref>/.../manifest.json -> raw.githubusercontent.com
+    if (parts[2] === 'blob' && parts.length >= 5) {
+      const rest = parts.slice(3).join('/');
+      return `https://raw.githubusercontent.com/${owner}/${repo}/${rest}`;
+    }
+
+    // https://github.com/owner/repo/tree/<ref>/... -> raw.githubusercontent.com/.../manifest.json
+    if (parts[2] === 'tree' && parts.length >= 4) {
+      const rest = parts.slice(3).join('/').replace(/\/+$/, '');
+      return `https://raw.githubusercontent.com/${owner}/${repo}/${rest}/manifest.json`;
+    }
+
+    // https://github.com/owner/repo/releases/...
+    if (parts[2] === 'releases') {
+      if (parsed.pathname.endsWith('.json')) {
+        return parsed.toString();
+      }
+      return `https://github.com/${owner}/${repo}/releases/latest/download/manifest.json`;
+    }
+
+    // URL curta do repositório -> busca manifest.json na última Release
+    if (parts.length === 2) {
+      return `https://github.com/${owner}/${repo}/releases/latest/download/manifest.json`;
+    }
+  }
+
+  if (!parsed.pathname.endsWith('.json')) {
+    throw new Error('A URL precisa apontar para um repositório GitHub ou arquivo manifest.json.');
+  }
+  return parsed.toString();
+}
+
+function resolveGitHubEntryUrl(manifestUrl: string, entry: string): string {
+  const trimmed = (entry || '').trim();
+  if (!trimmed) {
+    throw new Error('Manifesto inválido: campo "entry" ausente.');
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, manifestUrl);
+  } catch {
+    throw new Error('Manifesto inválido: URL de "entry" malformada.');
+  }
+  if (resolved.protocol !== 'https:') {
+    throw new Error('Manifesto inválido: "entry" deve usar HTTPS.');
+  }
+  if (!ALLOWED_GITHUB_ORIGIN_HOSTS.has(resolved.hostname.toLowerCase())) {
+    throw new Error('Por segurança, o bundle.js ("entry") também precisa estar hospedado no GitHub.');
+  }
+  return resolved.toString();
+}
+
+function sanitizeStringArray(value: unknown, maxItems: number, maxLen: number): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > maxLen) continue;
+    result.push(trimmed);
+    if (result.length >= maxItems) break;
+  }
+  return result;
+}
+
+export function validateExtensionManifest(raw: unknown): ExtensionManifest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Manifesto da extensão inválido (esperado objeto JSON).');
+  }
+  const obj = raw as Record<string, unknown>;
+
+  if (obj.schemaVersion !== 1) {
+    throw new Error(`Versão de manifesto não suportada (schemaVersion: ${String(obj.schemaVersion)}).`);
+  }
+
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  if (!SAFE_ID_REGEX.test(id)) {
+    throw new Error('Manifesto inválido: "id" deve conter 3–64 caracteres alfanuméricos, "-" ou "_".');
+  }
+
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (!name || name.length > 80) {
+    throw new Error('Manifesto inválido: "name" é obrigatório (máx. 80 caracteres).');
+  }
+
+  const version = typeof obj.version === 'string' ? obj.version.trim() : '';
+  if (!version || version.length > 32) {
+    throw new Error('Manifesto inválido: "version" é obrigatório.');
+  }
+
+  const repo = typeof obj.repo === 'string' ? obj.repo.trim() : '';
+  if (!GITHUB_REPO_URL_REGEX.test(repo)) {
+    throw new Error('Manifesto inválido: "repo" deve apontar para https://github.com/usuario/repositorio.');
+  }
+
+  const entry = typeof obj.entry === 'string' ? obj.entry.trim() : '';
+  if (!entry || entry.length > 512) {
+    throw new Error('Manifesto inválido: "entry" é obrigatório.');
+  }
+
+  const sha256 = typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : '';
+  if (!SHA256_HEX_REGEX.test(sha256)) {
+    throw new Error('Manifesto inválido: "sha256" deve ser um hash SHA-256 hexadecimal de 64 caracteres.');
+  }
+
+  if (!Array.isArray(obj.allowedHosts) || obj.allowedHosts.length === 0) {
+    throw new Error('Manifesto inválido: "allowedHosts" deve listar ao menos 1 domínio público.');
+  }
+  if (obj.allowedHosts.length > MAX_ALLOWED_HOSTS) {
+    throw new Error(`Manifesto inválido: limite máximo de ${MAX_ALLOWED_HOSTS} domínios em allowedHosts.`);
+  }
+
+  const allowedHosts: string[] = [];
+  const seenHosts = new Set<string>();
+  for (const h of obj.allowedHosts) {
+    if (typeof h !== 'string') {
+      throw new Error('Manifesto inválido: cada item de allowedHosts deve ser texto.');
+    }
+    const normalized = h.trim().toLowerCase();
+    const hostToCheck = normalized.startsWith('*.') ? normalized.slice(2) : normalized;
+    if (!SAFE_HOST_PATTERN_REGEX.test(normalized) || isPrivateOrLocalHost(hostToCheck)) {
+      throw new Error(`Domínio não permitido em allowedHosts: "${h}".`);
+    }
+    if (!seenHosts.has(normalized)) {
+      seenHosts.add(normalized);
+      allowedHosts.push(normalized);
+    }
+  }
+
+  let syncRules: ExtensionSyncRules | undefined;
+  if (obj.syncRules && typeof obj.syncRules === 'object' && !Array.isArray(obj.syncRules)) {
+    const sr = obj.syncRules as Record<string, unknown>;
+    const fallbackTemplate =
+      typeof sr.fallbackArtworkTemplate === 'string' &&
+      sr.fallbackArtworkTemplate.startsWith('https://') &&
+      sr.fallbackArtworkTemplate.includes('{id}')
+        ? sr.fallbackArtworkTemplate.trim()
+        : undefined;
+    syncRules = {
+      mediaIdPattern:
+        typeof sr.mediaIdPattern === 'string' && sr.mediaIdPattern.length <= 64
+          ? sr.mediaIdPattern.trim()
+          : undefined,
+      directLinkHosts: sanitizeStringArray(sr.directLinkHosts, 20, 80),
+      letterboxThumbSubstrings: sanitizeStringArray(sr.letterboxThumbSubstrings, 15, 64),
+      fallbackArtworkTemplate: fallbackTemplate,
+      stripArtistSuffixes: sanitizeStringArray(sr.stripArtistSuffixes, 20, 40),
+      syntheticArtistNames: sanitizeStringArray(sr.syntheticArtistNames, 20, 60),
+      versionSuffixes: sanitizeStringArray(sr.versionSuffixes, 20, 60),
+    };
+  }
+
+  return {
+    schemaVersion: 1,
+    id,
+    name,
+    version,
+    description:
+      typeof obj.description === 'string' ? obj.description.trim().slice(0, 240) : undefined,
+    repo,
+    entry,
+    sha256,
+    allowedHosts,
+    syncRules,
+  };
+}
+
+async function fetchTextWithLimit(
+  url: string,
+  maxBytes: number,
+  timeoutMs: number = 12_000
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  (timer as { unref?: () => void }).unref?.();
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      credentials: 'omit',
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'User-Agent': 'SonaryExtensionManager/1.0',
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Falha ao baixar arquivo do GitHub (HTTP ${response.status}).`);
+    }
+    const text = await response.text();
+    if (text.length > maxBytes) {
+      throw new Error(`Arquivo excede o limite máximo de segurança (${Math.round(maxBytes / 1024)} KB).`);
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Passo 1 da instalação: baixa e valida `manifest.json` no GitHub para revisão do usuário.
+ */
+export async function inspectExtensionFromUrl(inputUrl: string): Promise<PendingExtensionReview> {
+  const manifestUrl = normalizeGitHubManifestUrl(inputUrl);
+  const rawText = await fetchTextWithLimit(manifestUrl, MAX_MANIFEST_BYTES);
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new Error('O arquivo manifest.json retornado pelo GitHub não é um JSON válido.');
+  }
+
+  const manifest = validateExtensionManifest(parsedJson);
+  const bundleUrl = resolveGitHubEntryUrl(manifestUrl, manifest.entry);
+
+  const prev = currentState.installed;
+  const isUpdate = Boolean(prev && prev.manifest.id === manifest.id);
+  const isReplacement = Boolean(prev && prev.manifest.id !== manifest.id);
+
+  return {
+    manifestUrl,
+    bundleUrl,
+    manifest,
+    isUpdate,
+    isReplacement,
+    previousVersion: prev?.manifest.version,
+  };
+}
+
+async function ensureExtensionsDir(): Promise<void> {
+  const info = await FileSystem.getInfoAsync(EXTENSIONS_DIR);
+  if (!info.exists) {
+    await FileSystem.makeDirectoryAsync(EXTENSIONS_DIR, { intermediates: true });
+  }
+}
+
+/**
+ * Passo 2 da instalação: baixa `bundle.js`, valida SHA-256 contra `manifest.sha256`,
+ * grava atomicamente em armazenamento privado e ativa o runtime.
+ */
+export async function installReviewedExtension(
+  review: PendingExtensionReview
+): Promise<InstalledExtensionRecord> {
+  const bundleCode = await fetchTextWithLimit(review.bundleUrl, MAX_BUNDLE_BYTES, 15_000);
+  if (!bundleCode.trim()) {
+    throw new Error('O bundle.js da extensão está vazio.');
+  }
+
+  const actualSha256 = sha256Hex(bundleCode);
+  if (actualSha256 !== review.manifest.sha256.toLowerCase()) {
+    throw new Error(
+      `Falha de integridade SHA-256: esperado ${review.manifest.sha256.slice(0, 12)}…, obtido ${actualSha256.slice(0, 12)}…. Instalação cancelada.`
+    );
+  }
+
+  await ensureExtensionsDir();
+  await FileSystem.deleteAsync(BUNDLE_PART_URI, { idempotent: true });
+  await FileSystem.writeAsStringAsync(BUNDLE_PART_URI, bundleCode, {
+    encoding: FileSystem.EncodingType.UTF8,
+  });
+  await FileSystem.deleteAsync(BUNDLE_FILE_URI, { idempotent: true });
+  await FileSystem.moveAsync({ from: BUNDLE_PART_URI, to: BUNDLE_FILE_URI });
+
+  const now = Date.now();
+  const record: InstalledExtensionRecord = {
+    manifestUrl: review.manifestUrl,
+    bundleUrl: review.bundleUrl,
+    bundleUri: BUNDLE_FILE_URI,
+    manifest: review.manifest,
+    enabled: true,
+    installedAt: currentState.installed?.manifest.id === review.manifest.id
+      ? currentState.installed.installedAt
+      : now,
+    updatedAt: now,
+  };
+
+  await setAppSetting(EXTENSION_SETTINGS_KEY, JSON.stringify(record));
+
+  resetMediaProvider();
+  currentState = {
+    status: 'loading',
+    installed: record,
+    bundleCode,
+    error: null,
+    hydrated: true,
+  };
+  emitSnapshot();
+  return record;
+}
+
+/**
+ * Carrega e revalida a extensão instalada (verificação SHA-256 em todo boot).
+ */
+export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnapshot> {
+  try {
+    const rawSetting = await getAppSetting(EXTENSION_SETTINGS_KEY);
+    if (!rawSetting) {
+      currentState = {
+        status: 'not_installed',
+        installed: null,
+        bundleCode: null,
+        error: null,
+        hydrated: true,
+      };
+      emitSnapshot();
+      return getExtensionManagerSnapshot();
+    }
+
+    const record = JSON.parse(rawSetting) as InstalledExtensionRecord;
+    validateExtensionManifest(record.manifest);
+
+    if (!record.enabled) {
+      resetMediaProvider();
+      currentState = {
+        status: 'disabled',
+        installed: record,
+        bundleCode: null,
+        error: null,
+        hydrated: true,
+      };
+      emitSnapshot();
+      return getExtensionManagerSnapshot();
+    }
+
+    const fileInfo = await FileSystem.getInfoAsync(record.bundleUri || BUNDLE_FILE_URI);
+    if (!fileInfo.exists) {
+      resetMediaProvider();
+      currentState = {
+        status: 'error',
+        installed: record,
+        bundleCode: null,
+        error: 'Arquivo da extensão não encontrado no dispositivo. Reinstale a extensão.',
+        hydrated: true,
+      };
+      emitSnapshot();
+      return getExtensionManagerSnapshot();
+    }
+
+    const bundleCode = await FileSystem.readAsStringAsync(record.bundleUri || BUNDLE_FILE_URI, {
+      encoding: FileSystem.EncodingType.UTF8,
+    });
+    const actualSha256 = sha256Hex(bundleCode);
+    if (actualSha256 !== record.manifest.sha256.toLowerCase()) {
+      resetMediaProvider();
+      currentState = {
+        status: 'error',
+        installed: record,
+        bundleCode: null,
+        error:
+          'Verificação SHA-256 falhou no carregamento local. A extensão foi bloqueada por segurança.',
+        hydrated: true,
+      };
+      emitSnapshot();
+      return getExtensionManagerSnapshot();
+    }
+
+    currentState = {
+      status: 'loading',
+      installed: record,
+      bundleCode,
+      error: null,
+      hydrated: true,
+    };
+    emitSnapshot();
+    return getExtensionManagerSnapshot();
+  } catch (err) {
+    resetMediaProvider();
+    currentState = {
+      status: 'error',
+      installed: currentState.installed,
+      bundleCode: null,
+      error: err instanceof Error ? err.message : 'Erro ao carregar extensão instalada.',
+      hydrated: true,
+    };
+    emitSnapshot();
+    return getExtensionManagerSnapshot();
+  }
+}
+
+export async function setExtensionEnabled(enabled: boolean): Promise<ExtensionManagerSnapshot> {
+  if (!currentState.installed) {
+    return getExtensionManagerSnapshot();
+  }
+  const updated: InstalledExtensionRecord = {
+    ...currentState.installed,
+    enabled,
+    updatedAt: Date.now(),
+  };
+  await setAppSetting(EXTENSION_SETTINGS_KEY, JSON.stringify(updated));
+
+  if (!enabled) {
+    resetMediaProvider();
+    currentState = {
+      status: 'disabled',
+      installed: updated,
+      bundleCode: null,
+      error: null,
+      hydrated: true,
+    };
+    emitSnapshot();
+    return getExtensionManagerSnapshot();
+  }
+
+  return hydrateInstalledExtension();
+}
+
+export async function checkForExtensionUpdate(): Promise<{
+  hasUpdate: boolean;
+  review: PendingExtensionReview;
+}> {
+  if (!currentState.installed) {
+    throw new Error('Nenhuma extensão instalada para verificar atualização.');
+  }
+  const review = await inspectExtensionFromUrl(currentState.installed.manifestUrl);
+  const hasUpdate =
+    review.manifest.sha256.toLowerCase() !==
+      currentState.installed.manifest.sha256.toLowerCase() ||
+    review.manifest.version !== currentState.installed.manifest.version;
+  return { hasUpdate, review };
+}
+
+export async function uninstallExtension(): Promise<void> {
+  resetMediaProvider();
+  await FileSystem.deleteAsync(BUNDLE_FILE_URI, { idempotent: true }).catch(() => {});
+  await FileSystem.deleteAsync(BUNDLE_PART_URI, { idempotent: true }).catch(() => {});
+  await setAppSetting(EXTENSION_SETTINGS_KEY, '');
+  currentState = {
+    status: 'not_installed',
+    installed: null,
+    bundleCode: null,
+    error: null,
+    hydrated: true,
+  };
+  emitSnapshot();
+}
+
+export function reportExtensionRuntimeReady(): void {
+  if (!currentState.installed || !currentState.installed.enabled) return;
+  currentState = {
+    ...currentState,
+    status: 'active',
+    error: null,
+  };
+  emitSnapshot();
+}
+
+export function reportExtensionRuntimeError(message: string): void {
+  resetMediaProvider();
+  currentState = {
+    ...currentState,
+    status: 'error',
+    error: message || 'Erro inesperado no runtime isolado da extensão.',
+  };
+  emitSnapshot();
+}
+
+/**
+ * Firewall HTTP controlado pelo host para todas as requisições vindas da WebView.
+ */
+export async function executeExtensionFetch(
+  url: string,
+  init: ExtensionFetchInit = {},
+  timeoutMs: number = DEFAULT_EXTENSION_FETCH_TIMEOUT_MS,
+  allowedHostsOverride?: readonly string[]
+): Promise<ExtensionFetchResponsePayload> {
+  const allowedHosts =
+    allowedHostsOverride ?? currentState.installed?.manifest.allowedHosts ?? [];
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Requisição bloqueada: URL inválida (${url}).`);
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Requisição bloqueada: protocolo não permitido (${parsed.protocol}).`);
+  }
+
+  if (!isHostAllowedByAllowlist(parsed.hostname, allowedHosts)) {
+    throw new Error(
+      `Requisição bloqueada pelo firewall da extensão: domínio "${parsed.hostname}" não declarado em allowedHosts.`
+    );
+  }
+
+  const effectiveTimeout = Math.max(1000, Math.min(30_000, Number(timeoutMs) || DEFAULT_EXTENSION_FETCH_TIMEOUT_MS));
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeout);
+  (timer as { unref?: () => void }).unref?.();
+
+  const startedAt = Date.now();
+  try {
+    const response = await fetch(parsed.toString(), {
+      method: init.method || 'GET',
+      headers: init.headers,
+      body: init.body,
+      credentials: 'omit',
+      signal: controller.signal,
+    });
+    const bodyText = await response.text();
+    if (bodyText.length > MAX_FETCH_RESPONSE_BYTES) {
+      throw new Error('Resposta excedeu o limite máximo permitido pela sandbox.');
+    }
+
+    reportNetworkSample({
+      durationMs: Date.now() - startedAt,
+      timedOut: false,
+      networkError: false,
+    });
+
+    const headersRecord: Record<string, string> = {};
+    if (response.headers && typeof response.headers.forEach === 'function') {
+      response.headers.forEach((value: string, key: string) => {
+        headersRecord[key.toLowerCase()] = value;
+      });
+    }
+
+    return {
+      ok: response.ok,
+      status: response.status,
+      statusText: response.statusText || '',
+      url: response.url || parsed.toString(),
+      headers: headersRecord,
+      bodyText,
+    };
+  } catch (err) {
+    const isAbort = timedOut || (err instanceof Error && err.name === 'AbortError');
+    reportNetworkSample({
+      durationMs: Date.now() - startedAt,
+      timedOut: isAbort,
+      networkError: !isAbort,
+    });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Avaliador síncrono declarativo e seguro (0 ms, sem eval/ReDoS) baseado em `manifest.syncRules`.
+ */
+export function createDeclarativeSyncHelpers(rules?: ExtensionSyncRules) {
+  const directHosts = new Set((rules?.directLinkHosts || []).map((h) => h.toLowerCase()));
+  const letterboxSubstrings = (rules?.letterboxThumbSubstrings || []).map((s) => s.toLowerCase());
+  const stripSuffixes = (rules?.stripArtistSuffixes || []).map((s) => s.trim()).filter(Boolean);
+  const syntheticNames = new Set(
+    (rules?.syntheticArtistNames || []).map((s) => s.trim().toLowerCase())
+  );
+  const versionSuffixes = new Set(
+    (rules?.versionSuffixes || []).map((s) => s.trim().toLowerCase())
+  );
+  const fallbackTemplate = rules?.fallbackArtworkTemplate || null;
+  const mediaIdRegex = /^[a-zA-Z0-9_-]{11}$/;
+
+  const extractDirectMediaId = (input: string): string | null => {
+    const trimmed = (input || '').trim();
+    if (!trimmed || /\s/.test(trimmed) || directHosts.size === 0) return null;
+
+    let candidateUrl = trimmed;
+    if (!/^https?:\/\//i.test(candidateUrl)) {
+      const lower = candidateUrl.toLowerCase();
+      const matchesBareHost = Array.from(directHosts).some((h) => lower.startsWith(`${h}/`));
+      if (!matchesBareHost) return null;
+      candidateUrl = `https://${candidateUrl}`;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(candidateUrl);
+    } catch {
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (!directHosts.has(host)) return null;
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    let id: string | null = null;
+    if (host === 'youtu.be' || host === 'www.youtu.be') {
+      id = segments[0] || null;
+    } else if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
+      id = parsed.searchParams.get('v');
+    } else if (
+      segments.length >= 2 &&
+      (segments[0] === 'shorts' || segments[0] === 'embed' || segments[0] === 'live')
+    ) {
+      id = segments[1];
+    }
+
+    return id && mediaIdRegex.test(id) ? id : null;
+  };
+
+  const hasLetterboxArtwork = (uri?: string | null): boolean => {
+    if (!uri || letterboxSubstrings.length === 0) return false;
+    const lower = uri.toLowerCase();
+    return letterboxSubstrings.some((sub) => lower.includes(sub));
+  };
+
+  const resolveFallbackArtworkUrl = (mediaId: string): string | null => {
+    if (!fallbackTemplate || !mediaId || mediaId.startsWith('local_')) return null;
+    if (!mediaIdRegex.test(mediaId)) return null;
+    return fallbackTemplate.replace('{id}', mediaId);
+  };
+
+  const normalizeArtistLabel = (rawArtist?: string | null): string => {
+    let value = (rawArtist || '').trim();
+    if (!value) return '';
+    if (syntheticNames.has(value.toLowerCase())) return '';
+    for (const suffix of stripSuffixes) {
+      if (value.toLowerCase().endsWith(suffix.toLowerCase())) {
+        value = value.slice(0, value.length - suffix.length).trim();
+      }
+    }
+    return value;
+  };
+
+  const isProviderVersionSuffix = (suffix: string): boolean => {
+    const trimmed = (suffix || '').trim().toLowerCase();
+    return Boolean(trimmed && versionSuffixes.has(trimmed));
+  };
+
+  return {
+    extractDirectMediaId,
+    hasLetterboxArtwork,
+    resolveFallbackArtworkUrl,
+    normalizeArtistLabel,
+    isProviderVersionSuffix,
+  };
+}

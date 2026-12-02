@@ -22,9 +22,11 @@ import {
   Code2,
   HardDriveDownload,
   Heart,
+  Puzzle,
   RefreshCw,
   Settings,
 } from 'lucide-react-native';
+import type { ExtensionRuntimeStatus } from '../services/mediaExtensionManager';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import type {
   InstalledAppVersion,
@@ -66,6 +68,8 @@ export interface SideDrawerMenuProps {
   onOpenStats: () => void;
   onOpenUpdates: () => void;
   onOpenBackup?: () => void;
+  onOpenMediaProvider?: () => void;
+  mediaProviderStatus?: ExtensionRuntimeStatus;
   onOpenSettings: () => void;
   onOpenDevMenu?: () => void;
   onOpenSupport: () => void;
@@ -85,6 +89,8 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   onOpenStats,
   onOpenUpdates,
   onOpenBackup,
+  onOpenMediaProvider,
+  mediaProviderStatus,
   onOpenSettings,
   onOpenDevMenu,
   onOpenSupport,
@@ -313,6 +319,34 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
       icon: <BarChart2 color="#D4D4D8" size={20} strokeWidth={1.6} />,
       onPress: () => dismissDrawer(onOpenStats),
     },
+    ...(typeof onOpenMediaProvider === 'function'
+      ? [
+          {
+            id: 'media-provider',
+            label: 'Provedor de mídia',
+            icon: <Puzzle color="#D4D4D8" size={20} strokeWidth={1.6} />,
+            onPress: () => dismissDrawer(onOpenMediaProvider),
+            rightAccessory:
+              mediaProviderStatus === 'active' ? (
+                <View style={styles.providerActivePill} testID="drawer-provider-active-pill">
+                  <Text style={styles.providerActivePillText}>Ativo</Text>
+                </View>
+              ) : mediaProviderStatus === 'disabled' ? (
+                <Text style={styles.emptyStatusText} testID="drawer-provider-disabled-pill">
+                  Pausado
+                </Text>
+              ) : mediaProviderStatus === 'error' ? (
+                <Text style={styles.providerErrorText} testID="drawer-provider-error-pill">
+                  Erro
+                </Text>
+              ) : (
+                <Text style={styles.emptyStatusText} testID="drawer-provider-empty-pill">
+                  Não instalado
+                </Text>
+              ),
+          },
+        ]
+      : []),
     ...(typeof onOpenBackup === 'function'
       ? [
           {
@@ -673,6 +707,22 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '400',
     color: '#71717A',
+  },
+  providerActivePill: {
+    backgroundColor: 'rgba(43, 166, 64, 0.18)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  providerActivePillText: {
+    fontSize: 11,
+    color: '#4ADE80',
+    fontWeight: '600',
+  },
+  providerErrorText: {
+    fontSize: 12,
+    color: '#FF4E45',
+    fontWeight: '600',
   },
   sectionDivider: {
     height: 1,

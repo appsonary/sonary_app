@@ -12,9 +12,12 @@ import {
   normalizeArtistLabel,
   isProviderVersionSuffix,
   reconcileStreamMetadata,
+  reconcileStreamMetadataAsync,
+  extractDirectMediaIdSafe,
   registerMediaProvider,
   resetMediaProvider,
   hasRegisteredMediaProvider,
+  subscribeMediaProviderState,
   MediaProvider,
   ReconciledStreamMetadata,
   TrackArtistCredit,
@@ -29,6 +32,7 @@ import {
   AlbumDetail,
   ArtistProfile,
   MediaProviderUnavailableError,
+  NoMediaProviderInstalledError,
   InvalidMediaResponseError,
   AllInstancesFailedError,
   InvalidApiResponseError,
@@ -78,13 +82,16 @@ export {
   registerMediaProvider,
   resetMediaProvider,
   hasRegisteredMediaProvider,
+  subscribeMediaProviderState,
   getMediaProvider,
   hasLetterboxArtwork,
   resolveFallbackArtworkUrl,
   normalizeArtistLabel,
   isProviderVersionSuffix,
   reconcileStreamMetadata,
+  reconcileStreamMetadataAsync,
   MediaProviderUnavailableError,
+  NoMediaProviderInstalledError,
   InvalidMediaResponseError,
   AllInstancesFailedError,
   InvalidApiResponseError,
@@ -136,7 +143,7 @@ declare const module: {
 } | undefined;
 
 export function extractDirectMediaId(input: string): string | null {
-  return getMediaProvider().extractDirectMediaId(input);
+  return extractDirectMediaIdSafe(input);
 }
 
 export async function searchTracksPage(

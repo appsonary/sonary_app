@@ -1,27 +1,16 @@
 /**
- * Ponto único de composição/registro do provedor de mídia padrão.
- * Ao extrair o provedor para uma dependência externa no package.json,
- * basta atualizar o import abaixo.
+ * Ponto único de composição do provedor de mídia no core do Sonary.
+ *
+ * O core do app NÃO importa nem embute nenhum provedor de terceiros (`media-provider/`).
+ * Provedores são instalados explicitamente pelo usuário como extensões isoladas via
+ * `services/mediaExtensionManager.ts` + `components/MediaProviderWebViewHost.tsx`.
  */
 
-import {
-  getMediaProviderHooks,
-  hasRegisteredMediaProvider,
-  registerMediaProvider,
-  setMediaProviderBootstrap,
-} from './mediaProvider';
-import { createDefaultMediaProvider } from '../media-provider';
-import { setHttpNetworkSampleReporter } from '../media-provider/infra/httpClient';
-import { reportNetworkSample } from './networkStatus';
+import { setMediaProviderBootstrap } from './mediaProvider';
 
-setHttpNetworkSampleReporter((sample) => {
-  reportNetworkSample(sample);
-});
+// Nenhum provedor embutido é registrado automaticamente no boot do app.
+setMediaProviderBootstrap(null);
 
 export function ensureDefaultMediaProviderRegistered(): void {
-  if (!hasRegisteredMediaProvider()) {
-    registerMediaProvider(createDefaultMediaProvider(getMediaProviderHooks()));
-  }
+  // No-op proposital: desacoplamento total do media-provider no core do app.
 }
-
-setMediaProviderBootstrap(ensureDefaultMediaProviderRegistered);

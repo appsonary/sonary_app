@@ -16,6 +16,7 @@ const { resetDevModeForTest } = require('../../services/devMode');
 const { resetPlayerButtonStyleForTest } = require('../../services/playerButtonStyle');
 const { resetQueueMirrorForTest } = require('../../services/player');
 const { resetPlaybackTimelineForTest } = require('../../services/playbackTimeline');
+const { resetExtensionManagerForTest } = require('../../services/mediaExtensionManager');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -179,6 +180,7 @@ function resetAllMocks() {
   resetPlayerButtonStyleForTest();
   resetQueueMirrorForTest();
   resetPlaybackTimelineForTest();
+  resetExtensionManagerForTest();
 }
 
 module.exports = {

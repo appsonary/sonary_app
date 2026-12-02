@@ -138,6 +138,25 @@ export class MediaProviderUnavailableError extends Error {
   }
 }
 
+export class NoMediaProviderInstalledError extends Error {
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (!instance || typeof instance !== 'object') return false;
+    const candidate = instance as { name?: string };
+    return (
+      Object.prototype.isPrototypeOf.call(NoMediaProviderInstalledError.prototype, instance) ||
+      candidate.name === 'NoMediaProviderInstalledError'
+    );
+  }
+
+  constructor(
+    message: string = 'Nenhum provedor de mídia instalado. Instale uma extensão no menu "Provedor de mídia" para buscar e reproduzir músicas online.'
+  ) {
+    super(message);
+    this.name = 'NoMediaProviderInstalledError';
+    Object.setPrototypeOf(this, NoMediaProviderInstalledError.prototype);
+  }
+}
+
 export class InvalidMediaResponseError extends Error {
   static [Symbol.hasInstance](instance: unknown): boolean {
     if (!instance || typeof instance !== 'object') return false;
@@ -180,6 +199,10 @@ export interface MediaProvider {
     track: { title?: string | null; artist?: string | null },
     stream: Pick<AudioStreamResult, 'title' | 'artist' | 'rawAuthor' | 'isOfficialArtTrack'>
   ): ReconciledStreamMetadata;
+  reconcileStreamMetadataAsync?(
+    track: { title?: string | null; artist?: string | null },
+    stream: Pick<AudioStreamResult, 'title' | 'artist' | 'rawAuthor' | 'isOfficialArtTrack'>
+  ): Promise<ReconciledStreamMetadata>;
   searchTracksPage(query: string, options?: SearchPageOptions): Promise<SearchPageResult>;
   searchTracks(query: string): Promise<TrackSummary[]>;
   searchArtists(query: string, limit?: number): Promise<ArtistSearchResult[]>;
@@ -233,6 +256,28 @@ export interface MediaProviderHooks {
 let activeProvider: MediaProvider | null = null;
 let lazyBootstrap: (() => void) | null = null;
 let registeredHooks: MediaProviderHooks | null = null;
+const providerStateListeners = new Set<(hasProvider: boolean, providerId: string | null) => void>();
+
+function notifyProviderStateListeners(): void {
+  const hasProvider = activeProvider !== null;
+  const providerId = activeProvider?.id ?? null;
+  for (const listener of Array.from(providerStateListeners)) {
+    try {
+      listener(hasProvider, providerId);
+    } catch {
+      // Isola falhas de assinantes individuais
+    }
+  }
+}
+
+export function subscribeMediaProviderState(
+  listener: (hasProvider: boolean, providerId: string | null) => void
+): () => void {
+  providerStateListeners.add(listener);
+  return () => {
+    providerStateListeners.delete(listener);
+  };
+}
 
 export function setMediaProviderHooks(hooks: MediaProviderHooks | null): void {
   registeredHooks = hooks;
@@ -242,16 +287,18 @@ export function getMediaProviderHooks(): MediaProviderHooks | undefined {
   return registeredHooks || undefined;
 }
 
-export function setMediaProviderBootstrap(bootstrap: () => void): void {
+export function setMediaProviderBootstrap(bootstrap: (() => void) | null): void {
   lazyBootstrap = bootstrap;
 }
 
 export function registerMediaProvider(provider: MediaProvider): void {
   activeProvider = provider;
+  notifyProviderStateListeners();
 }
 
 export function resetMediaProvider(): void {
   activeProvider = null;
+  notifyProviderStateListeners();
 }
 
 export function hasRegisteredMediaProvider(): boolean {
@@ -263,7 +310,7 @@ export function getMediaProvider(): MediaProvider {
     lazyBootstrap();
   }
   if (!activeProvider) {
-    throw new Error('Nenhum MediaProvider registrado no Sonary.');
+    throw new NoMediaProviderInstalledError();
   }
   return activeProvider;
 }
@@ -277,6 +324,30 @@ function ensureProviderBootstrapped(): MediaProvider | null {
     }
   }
   return activeProvider;
+}
+
+export function extractDirectMediaIdSafe(input: string): string | null {
+  if (!input) return null;
+  return ensureProviderBootstrapped()?.extractDirectMediaId?.(input) ?? null;
+}
+
+/**
+ * Reconcilia metadados assincronamente (usando o provedor isolado em WebView quando disponível)
+ * com fallback automático para a reconciliação síncrona.
+ */
+export async function reconcileStreamMetadataAsync(
+  track: { title?: string | null; artist?: string | null },
+  stream: Pick<AudioStreamResult, 'title' | 'artist' | 'rawAuthor' | 'isOfficialArtTrack'>
+): Promise<ReconciledStreamMetadata> {
+  const provider = ensureProviderBootstrapped();
+  if (provider?.reconcileStreamMetadataAsync) {
+    try {
+      return await provider.reconcileStreamMetadataAsync(track, stream);
+    } catch {
+      // Fallback para reconciliação síncrona segura
+    }
+  }
+  return reconcileStreamMetadata(track, stream);
 }
 
 /**

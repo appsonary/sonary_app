@@ -60,6 +60,8 @@ import { BrandHeader } from './components/BrandHeader';
 import { DevMenuModal } from './components/DevMenuModal';
 import { SettingsModal } from './components/SettingsModal';
 import { BackupModal } from './components/BackupModal';
+import { MediaProviderExtensionModal } from './components/MediaProviderExtensionModal';
+import { MediaProviderWebViewHost } from './components/MediaProviderWebViewHost';
 import { PlaylistImportModal } from './components/PlaylistImportModal';
 import { DownloadQueueModal } from './components/DownloadQueueModal';
 import {
@@ -124,11 +126,21 @@ import {
   invalidateStreamCache,
   warmUpMediaProvider,
   AllInstancesFailedError,
+  NoMediaProviderInstalledError,
+  hasRegisteredMediaProvider,
+  subscribeMediaProviderState,
   getRelatedTracks,
   getTrackRadio,
   getArtistRadio,
   reconcileStreamMetadata,
+  reconcileStreamMetadataAsync,
 } from './services/api';
+import {
+  ExtensionRuntimeStatus,
+  getExtensionManagerSnapshot,
+  hydrateInstalledExtension,
+  subscribeExtensionManager,
+} from './services/mediaExtensionManager';
 import {
   setupPlayer,
   buildUnthrottledPlaybackUrl,
@@ -505,6 +517,17 @@ export default function App() {
   const [downloadQueue, setDownloadQueue] = useState<DownloadQueueItem[]>([]);
   const [isDownloadQueueVisible, setIsDownloadQueueVisible] = useState(false);
   const [isBackupModalVisible, setIsBackupModalVisible] = useState(false);
+  const [isExtensionModalVisible, setIsExtensionModalVisible] = useState(false);
+  const [hasMediaProvider, setHasMediaProvider] = useState<boolean>(() =>
+    hasRegisteredMediaProvider()
+  );
+  const [extensionRuntimeStatus, setExtensionRuntimeStatus] = useState<ExtensionRuntimeStatus>(
+    () => {
+      const snap = getExtensionManagerSnapshot();
+      if (snap.status !== 'not_installed') return snap.status;
+      return hasRegisteredMediaProvider() ? 'active' : 'not_installed';
+    }
+  );
   const [pickedPlaylistImport, setPickedPlaylistImport] =
     useState<PickedPlaylistResult | null>(null);
   const [isPickingPlaylistImport, setIsPickingPlaylistImport] = useState(false);
@@ -874,7 +897,7 @@ export default function App() {
       if (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) {
         return false;
       }
-      const reconciled = reconcileStreamMetadata(track, streamInfo);
+      const reconciled = await reconcileStreamMetadataAsync(track, streamInfo);
       if (reconciled.artist !== track.artist) {
         trackArtistsMapRef.current.delete(track.id);
       } else {
@@ -1422,7 +1445,7 @@ export default function App() {
             return;
           }
 
-          const reconciledFailed = reconcileStreamMetadata(failedTrack, streamInfo);
+          const reconciledFailed = await reconcileStreamMetadataAsync(failedTrack, streamInfo);
 
           if (shouldAttemptStreamRetry) {
             await playTrack({
@@ -1596,9 +1619,29 @@ export default function App() {
     });
     void hydrateDevMode();
     void hydratePlayerButtonStyle();
+    void hydrateInstalledExtension();
     void initGenjutsuProxy();
+    const unsubProviderState = subscribeMediaProviderState((hasProvider) => {
+      setHasMediaProvider(hasProvider);
+      if (hasProvider) {
+        setExtensionRuntimeStatus('active');
+      } else {
+        const snap = getExtensionManagerSnapshot();
+        setExtensionRuntimeStatus(snap.status === 'active' ? 'not_installed' : snap.status);
+      }
+    });
+    const unsubExtManager = subscribeExtensionManager((snap) => {
+      if (snap.status === 'active' || hasRegisteredMediaProvider()) {
+        setHasMediaProvider(true);
+        setExtensionRuntimeStatus('active');
+      } else {
+        setHasMediaProvider(false);
+        setExtensionRuntimeStatus(snap.status);
+      }
+    });
     if (
       !isCurrentlyOffline() &&
+      hasRegisteredMediaProvider() &&
       !(globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
     ) {
       void warmUpMediaProvider();
@@ -1846,6 +1889,8 @@ export default function App() {
       clearTimeout(updateTimer);
       clearPostPlayQueueTimer();
       unsubscribeUpdateDownload();
+      unsubProviderState();
+      unsubExtManager();
       updateLinkSub?.remove?.();
       appStateSub?.remove?.();
     };
@@ -2603,7 +2648,7 @@ export default function App() {
       throw new Error(`Arquivo local corrompido ou indisponível: "${track.title}"`);
     }
     const streamInfo = await getAudioStream(track.id);
-    const reconciledPlaylist = reconcileStreamMetadata(track, streamInfo);
+    const reconciledPlaylist = await reconcileStreamMetadataAsync(track, streamInfo);
     if (reconciledPlaylist.artist !== track.artist) {
       trackArtistsMapRef.current.delete(track.id);
     } else {
@@ -2759,7 +2804,11 @@ export default function App() {
       const favoriteSet = await getFavoriteTrackIds(resultIds);
       setFavoriteTrackIds(favoriteSet);
     } catch (err: unknown) {
-      if (err instanceof AllInstancesFailedError) {
+      if (err instanceof NoMediaProviderInstalledError) {
+        setErrorMessage(
+          'Nenhum provedor de mídia instalado. Instale uma extensão no menu "Provedor de mídia" para buscar músicas online.'
+        );
+      } else if (err instanceof AllInstancesFailedError) {
         setErrorMessage(
           'Todas as instâncias da API falharam. Verifique sua conexão ou tente mais tarde.'
         );
@@ -3412,7 +3461,7 @@ export default function App() {
           return false;
         }
         const streamInfo = await getAudioStream(session.track.id);
-        const reconciledSession = reconcileStreamMetadata(session.track, streamInfo);
+        const reconciledSession = await reconcileStreamMetadataAsync(session.track, streamInfo);
         await playTrack({
           id: session.track.id,
           url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
@@ -4434,6 +4483,8 @@ export default function App() {
                                 onDownloadTrack={(track) => handleDownload(track)}
                                 onPlayNext={(track) => handlePlayNext(track)}
                                 onAddToQueue={(track) => handleAddToQueue(track)}
+                                hasMediaProvider={hasMediaProvider}
+                                onOpenMediaProvider={() => setIsExtensionModalVisible(true)}
                               />
                             )
                           }
@@ -4916,6 +4967,8 @@ export default function App() {
           onOpenStats={() => showToast('Em breve no Sonary', 'info')}
           onOpenUpdates={() => void handleCheckUpdates(true)}
           onOpenBackup={() => setIsBackupModalVisible(true)}
+          onOpenMediaProvider={() => setIsExtensionModalVisible(true)}
+          mediaProviderStatus={extensionRuntimeStatus}
           onOpenSettings={() => setIsSettingsModalVisible(true)}
           onOpenDevMenu={isDevMode ? () => setIsDevMenuVisible(true) : undefined}
           onOpenSupport={() => handleTabChange('support')}
@@ -4927,6 +4980,16 @@ export default function App() {
           track={editingLocalTrack}
           onClose={() => setEditingLocalTrack(null)}
           onSave={handleSaveLocalTrackEdit}
+        />
+
+        {/* Host Invisível da Extensão de MediaProvider em WebView Isolada */}
+        <MediaProviderWebViewHost />
+
+        {/* Modal de Instalação e Gerenciamento do Provedor de Mídia */}
+        <MediaProviderExtensionModal
+          visible={isExtensionModalVisible}
+          onClose={() => setIsExtensionModalVisible(false)}
+          onShowToast={showToast}
         />
 
         {/* Modal de Backup e Restauração JSON */}

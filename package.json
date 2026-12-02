@@ -19,7 +19,8 @@
     "prebuild:clean": "expo prebuild --clean && node scripts/patch-android.js",
     "init:keystore": "node scripts/init-keystore.js",
     "release": "node scripts/release.js",
-    "build:apk": "node scripts/build-apk.js"
+    "build:apk": "node scripts/build-apk.js",
+    "build:provider": "node scripts/build-media-provider.js"
   },
   "dependencies": {
     "@expo/vector-icons": "^14.1.0",
@@ -44,7 +45,8 @@
     "react-native-gesture-handler": "~2.16.1",
     "react-native-reanimated": "~3.10.1",
     "react-native-svg": "15.2.0",
-    "react-native-track-player": "^4.1.1"
+    "react-native-track-player": "^4.1.1",
+    "react-native-webview": "^13.8.6"
   },
   "devDependencies": {
     "@babel/core": "^7.20.0",
