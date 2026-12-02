@@ -124,6 +124,9 @@ export const transitions = {
   glowEntryMs: 65,
 } as const;
 
+export const PLAYER_OPEN_MS = 420;
+export const PLAYER_CLOSE_MS = 380;
+
 export function getEaseOutCubic(easingMod?: {
   out?: (fn: (t: number) => number) => (t: number) => number;
   cubic?: (t: number) => number;
@@ -131,6 +134,18 @@ export function getEaseOutCubic(easingMod?: {
   return typeof easingMod?.out === 'function' && typeof easingMod?.cubic === 'function'
     ? easingMod.out(easingMod.cubic)
     : undefined;
+}
+
+/** Curva suave estilo drawer/YTM (cubic-bezier 0.32, 0.72, 0, 1) para abrir/recolher por clique. */
+export function getPlayerMorphEasing(easingMod?: {
+  bezier?: (x1: number, y1: number, x2: number, y2: number) => (t: number) => number;
+  out?: (fn: (t: number) => number) => (t: number) => number;
+  cubic?: (t: number) => number;
+}): ((t: number) => number) | undefined {
+  if (typeof easingMod?.bezier === 'function') {
+    return easingMod.bezier(0.32, 0.72, 0, 1);
+  }
+  return getEaseOutCubic(easingMod);
 }
 
 export const theme = {

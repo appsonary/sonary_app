@@ -763,7 +763,7 @@ test('Now Playing Feed: Scroll feed renders Lyrics Card, About Artist, and Up Ne
   const initialText = getAllText(root);
 
   // 1. Verify feed cards exist and legacy bottom queue card is removed from vertical feed
-  assert.ok(initialText.includes('Arraste para cima para ver a letra'), 'Peek swipe hint should be present');
+  assert.ok(!initialText.includes('Arraste para cima para ver a letra'), 'Redundant swipe hint should be removed');
   assert.ok(initialText.includes('Letras'), 'Lyrics card header must exist');
   assert.ok(initialText.includes('Sobre o artista'), 'About the artist card must exist');
   assert.ok(!initialText.includes('A Seguir • Fila'), 'Inline bottom queue card should not render in scroll feed');
@@ -780,7 +780,11 @@ test('Now Playing Feed: Scroll feed renders Lyrics Card, About Artist, and Up Ne
     (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Expandir letras'
   );
   assert.ok(expandBtn, 'Expand lyrics button should exist');
-  assert.ok(getAllText(expandBtn).includes('EXPANDIR'));
+  assert.ok(
+    expandBtn.find((n) => n.type === 'LucideIcon' && n.props.name === 'Maximize2'),
+    'Expand lyrics button should render Maximize2 icon'
+  );
+  assert.ok(!getAllText(expandBtn).includes('EXPANDIR'), 'Expand lyrics button should be icon-only');
 
   await actAsync(async () => {
     expandBtn.props.onPress();
@@ -1309,7 +1313,7 @@ test('YT Music Morph: Continuous interpolations across p = 0, 0.35, 0.50, 0.65, 
       n.props?.style?.opacity !== undefined
   );
   assert.ok(inScrollArtworkNode, 'inScrollArtwork wrapper must exist');
-  for (const ty of [6, 3, 1, 0.5, 0]) {
+  for (const ty of [6, 3, 2, 1, 0.6, 0.5, 0.25, 0.12, 0.08, 0.04, 0]) {
     await actAsync(async () => {
       dismissPan.props.onGestureEvent({ nativeEvent: { translationY: ty } });
     });

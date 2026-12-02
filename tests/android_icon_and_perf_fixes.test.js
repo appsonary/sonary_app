@@ -218,7 +218,16 @@ test('Animation UI-thread audit: zero useNativeDriver: false, isolated useProgre
     /renderToHardwareTextureAndroid=\{\s*!isQueueSheetVisible\s*&&\s*!showContextMenu(?:\s*&&\s*!isArtistPickerVisible)?\s*\}/.test(
       nowPlayingSrc
     ),
-    'NowPlayingModal must disable outer hardware texture layer when queue or context sheet is open'
+    'NowPlayingModal must cache static AmbientGlowBackground layer in a hardware texture when sheets are closed'
+  );
+  const modalContentSnippet = nowPlayingSrc.slice(
+    nowPlayingSrc.indexOf('styles.modalContentWrapper') - 140,
+    nowPlayingSrc.indexOf('styles.modalContentWrapper') + 80
+  );
+  assert.strictEqual(
+    modalContentSnippet.includes('renderToHardwareTextureAndroid'),
+    false,
+    'modalContentWrapper must NOT set renderToHardwareTextureAndroid because its children animate opacity/transform every frame (causes full-screen FBO thrashing)'
   );
   const queueSheetSnippet = nowPlayingSrc.slice(
     nowPlayingSrc.indexOf('styles.queueSheetContainer') - 120,

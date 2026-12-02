@@ -12,7 +12,6 @@ import {
 import {
   AlignLeft,
   ChevronDown,
-  ChevronUp,
   Maximize2,
   Music2,
   Pause,
@@ -227,7 +226,7 @@ export const LyricsViewer = React.memo(function LyricsViewer({
             </View>
           ) : (
             <View style={styles.unavailableBox}>
-              <Music2 color="rgba(255, 255, 255, 0.55)" size={isFullscreen ? 36 : 28} />
+              <Music2 color="rgba(255, 255, 255, 0.55)" size={isFullscreen ? 36 : 22} />
               <Text style={styles.emptyLyricsTitle}>
                 Letras não disponíveis para esta faixa
               </Text>
@@ -433,14 +432,13 @@ export const LyricsViewer = React.memo(function LyricsViewer({
         activeOpacity={0.9}
       >
         <View style={styles.embeddedCardHeaderLeft}>
-          <ChevronUp color="#FFFFFF" size={18} />
           <View style={styles.embeddedCardTitleBlock}>
             <Text style={styles.embeddedCardTitle}>Letras</Text>
-            <Text style={styles.embeddedCardSubtitle}>
-              {isLocalDeviceTrack
-                ? 'Indisponível para músicas do dispositivo'
-                : 'Arraste para cima para ver a letra'}
-            </Text>
+            {isLocalDeviceTrack && (
+              <Text style={styles.embeddedCardSubtitle}>
+                Indisponível para músicas do dispositivo
+              </Text>
+            )}
           </View>
         </View>
 
@@ -452,11 +450,12 @@ export const LyricsViewer = React.memo(function LyricsViewer({
                 e?.stopPropagation?.();
                 onToggleExpand();
               }}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              activeOpacity={0.75}
               accessibilityRole="button"
               accessibilityLabel="Expandir letras"
             >
               <Maximize2 color="#FFFFFF" size={15} />
-              <Text style={styles.embeddedLyricsExpandText}>EXPANDIR</Text>
             </TouchableOpacity>
           </View>
         )}
@@ -491,9 +490,10 @@ export const LyricsViewer = React.memo(function LyricsViewer({
 const styles = StyleSheet.create({
   embeddedLyricsCard: {
     borderRadius: 24,
-    padding: 16,
-    marginTop: 8,
-    marginBottom: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    marginTop: 6,
+    marginBottom: 6,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
   },
@@ -503,7 +503,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
     paddingVertical: 2,
-    marginBottom: 10,
+    marginBottom: 8,
   },
   embeddedCardHeaderLeft: {
     flexDirection: 'row',
@@ -555,25 +555,18 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
   embeddedLyricsExpandBtn: {
-    flexDirection: 'row',
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
     alignItems: 'center',
-    gap: 6,
-    backgroundColor: 'rgba(255, 255, 255, 0.18)',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 14,
-  },
-  embeddedLyricsExpandText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.5,
+    justifyContent: 'center',
   },
   embeddedLyricsScroll: {
-    height: 220,
+    height: 146,
   },
   embeddedLyricsContent: {
-    paddingVertical: 6,
+    paddingVertical: 4,
   },
   lyricLineRow: {
     paddingVertical: 7,
@@ -603,42 +596,43 @@ const styles = StyleSheet.create({
     textAlign: 'left',
   },
   emptyLyricsContainer: {
-    paddingVertical: 16,
+    paddingVertical: 2,
     alignItems: 'flex-start',
-    gap: 12,
+    gap: 8,
   },
   emptyLyricsContainerFullscreen: {
     paddingTop: 64,
+    gap: 14,
   },
   loadingLyricsBox: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    paddingVertical: 12,
+    paddingVertical: 10,
   },
   unavailableBox: {
-    paddingVertical: 6,
-    gap: 8,
+    paddingVertical: 0,
+    gap: 3,
   },
   emptyLyricsTitle: {
     color: '#FFFFFF',
-    fontSize: 17,
+    fontSize: 15,
     fontWeight: '700',
   },
   emptyLyricsSubtitle: {
     color: 'rgba(255, 255, 255, 0.72)',
-    fontSize: 13,
-    lineHeight: 19,
+    fontSize: 12.5,
+    lineHeight: 16.5,
   },
   retryLyricButton: {
-    paddingVertical: 8,
-    paddingHorizontal: 14,
+    paddingVertical: 6,
+    paddingHorizontal: 13,
     borderRadius: 16,
-    backgroundColor: 'rgba(255, 255, 255, 0.18)',
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    marginTop: 4,
+    marginTop: 1,
   },
   retryLyricButtonText: {
     color: '#FFFFFF',

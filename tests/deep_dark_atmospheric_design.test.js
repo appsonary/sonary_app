@@ -301,23 +301,18 @@ test('AmbientGlowBackground: Renders Skia Canvas with Fill #000000, Blur decal, 
   );
   assert.strictEqual(lyricsCardStyle.shadowOpacity, undefined);
 
-  const lyricsSubtitle = lyricsCard.findAllByType('Text').find((t) =>
-    String(t.props.children || '').includes('Arraste para cima para ver a letra')
+  const lyricsTitle = lyricsCard.findAllByType('Text').find((t) =>
+    String(t.props.children || '') === 'Letras'
   );
-  assert.ok(lyricsSubtitle, 'Lyrics subtitle hint must be present');
-  const titleBlockStyle = flattenStyle(lyricsSubtitle.parent.parent.props.style);
-  assert.strictEqual(titleBlockStyle.flexShrink, 1, 'Lyrics title block must shrink so subtitle never overlaps TEXTO button');
+  assert.ok(lyricsTitle, 'Lyrics title must be present');
+  const titleBlockStyle = flattenStyle(lyricsTitle.parent.parent.props.style);
+  assert.strictEqual(titleBlockStyle.flexShrink, 1, 'Lyrics title block must shrink cleanly beside expand icon');
   assert.strictEqual(titleBlockStyle.minWidth, 0);
 
-  const artistCard = modalTree.root.findAllByType('View').find((v) => {
-    const s = flattenStyle(v.props.style);
-    return (
-      s.borderRadius === 24 &&
-      s.backgroundColor === 'rgba(0, 0, 0, 0.52)' &&
-      s.borderColor === 'rgba(255, 255, 255, 0.09)'
-    );
-  });
-  assert.ok(artistCard, 'Artist card should use smoked black glass surface over the ambient glow');
+  const artistHeading = modalTree.root.findAllByType('Text').find((t) =>
+    String(t.props.children || '') === 'Sobre o artista'
+  );
+  assert.ok(artistHeading, 'About the artist editorial section should render cleanly');
   } finally {
     registerMediaProvider(prevProvider);
   }

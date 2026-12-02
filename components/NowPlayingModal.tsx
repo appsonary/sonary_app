@@ -21,6 +21,7 @@ import {
   Gesture,
   GestureDetector,
   GestureHandlerRootView,
+  NativeViewGestureHandler,
   PanGestureHandler,
   ScrollView as GHScrollView,
   State as GestureState,
@@ -33,6 +34,7 @@ import Reanimated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { Track, useProgress } from 'react-native-track-player';
+import { LinearGradient } from 'expo-linear-gradient';
 import {
   ChevronDown,
   ChevronRight,
@@ -85,7 +87,7 @@ import { TrackRowSkeleton } from './TrackRowSkeleton';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { AmbientGlowBackground, useArtworkMiniPlayerColor } from './AmbientGlowBackground';
 import { MarqueeText, TrackMetaRow } from './MarqueeText';
-import { getDominantTrackColor } from './PersistentMiniPlayer';
+import { getDominantTrackColor, useGatedProgress } from './PersistentMiniPlayer';
 import { ToastBanner, ToastVariant } from './ToastBanner';
 import {
   SHEET_ENTER_MS,
@@ -93,7 +95,13 @@ import {
   scheduleNextFrame,
   useModalEnterAnimation,
 } from './sheetMotion';
-import { getEaseOutCubic, theme } from '../theme';
+import {
+  getEaseOutCubic,
+  getPlayerMorphEasing,
+  PLAYER_CLOSE_MS,
+  PLAYER_OPEN_MS,
+  theme,
+} from '../theme';
 import { useBackModalLock } from '../services/backNavigation';
 import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
 import { usePlayerButtonStyle } from '../services/playerButtonStyle';
@@ -102,6 +110,70 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ARTWORK_SIZE = Math.min(SCREEN_WIDTH - 64, 340);
 const ARTWORK_BOX_SIZE = Math.min(Math.round(SCREEN_WIDTH * 0.76), 300);
 const QUEUE_ROW_HEIGHT = 60;
+const STICKY_HEADER_BAR_HEIGHT = 64;
+const STICKY_THUMB_SIZE = 48;
+const SMOOTH_CURVE_SAMPLES = [0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 1];
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = typeof hex === 'string' ? hex.replace('#', '').trim() : '';
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return `rgba(8, 8, 8, ${alpha})`;
+}
+
+function darkenHexColor(hex: string, factor: number, floor: number = 6): string {
+  const clean = typeof hex === 'string' ? hex.replace('#', '').trim() : '';
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      const toHex = (v: number) =>
+        Math.max(floor, Math.min(255, Math.round(v * factor)))
+          .toString(16)
+          .padStart(2, '0');
+      return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    }
+  }
+  return floor <= 4 ? '#050505' : '#0A0A0A';
+}
+
+/**
+ * Gera tabela de interpolação C²-contínua (quintic smootherstep: 6u^5 - 15u^4 + 10u^3)
+ * para execução 100% nativa (useNativeDriver: true) sem quinas lineares de aceleração.
+ */
+function buildSmoothInterpolateConfig(
+  distance: number,
+  fromVal: number,
+  toVal: number,
+  startFraction: number = 0,
+  endFraction: number = 1
+) {
+  const startX = distance * startFraction;
+  const spanX = Math.max(1, distance * (endFraction - startFraction));
+  const inputRange: number[] = [];
+  const outputRange: number[] = [];
+  if (startFraction > 0) {
+    inputRange.push(0);
+    outputRange.push(fromVal);
+  }
+  for (const u of SMOOTH_CURVE_SAMPLES) {
+    const eased = u * u * u * (u * (u * 6 - 15) + 10);
+    inputRange.push(startX + spanX * u);
+    outputRange.push(fromVal + (toVal - fromVal) * eased);
+  }
+  if (endFraction < 1) {
+    inputRange.push(distance);
+    outputRange.push(toVal);
+  }
+  return { inputRange, outputRange, extrapolate: 'clamp' as const };
+}
 
 export interface NowPlayingModalProps {
   visible: boolean;
@@ -181,11 +253,32 @@ interface PlayerProgressSectionProps {
   onSeek?: (positionSeconds: number) => Promise<void> | void;
   scrubberPanRef: React.RefObject<any>;
   onScrubbingChange: (scrubbing: boolean) => void;
+  active?: boolean;
+  pausedRef?: React.MutableRefObject<boolean>;
+  seedRef?: React.MutableRefObject<{ position: number; duration: number }>;
+  deferFirstPollMs?: number;
 }
 
 const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
-  ({ trackDuration, fallbackPosition, onSeek, scrubberPanRef, onScrubbingChange }) => {
-    const progress = useProgress(250);
+  ({
+    trackDuration,
+    fallbackPosition,
+    onSeek,
+    scrubberPanRef,
+    onScrubbingChange,
+    active = true,
+    pausedRef,
+    seedRef,
+    deferFirstPollMs = 0,
+  }) => {
+    const progress = useGatedProgress(
+      250,
+      active,
+      pausedRef,
+      undefined,
+      deferFirstPollMs,
+      seedRef
+    );
     const [isScrubbing, setIsScrubbing] = useState(false);
     const [scrubPosition, setScrubPosition] = useState<number | null>(null);
     const progressBarRef = useRef<View>(null);
@@ -321,8 +414,11 @@ const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
 const CompactMiniBarProgress: React.FC<{
   trackDuration?: number;
   fallbackPosition?: number;
-}> = memo(({ trackDuration, fallbackPosition }) => {
-  const progress = useProgress(500);
+  active?: boolean;
+  pausedRef?: React.MutableRefObject<boolean>;
+  onProgressSample?: (position: number, duration: number) => void;
+}> = memo(({ trackDuration, fallbackPosition, active = true, pausedRef, onProgressSample }) => {
+  const progress = useGatedProgress(500, active, pausedRef, onProgressSample);
   const effectiveDuration =
     progress.duration > 0
       ? progress.duration
@@ -364,6 +460,10 @@ interface PlayerLyricsSectionProps {
   onTogglePlay?: () => void;
   onClose?: () => void;
   scrubberSlot?: React.ReactNode;
+  active?: boolean;
+  pausedRef?: React.MutableRefObject<boolean>;
+  seedRef?: React.MutableRefObject<{ position: number; duration: number }>;
+  deferFirstPollMs?: number;
 }
 
 const PlayerLyricsSection: React.FC<PlayerLyricsSectionProps> = memo(
@@ -386,8 +486,19 @@ const PlayerLyricsSection: React.FC<PlayerLyricsSectionProps> = memo(
     onTogglePlay,
     onClose,
     scrubberSlot,
+    active = true,
+    pausedRef,
+    seedRef,
+    deferFirstPollMs = 0,
   }) => {
-    const progress = useProgress(250);
+    const progress = useGatedProgress(
+      variant === 'fullscreen' ? 250 : 350,
+      active,
+      pausedRef,
+      undefined,
+      deferFirstPollMs,
+      seedRef
+    );
     const effectiveDuration =
       progress.duration > 0
         ? progress.duration
@@ -973,6 +1084,7 @@ export default function NowPlayingModal({
     profile: ArtistProfile | null;
   } | null>(null);
   const [isArtistModalVisible, setIsArtistModalVisible] = useState<boolean>(false);
+  const [isArtistBioExpanded, setIsArtistBioExpanded] = useState<boolean>(false);
   const [isArtistPickerVisible, setIsArtistPickerVisible] = useState<boolean>(false);
   const [selectedPickerArtist, setSelectedPickerArtist] = useState<TrackArtistCredit | null>(null);
   const [showContextMenu, setShowContextMenu] = useState(false);
@@ -1375,16 +1487,90 @@ export default function NowPlayingModal({
     [onRemoveQueueTrack]
   );
 
-  const scrollToSection = (section: 'lyrics' | 'related') => {
-    setActivePlayerTab(section);
-    const targetY =
-      section === 'lyrics'
-        ? cardPositions.lyrics ?? viewportHeight
-        : cardPositions.related ?? viewportHeight + 420;
-    mainScrollRef.current?.scrollTo?.({ y: targetY, animated: true });
-  };
+  const stickyTopInset = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 0;
+  const defaultTopHeaderH =
+    (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 8 : 8) + 52 + 12;
+  const [headerLayoutHeight, setHeaderLayoutHeight] = useState<number>(defaultTopHeaderH);
+  const [heroControlsHeight, setHeroControlsHeight] = useState<number>(265);
+  const stickyHeaderTotalHeight = stickyTopInset + STICKY_HEADER_BAR_HEIGHT;
+  const estimatedLyricsY = headerLayoutHeight + Math.max(460, viewportHeight - 64);
+  const resolvedLyricsY =
+    typeof cardPositions.lyrics === 'number' && cardPositions.lyrics > 200
+      ? cardPositions.lyrics
+      : estimatedLyricsY;
+  // Distância exata para o card de Letras encostar 8px abaixo do Sticky Header (zero vão vazio)
+  const collapseScrollDistance = Math.max(
+    380,
+    Math.round(resolvedLyricsY - (stickyHeaderTotalHeight + 8))
+  );
+  const scrollYAnim = useRef(new Animated.Value(0)).current;
+  // Deltas nativos para minimizar direto a partir do estágio do meio (ou S) sem teleporte da capa
+  const dismissDeltaTx = useRef(new Animated.Value(0)).current;
+  const dismissDeltaTy = useRef(new Animated.Value(0)).current;
+  const dismissDeltaScale = useRef(new Animated.Value(0)).current;
+  const isScrollGestureInFlightRef = useRef(false);
+  const isFingerDraggingScrollRef = useRef(false);
+  const dragStartedBelowCollapseRef = useRef(false);
+  const isStickyHeaderActiveRef = useRef(false);
+  const [isStickyHeaderActive, setIsStickyHeaderActive] = useState(false);
+  const isStickyHeaderDraggingRef = useRef(false);
+  const stickyDragStartYRef = useRef(0);
+  const stickyDragLastYRef = useRef(0);
+  const smoothScrollRafRef = useRef<number | null>(null);
+  const isProgrammaticScrollRef = useRef(false);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearProgrammaticScrollTimer = useCallback(() => {
+    if (programmaticScrollTimerRef.current) {
+      clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
+    }
+  }, []);
+
+  const markProgrammaticScroll = useCallback(() => {
+    clearProgrammaticScrollTimer();
+    isProgrammaticScrollRef.current = true;
+    programmaticScrollTimerRef.current = setTimeout(() => {
+      isProgrammaticScrollRef.current = false;
+      programmaticScrollTimerRef.current = null;
+    }, 420);
+    if (
+      programmaticScrollTimerRef.current &&
+      typeof (programmaticScrollTimerRef.current as any).unref === 'function'
+    ) {
+      (programmaticScrollTimerRef.current as any).unref();
+    }
+  }, [clearProgrammaticScrollTimer]);
+
+  const scrollToSection = useCallback(
+    (section: 'lyrics' | 'related') => {
+      setActivePlayerTab(section);
+      const rawTarget =
+        section === 'lyrics'
+          ? collapseScrollDistance
+          : (cardPositions.related ?? collapseScrollDistance + 420) - (stickyHeaderTotalHeight + 12);
+      const targetY = Math.max(collapseScrollDistance, Math.round(rawTarget));
+      if (isAtTopRef.current) {
+        isAtTopRef.current = false;
+        setIsAtTop(false);
+      }
+      markProgrammaticScroll();
+      mainScrollRef.current?.scrollTo?.({ y: targetY, animated: true });
+    },
+    [cardPositions.related, collapseScrollDistance, markProgrammaticScroll, stickyHeaderTotalHeight]
+  );
+
+  const cancelSmoothScroll = useCallback(() => {
+    if (smoothScrollRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(smoothScrollRafRef.current);
+      }
+      smoothScrollRafRef.current = null;
+    }
+  }, []);
 
   const sheetEaseOut = useMemo(() => getEaseOutCubic(Easing), []);
+  const playerMorphEasing = useMemo(() => getPlayerMorphEasing(Easing), []);
 
   const openQueueSheet = () => {
     setActivePlayerTab('upnext');
@@ -1651,6 +1837,29 @@ export default function NowPlayingModal({
   const enterFrameCancelRef = useRef<(() => void) | null>(null);
   const hasModalShownRef = useRef(false);
   const isHeaderDraggingRef = useRef(false);
+  const lastKnownProgressRef = useRef<{ position: number; duration: number }>({
+    position: 0,
+    duration: 0,
+  });
+  const handleCompactProgressSample = useCallback((position: number, duration: number) => {
+    lastKnownProgressRef.current = { position, duration };
+  }, []);
+  const isMorphBusyRef = useMemo<React.MutableRefObject<boolean>>(
+    () => ({
+      get current() {
+        return (
+          isClosingRef.current ||
+          isNativePanActiveRef.current ||
+          isModalPanDraggingRef.current ||
+          isHeaderDraggingRef.current ||
+          isMiniDraggingRef.current ||
+          Boolean(morphAnimRef?.current)
+        );
+      },
+      set current(_: boolean) {},
+    }),
+    [morphAnimRef]
+  );
   const defaultHeaderH =
     (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 8 : 8) + 52 + 12;
   const defaultViewportH = Math.max(560, SCREEN_HEIGHT - defaultHeaderH);
@@ -1728,8 +1937,8 @@ export default function NowPlayingModal({
     const token = stopModalAnim();
     const anim = Animated.timing(modalTranslateY, {
       toValue: 0,
-      duration: 280,
-      easing: sheetEaseOut,
+      duration: PLAYER_OPEN_MS,
+      easing: playerMorphEasing,
       useNativeDriver: true,
     });
     trackModalAnim(anim);
@@ -1745,7 +1954,7 @@ export default function NowPlayingModal({
   }, [
     modalTranslateY,
     morphAnimRef,
-    sheetEaseOut,
+    playerMorphEasing,
     stopModalAnim,
     trackModalAnim,
   ]);
@@ -1782,11 +1991,28 @@ export default function NowPlayingModal({
         internalTranslateY.setValue(effectiveCollapseDistance);
       }
       clearSwipeFallbackTimer();
+      clearProgrammaticScrollTimer();
+      isProgrammaticScrollRef.current = false;
+      isScrollGestureInFlightRef.current = false;
+      isFingerDraggingScrollRef.current = false;
       swipeTranslateX.setValue(0);
+      const hadScrollOffset = scrollYRef.current > 0;
       scrollYRef.current = 0;
-      isAtTopRef.current = true;
-      setIsAtTop(true);
-      mainScrollRef.current?.scrollTo?.({ y: 0, animated: false });
+      scrollYAnim.setValue(0);
+      dismissDeltaTx.setValue(0);
+      dismissDeltaTy.setValue(0);
+      dismissDeltaScale.setValue(0);
+      if (!isAtTopRef.current) {
+        isAtTopRef.current = true;
+        setIsAtTop(true);
+      }
+      if (isStickyHeaderActiveRef.current) {
+        isStickyHeaderActiveRef.current = false;
+        setIsStickyHeaderActive(false);
+      }
+      if (hadScrollOffset) {
+        mainScrollRef.current?.scrollTo?.({ y: 0, animated: false });
+      }
       isNativePanActiveRef.current = false;
       isModalPanDraggingRef.current = false;
       isHeaderDraggingRef.current = false;
@@ -1799,8 +2025,10 @@ export default function NowPlayingModal({
       setActivePlayerTab('cover');
       setIsQueueSheetVisible(false);
       setIsEditingQueue(false);
-      setOptimisticQueueMove(null);
-      resetQueueDrag();
+      setOptimisticQueueMove((prev) => (prev ? null : prev));
+      if (draggingQueueIdxRef.current !== null || activeQueueDragIdxSV.value !== -1) {
+        resetQueueDrag();
+      }
     } else {
       hasModalShownRef.current = false;
       wasMiniDraggingRef.current = false;
@@ -1809,6 +2037,25 @@ export default function NowPlayingModal({
       isModalPanDraggingRef.current = false;
       isHeaderDraggingRef.current = false;
       isClosingRef.current = false;
+      isScrollGestureInFlightRef.current = false;
+      isFingerDraggingScrollRef.current = false;
+      const hadScrollOffset = scrollYRef.current > 0;
+      scrollYRef.current = 0;
+      scrollYAnim.setValue(0);
+      dismissDeltaTx.setValue(0);
+      dismissDeltaTy.setValue(0);
+      dismissDeltaScale.setValue(0);
+      if (!isAtTopRef.current) {
+        isAtTopRef.current = true;
+        setIsAtTop(true);
+      }
+      if (isStickyHeaderActiveRef.current) {
+        isStickyHeaderActiveRef.current = false;
+        setIsStickyHeaderActive(false);
+      }
+      if (hadScrollOffset) {
+        mainScrollRef.current?.scrollTo?.({ y: 0, animated: false });
+      }
       stopModalAnim();
     }
   }, [
@@ -1833,7 +2080,7 @@ export default function NowPlayingModal({
         if (wasMiniDraggingRef.current) {
           wasMiniDraggingRef.current = false;
           modalTranslateY.setValue(0);
-        } else {
+        } else if (!morphAnimRef?.current) {
           animateToExpanded();
         }
       } else if (hasModalShownRef.current) {
@@ -1847,20 +2094,98 @@ export default function NowPlayingModal({
     () => () => {
       stopQueueAutoScroll();
       clearSwipeFallbackTimer();
+      clearProgrammaticScrollTimer();
+      cancelSmoothScroll();
       stopModalAnim();
     },
-    [clearSwipeFallbackTimer, stopModalAnim]
+    [cancelSmoothScroll, clearProgrammaticScrollTimer, clearSwipeFallbackTimer, stopModalAnim]
   );
 
-  const updateTopScrollState = useCallback((rawY: number) => {
-    const y = Math.max(0, rawY || 0);
-    scrollYRef.current = y;
-    const nextAtTop = y <= 14;
-    if (nextAtTop !== isAtTopRef.current) {
-      isAtTopRef.current = nextAtTop;
-      setIsAtTop(nextAtTop);
-    }
-  }, []);
+  const syncScrollThresholdStates = useCallback(
+    (rawY: number) => {
+      const y = Math.max(0, rawY || 0);
+      scrollYRef.current = y;
+      const nextAtTop = y <= 14;
+      if (nextAtTop !== isAtTopRef.current) {
+        isAtTopRef.current = nextAtTop;
+        setIsAtTop(nextAtTop);
+      }
+      const nextStickyActive = y >= collapseScrollDistance * 0.85;
+      if (nextStickyActive !== isStickyHeaderActiveRef.current) {
+        isStickyHeaderActiveRef.current = nextStickyActive;
+        setIsStickyHeaderActive(nextStickyActive);
+      }
+      if (isProgrammaticScrollRef.current && (y <= 2 || y >= collapseScrollDistance - 2)) {
+        isProgrammaticScrollRef.current = false;
+        clearProgrammaticScrollTimer();
+      }
+    },
+    [clearProgrammaticScrollTimer, collapseScrollDistance]
+  );
+
+  /**
+   * Chamado a cada frame do scroll:
+   * - Ao sair do topo (y > 8), desabilita isAtTop imediatamente (1 único flip) para que
+   *   interromper uma subida com novo arraste para baixo NUNCA acione dismissPan.
+   * - Ao voltar para o topo (y <= 1), só reabilita isAtTop depois que o dedo já foi levantado,
+   *   garantindo parada limpa em scrollY=0 sem emendar em minimizar o modal.
+   */
+  const updateTopScrollState = useCallback(
+    (rawY: number) => {
+      const y = Math.max(0, rawY || 0);
+      scrollYRef.current = y;
+      if (y > 8 && isAtTopRef.current) {
+        isAtTopRef.current = false;
+        setIsAtTop(false);
+      }
+      // Fling vindo da lista de leitura (y > S) acopla no topo de Letras sem abrir o player inteiro sem querer
+      if (
+        dragStartedBelowCollapseRef.current &&
+        !isFingerDraggingScrollRef.current &&
+        !isStickyHeaderDraggingRef.current &&
+        y <= collapseScrollDistance
+      ) {
+        dragStartedBelowCollapseRef.current = false;
+        isScrollGestureInFlightRef.current = false;
+        scrollYRef.current = collapseScrollDistance;
+        mainScrollRef.current?.scrollTo?.({ y: collapseScrollDistance, animated: false });
+        syncScrollThresholdStates(collapseScrollDistance);
+        return;
+      }
+      if (!isScrollGestureInFlightRef.current) {
+        syncScrollThresholdStates(y);
+        return;
+      }
+      // Quando já passou completamente da zona de morph, liberar botões do sticky header é seguro (curva já está em clamp 1.0)
+      if (y >= collapseScrollDistance + 16 && !isStickyHeaderActiveRef.current) {
+        isStickyHeaderActiveRef.current = true;
+        setIsStickyHeaderActive(true);
+      } else if (y <= 1 && !isStickyHeaderDraggingRef.current) {
+        if (isStickyHeaderActiveRef.current) {
+          isStickyHeaderActiveRef.current = false;
+          setIsStickyHeaderActive(false);
+        }
+        // Se o dedo já foi levantado (momentum bateu no teto y=0 no Android), restaura isAtTop com segurança
+        if (!isFingerDraggingScrollRef.current && !isAtTopRef.current) {
+          isScrollGestureInFlightRef.current = false;
+          isAtTopRef.current = true;
+          setIsAtTop(true);
+        }
+      }
+    },
+    [collapseScrollDistance, syncScrollThresholdStates]
+  );
+
+  const mainScrollOnEvent = useMemo(
+    () =>
+      Animated.event([{ nativeEvent: { contentOffset: { y: scrollYAnim } } }], {
+        useNativeDriver: true,
+        listener: (e: any) => {
+          updateTopScrollState(e?.nativeEvent?.contentOffset?.y ?? 0);
+        },
+      }),
+    [scrollYAnim, updateTopScrollState]
+  );
 
   const handleScrubbingChange = useCallback((scrubbing: boolean) => {
     isScrubbingRef.current = scrubbing;
@@ -1868,6 +2193,400 @@ export default function NowPlayingModal({
   }, []);
 
   const expandedArtworkScale = isPlaying ? 1 : 0.95;
+
+  const scrollCollapseInterpolations = useMemo(() => {
+    const S = collapseScrollDistance;
+    const startCenterX = SCREEN_WIDTH / 2;
+    const startCenterY = morphArtworkTop + ARTWORK_BOX_SIZE / 2;
+
+    // Escala full-bleed cobre 100% da largura sem recortar textos laterais da capa;
+    // os cantos superiores ficam acima de y=0 e a base dissolve no véu ascendente (zero corte horizontal).
+    const fullBleedScale = Math.max(
+      expandedArtworkScale * 1.15,
+      (SCREEN_WIDTH + 6) / Math.max(1, ARTWORK_BOX_SIZE)
+    );
+    const fullBleedSize = ARTWORK_BOX_SIZE * fullBleedScale;
+    const fullBleedRadius = 16 * fullBleedScale;
+    const fullBleedBottom = Math.min(
+      SCREEN_WIDTH,
+      Math.round(SCREEN_HEIGHT * 0.41),
+      Math.floor(fullBleedSize - fullBleedRadius - 2)
+    );
+    const fullBleedCenterY = fullBleedBottom - fullBleedSize / 2;
+
+    const stickyThumbScale = STICKY_THUMB_SIZE / ARTWORK_BOX_SIZE;
+    const stickyThumbCenterX = 20 + STICKY_THUMB_SIZE / 2;
+    const stickyThumbCenterY =
+      stickyTopInset + (STICKY_HEADER_BAR_HEIGHT - STICKY_THUMB_SIZE) / 2 + STICKY_THUMB_SIZE / 2;
+
+    // Ponto exato em que Título/Artista (~63px no topo de heroControlsArea) encosta na base da capa full-bleed
+    const metadataTopRest = resolvedLyricsY - heroControlsHeight;
+    const metadataBottomRest = metadataTopRest + 63;
+    const tExpandEnd = Math.max(
+      0.24,
+      Math.min(0.36, (metadataBottomRest - fullBleedBottom) / Math.max(1, S))
+    );
+    const tShrinkStart = tExpandEnd + 0.05;
+    const tControlsFadeStart = tExpandEnd + 0.11;
+    const tControlsFadeEnd = tExpandEnd + 0.21;
+    const tHeaderFadeStart = tExpandEnd + 0.06;
+    const tMetaFadeStart = tExpandEnd + 0.09;
+    // Handoff Layer A (zIndex 0) -> Layer B (zIndex 19) só ocorre quando Header, Título, Botões e Véu já estão 0% opacos
+    const tHandoff = tExpandEnd + 0.22;
+    const tScrimFadeEnd = Math.min(0.86, tExpandEnd + 0.30);
+
+    // Curva C² contínua em 2 estágios (Expansão full-bleed 0..tExpandEnd -> breve ápice -> contração tShrinkStart..0.96)
+    const buildExpandThenShrinkCurve = (vStart: number, vPeak: number, vEnd: number) => {
+      const p1 = buildSmoothInterpolateConfig(S, vStart, vPeak, 0, tExpandEnd);
+      const p2 = buildSmoothInterpolateConfig(S, vPeak, vEnd, tShrinkStart, 0.96);
+      const p1EndIdx = p1.inputRange.findIndex((x) => x >= S * tExpandEnd - 0.001);
+      const p2StartIdx = p2.inputRange.findIndex((x) => x >= S * tShrinkStart - 0.001);
+      return {
+        inputRange: [
+          ...p1.inputRange.slice(0, p1EndIdx + 1),
+          ...p2.inputRange.slice(p2StartIdx),
+        ],
+        outputRange: [
+          ...p1.outputRange.slice(0, p1EndIdx + 1),
+          ...p2.outputRange.slice(p2StartIdx),
+        ],
+        extrapolate: 'clamp' as const,
+      };
+    };
+
+    const handoffFadeLead = Math.max(2, S * 0.008);
+    const handoffY = S * tHandoff;
+    const midDetentY = Math.round(S * tExpandEnd);
+
+    const smootherstep = (u: number) => {
+      const c = Math.max(0, Math.min(1, u));
+      return c * c * c * (c * (c * 6 - 15) + 10);
+    };
+    const evaluateCoverPoseAtScroll = (rawY: number) => {
+      const t = Math.max(0, Math.min(1, (rawY || 0) / Math.max(1, S)));
+      if (t <= 0) {
+        return { tx: 0, ty: 0, scale: expandedArtworkScale };
+      }
+      if (t <= tExpandEnd) {
+        const u = smootherstep(t / Math.max(0.001, tExpandEnd));
+        return {
+          tx: 0,
+          ty: (fullBleedCenterY - startCenterY) * u,
+          scale: expandedArtworkScale + (fullBleedScale - expandedArtworkScale) * u,
+        };
+      }
+      if (t <= tShrinkStart) {
+        return {
+          tx: 0,
+          ty: fullBleedCenterY - startCenterY,
+          scale: fullBleedScale,
+        };
+      }
+      const u = smootherstep((t - tShrinkStart) / Math.max(0.001, 0.96 - tShrinkStart));
+      return {
+        tx: (stickyThumbCenterX - startCenterX) * u,
+        ty:
+          fullBleedCenterY -
+          startCenterY +
+          (stickyThumbCenterY - fullBleedCenterY) * u,
+        scale: fullBleedScale + (stickyThumbScale - fullBleedScale) * u,
+      };
+    };
+
+    return {
+      collapseDistance: S,
+      midDetentY,
+      tExpandEnd,
+      tShrinkStart,
+      tHandoff,
+      evaluateCoverPoseAtScroll,
+      // Overlap opaco (1.0 garantido em ao menos 1 camada em todo y >= 0: zero flash/escurecimento)
+      inScrollArtworkFade: scrollYAnim.interpolate({
+        inputRange: [-100, 0, 0.5, 1, S],
+        outputRange: [1, 1, 1, 0, 0],
+        extrapolate: 'clamp',
+      }),
+      // Layer A (zIndex 0, atrás do Header e do Título/Artista): ativa do início até tHandoff
+      backdropArtworkOpacity: scrollYAnim.interpolate({
+        inputRange: [-100, 0, 0.5, handoffY, handoffY + handoffFadeLead],
+        outputRange: [0, 0, 1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      // Layer B (zIndex 19, acima do Sticky Header e dos cards): assume exatamente em tHandoff
+      scrollArtworkOpacity: scrollYAnim.interpolate({
+        inputRange: [-100, 0, handoffY - handoffFadeLead, handoffY, S],
+        outputRange: [0, 0, 0, 1, 1],
+        extrapolate: 'clamp',
+      }),
+      // Scrim superior leve compartilhado por Layer A e Layer B (contraste do header no full-bleed)
+      artworkScrimOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * 0.06, S * tExpandEnd, S * tShrinkStart, S * tScrimFadeEnd],
+        outputRange: [0, 0, 1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      // Superfície uniforme na cor dominante que nasce no Frame 1 e permanece ativa em toda a leitura (Frames 1->6)
+      readingSurfaceOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * 0.04, S * tExpandEnd],
+        outputRange: [0, 0, 1],
+        extrapolate: 'clamp',
+      }),
+      // Degradê inferior colado dentro da Layer A (funde 100% a base da capa em dominantBgColor sem cortar os botões)
+      artworkBottomScrimOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * 0.14, S * tExpandEnd, S * tMetaFadeStart, handoffY],
+        outputRange: [0, 0, 1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      scrollArtworkScale: scrollYAnim.interpolate(
+        buildExpandThenShrinkCurve(expandedArtworkScale, fullBleedScale, stickyThumbScale)
+      ),
+      scrollArtworkTranslateX: scrollYAnim.interpolate(
+        buildSmoothInterpolateConfig(S, 0, stickyThumbCenterX - startCenterX, tShrinkStart, 0.96)
+      ),
+      scrollArtworkTranslateY: scrollYAnim.interpolate(
+        buildExpandThenShrinkCurve(0, fullBleedCenterY - startCenterY, stickyThumbCenterY - startCenterY)
+      ),
+      topHeaderScrollOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * tHeaderFadeStart, handoffY],
+        outputRange: [1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      // Fundo circular translúcido nos botões superiores apenas quando a capa passa por trás (0 no repouso)
+      headerBtnBackdropOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * 0.12, S * 0.24],
+        outputRange: [0, 0, 1],
+        extrapolate: 'clamp',
+      }),
+      // Texto central "TOCANDO AGORA / Sonary" some quando a capa sobe em full-bleed (mantendo apenas os 2 botões laterais)
+      headerCenterScrollOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * 0.06, S * 0.2],
+        outputRange: [1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      // Scrubber + 5 botões + Info/Fila permanecem 100% opacos no estágio do meio e dissolvem juntos na entrada da retração
+      transportControlsScrollOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * tControlsFadeStart, S * tControlsFadeEnd],
+        outputRange: [1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      // Título/Artista sobe sobre o gradiente escuro da capa em 100% e dissolve antes de tHandoff
+      heroMetadataScrollOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * tMetaFadeStart, handoffY],
+        outputRange: [1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      stickyBarSurfaceOpacity: scrollYAnim.interpolate({
+        inputRange: [S * 0.66, S * 0.88],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+      stickyBarContentOpacity: scrollYAnim.interpolate({
+        inputRange: [S * 0.76, S * 0.96],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+      stickyBarMetaTranslateX: scrollYAnim.interpolate(
+        buildSmoothInterpolateConfig(S, 16, 0, 0.74, 0.96)
+      ),
+      // Folha arredondada estilo bottom-sheet: acompanha 1:1 o bloco Letras/Artista ao descer (S - y) e estaciona em 0 ao acoplar no topo (y >= S)
+      sheetTopTranslateY: scrollYAnim.interpolate({
+        inputRange: [0, S],
+        outputRange: [S, 0],
+        extrapolate: 'clamp',
+      }),
+      sheetRiseOpacity: scrollYAnim.interpolate({
+        inputRange: [0, S * (tExpandEnd + 0.08), S * Math.min(0.76, tExpandEnd + 0.24)],
+        outputRange: [0, 0, 1],
+        extrapolate: 'clamp',
+      }),
+      sheetDockedCornerOpacity: scrollYAnim.interpolate({
+        inputRange: [S * 0.92, S],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+    };
+  }, [
+    collapseScrollDistance,
+    expandedArtworkScale,
+    heroControlsHeight,
+    morphArtworkTop,
+    resolvedLyricsY,
+    scrollYAnim,
+    stickyTopInset,
+  ]);
+
+  const midDetentY = scrollCollapseInterpolations.midDetentY;
+
+  const snapHeroScrollIfStationary = useCallback(
+    (rawY: number) => {
+      const y = Math.max(0, rawY || 0);
+      if (isProgrammaticScrollRef.current) return;
+      if (y <= 4 || y >= collapseScrollDistance - 4) return;
+      if (Math.abs(y - midDetentY) <= 4) return;
+      const targetY =
+        y < midDetentY * 0.5
+          ? 0
+          : y < (midDetentY + collapseScrollDistance) * 0.5
+            ? midDetentY
+            : collapseScrollDistance;
+      markProgrammaticScroll();
+      mainScrollRef.current?.scrollTo?.({ y: targetY, animated: true });
+    },
+    [collapseScrollDistance, markProgrammaticScroll, midDetentY]
+  );
+
+  const smoothScrollToY = useCallback(
+    (targetY: number, fromYOverride?: number) => {
+      cancelSmoothScroll();
+      const clampedTarget = Math.max(0, Math.round(targetY));
+      const startY = Math.max(
+        0,
+        fromYOverride !== undefined ? fromYOverride : scrollYRef.current
+      );
+      const delta = clampedTarget - startY;
+      if (Math.abs(delta) < 1) {
+        scrollYRef.current = clampedTarget;
+        mainScrollRef.current?.scrollTo?.({ y: clampedTarget, animated: false });
+        syncScrollThresholdStates(clampedTarget);
+        return;
+      }
+      markProgrammaticScroll();
+      if (typeof requestAnimationFrame !== 'function') {
+        scrollYRef.current = clampedTarget;
+        mainScrollRef.current?.scrollTo?.({ y: clampedTarget, animated: true });
+        syncScrollThresholdStates(clampedTarget);
+        return;
+      }
+      const duration = Math.round(
+        Math.max(220, Math.min(380, 180 + Math.abs(delta) * 0.34))
+      );
+      const startTime = Date.now();
+      const step = () => {
+        const elapsed = Date.now() - startTime;
+        const progress = Math.min(1, elapsed / duration);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const nextY = startY + delta * eased;
+        scrollYRef.current = nextY;
+        mainScrollRef.current?.scrollTo?.({ y: nextY, animated: false });
+        if (progress < 1) {
+          smoothScrollRafRef.current = requestAnimationFrame(step);
+        } else {
+          smoothScrollRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+          clearProgrammaticScrollTimer();
+          syncScrollThresholdStates(clampedTarget);
+        }
+      };
+      smoothScrollRafRef.current = requestAnimationFrame(step);
+    },
+    [
+      cancelSmoothScroll,
+      clearProgrammaticScrollTimer,
+      markProgrammaticScroll,
+      syncScrollThresholdStates,
+    ]
+  );
+
+  const scrollBackToHeroTop = useCallback(() => {
+    setActivePlayerTab('cover');
+    if (typeof requestAnimationFrame !== 'function') {
+      markProgrammaticScroll();
+      scrollYRef.current = 0;
+      mainScrollRef.current?.scrollTo?.({ y: 0, animated: true });
+      syncScrollThresholdStates(0);
+      return;
+    }
+    const startY = Math.min(scrollYRef.current, collapseScrollDistance);
+    if (scrollYRef.current > collapseScrollDistance) {
+      scrollYRef.current = startY;
+      mainScrollRef.current?.scrollTo?.({ y: startY, animated: false });
+    }
+    smoothScrollToY(0, startY);
+  }, [collapseScrollDistance, markProgrammaticScroll, smoothScrollToY, syncScrollThresholdStates]);
+
+  const handleStickyHeaderPanMove = useCallback(
+    (evt: any) => {
+      if (!isStickyHeaderDraggingRef.current) return;
+      const dy = Math.max(0, evt?.nativeEvent?.translationY ?? 0);
+      const nextY = Math.max(
+        0,
+        Math.min(collapseScrollDistance, stickyDragStartYRef.current - dy)
+      );
+      stickyDragLastYRef.current = nextY;
+      scrollYRef.current = nextY;
+      mainScrollRef.current?.scrollTo?.({ y: nextY, animated: false });
+    },
+    [collapseScrollDistance]
+  );
+
+  const handleStickyHeaderPanStateChange = useCallback(
+    (evt: any) => {
+      const state = evt?.nativeEvent?.state;
+      if (state === GestureState.ACTIVE) {
+        cancelSmoothScroll();
+        clearProgrammaticScrollTimer();
+        isProgrammaticScrollRef.current = false;
+        isStickyHeaderDraggingRef.current = true;
+        isScrollGestureInFlightRef.current = true;
+        isFingerDraggingScrollRef.current = true;
+        const anchorY = Math.min(scrollYRef.current, collapseScrollDistance);
+        stickyDragStartYRef.current = anchorY;
+        const dy = Math.max(0, evt?.nativeEvent?.translationY ?? 0);
+        const nextY = Math.max(0, Math.min(collapseScrollDistance, anchorY - dy));
+        stickyDragLastYRef.current = nextY;
+        scrollYRef.current = nextY;
+        mainScrollRef.current?.scrollTo?.({ y: nextY, animated: false });
+        return;
+      }
+      if (
+        state === GestureState.END ||
+        state === GestureState.CANCELLED ||
+        state === GestureState.FAILED
+      ) {
+        if (!isStickyHeaderDraggingRef.current) return;
+        isStickyHeaderDraggingRef.current = false;
+        isFingerDraggingScrollRef.current = false;
+        isScrollGestureInFlightRef.current = false;
+        const dy = Math.max(0, evt?.nativeEvent?.translationY ?? 0);
+        const vy = evt?.nativeEvent?.velocityY ?? 0;
+        const currentY = Math.max(
+          0,
+          Math.min(collapseScrollDistance, stickyDragStartYRef.current - dy)
+        );
+        stickyDragLastYRef.current = currentY;
+
+        let targetY: number;
+        if (vy >= 750) {
+          targetY = 0;
+        } else if (vy >= 260) {
+          targetY =
+            currentY > midDetentY + 12 && currentY > collapseScrollDistance * 0.45
+              ? midDetentY
+              : 0;
+        } else if (vy <= -260) {
+          targetY = currentY < midDetentY - 12 ? midDetentY : collapseScrollDistance;
+        } else {
+          targetY =
+            currentY < midDetentY * 0.5
+              ? 0
+              : currentY < (midDetentY + collapseScrollDistance) * 0.5
+                ? midDetentY
+                : collapseScrollDistance;
+        }
+
+        if (targetY === 0) {
+          setActivePlayerTab('cover');
+        }
+        smoothScrollToY(targetY, currentY);
+      }
+    },
+    [
+      cancelSmoothScroll,
+      clearProgrammaticScrollTimer,
+      collapseScrollDistance,
+      midDetentY,
+      smoothScrollToY,
+    ]
+  );
 
   const morphInterpolations = useMemo(() => {
     const D = effectiveCollapseDistance;
@@ -1920,14 +2639,16 @@ export default function NowPlayingModal({
         outputRange: [0, 1],
         extrapolate: 'clamp',
       }),
+      // Overlap opaco na chegada em y=0: inScroll sobe para 1.0 (2.5px -> 0.6px) oculto atrás de morph=1.0,
+      // e só então morph desliga (< 0.12px) — elimina o vale Porter-Duff de 75% (0.5 + 0.5*0.5) e upload tardio de textura
       inScrollArtworkFade: modalTranslateY.interpolate({
-        inputRange: [-500, 0, 0.5, D],
-        outputRange: [1, 1, 0, 0],
+        inputRange: [-500, 0, 0.6, 2.5, D],
+        outputRange: [1, 1, 1, 0, 0],
         extrapolate: 'clamp',
       }),
       morphArtworkOpacity: modalTranslateY.interpolate({
-        inputRange: [-500, 0, 0.5, D],
-        outputRange: [0, 0, 1, 1],
+        inputRange: [-500, 0, 0.04, 0.12, D],
+        outputRange: [0, 0, 0, 1, 1],
         extrapolate: 'clamp',
       }),
       morphArtworkTranslateX: modalTranslateY.interpolate({
@@ -1947,6 +2668,22 @@ export default function NowPlayingModal({
       }),
     };
   }, [effectiveCollapseDistance, effectiveNavBarHeight, expandedArtworkScale, modalTranslateY, morphArtworkTop]);
+
+  const morphArtworkComposed = useMemo(
+    () => ({
+      translateX: Animated.add(morphInterpolations.morphArtworkTranslateX, dismissDeltaTx),
+      translateY: Animated.add(morphInterpolations.morphArtworkTranslateY, dismissDeltaTy),
+      scale: Animated.add(morphInterpolations.morphArtworkScale, dismissDeltaScale),
+    }),
+    [
+      dismissDeltaScale,
+      dismissDeltaTx,
+      dismissDeltaTy,
+      morphInterpolations.morphArtworkScale,
+      morphInterpolations.morphArtworkTranslateX,
+      morphInterpolations.morphArtworkTranslateY,
+    ]
+  );
 
   const dismissGestureEvent = useMemo(
     () =>
@@ -1980,6 +2717,9 @@ export default function NowPlayingModal({
   const resetDragTranslate = React.useCallback(() => {
     isClosingRef.current = false;
     const token = stopModalAnim();
+    dismissDeltaTx.setValue(0);
+    dismissDeltaTy.setValue(0);
+    dismissDeltaScale.setValue(0);
     const anim = Animated.spring(modalTranslateY, {
       toValue: 0,
       bounciness: 4,
@@ -1993,18 +2733,55 @@ export default function NowPlayingModal({
     });
   }, [modalTranslateY, morphAnimRef, stopModalAnim, trackModalAnim]);
 
-  const closeWithSlide = React.useCallback(() => {
+  const closeWithSlide = React.useCallback((fromDrag?: boolean | unknown) => {
     if (isClosingRef.current) return;
     isClosingRef.current = true;
+    const isFromDrag = fromDrag === true;
+    const closeDuration = isFromDrag ? 260 : PLAYER_CLOSE_MS;
+    const closeEasing = isFromDrag ? sheetEaseOut : playerMorphEasing;
     const token = stopModalAnim();
     const startEpoch = morphEpochRef.current;
     const targetY = morphTranslateY ? effectiveCollapseDistance : SCREEN_HEIGHT;
-    const anim = Animated.timing(modalTranslateY, {
+    const hasScrollOffset = scrollYRef.current > 2;
+    if (hasScrollOffset) {
+      const pose = scrollCollapseInterpolations.evaluateCoverPoseAtScroll(scrollYRef.current);
+      dismissDeltaTx.setValue(pose.tx);
+      dismissDeltaTy.setValue(pose.ty);
+      dismissDeltaScale.setValue(pose.scale - expandedArtworkScale);
+    } else {
+      dismissDeltaTx.setValue(0);
+      dismissDeltaTy.setValue(0);
+      dismissDeltaScale.setValue(0);
+    }
+    const baseTiming = Animated.timing(modalTranslateY, {
       toValue: targetY,
-      duration: 240,
-      easing: sheetEaseOut,
+      duration: closeDuration,
+      easing: closeEasing,
       useNativeDriver: true,
     });
+    const anim = hasScrollOffset
+      ? Animated.parallel([
+          baseTiming,
+          Animated.timing(dismissDeltaTx, {
+            toValue: 0,
+            duration: closeDuration,
+            easing: closeEasing,
+            useNativeDriver: true,
+          }),
+          Animated.timing(dismissDeltaTy, {
+            toValue: 0,
+            duration: closeDuration,
+            easing: closeEasing,
+            useNativeDriver: true,
+          }),
+          Animated.timing(dismissDeltaScale, {
+            toValue: 0,
+            duration: closeDuration,
+            easing: closeEasing,
+            useNativeDriver: true,
+          }),
+        ])
+      : baseTiming;
     trackModalAnim(anim);
     anim.start((result) => {
       if (
@@ -2025,11 +2802,17 @@ export default function NowPlayingModal({
       }
     });
   }, [
+    dismissDeltaScale,
+    dismissDeltaTx,
+    dismissDeltaTy,
     effectiveCollapseDistance,
+    expandedArtworkScale,
     modalTranslateY,
     morphAnimRef,
     morphTranslateY,
     onClose,
+    playerMorphEasing,
+    scrollCollapseInterpolations,
     sheetEaseOut,
     stopModalAnim,
     trackModalAnim,
@@ -2111,7 +2894,7 @@ export default function NowPlayingModal({
   const finishDragTranslate = React.useCallback(
     (dy: number, vyPerMs: number) => {
       if (dy > 64 || vyPerMs > 0.3 || (dy > 24 && vyPerMs > 0.15)) {
-        closeWithSlide();
+        closeWithSlide(true);
       } else {
         resetDragTranslate();
       }
@@ -2269,6 +3052,7 @@ export default function NowPlayingModal({
             !isArtistPickerVisible &&
             !isLyricsExpanded &&
             !isArtistModalVisible &&
+            scrollYRef.current <= 14 &&
             gestureState.dy > 4 &&
             Math.abs(gestureState.dy) > Math.abs(gestureState.dx)
           );
@@ -2446,6 +3230,7 @@ export default function NowPlayingModal({
   useEffect(() => {
     setIsArtistPickerVisible(false);
     setSelectedPickerArtist(null);
+    setIsArtistBioExpanded(false);
   }, [track?.id, effectiveModalActive]);
 
   const openArtistCredit = useCallback(
@@ -2674,11 +3459,20 @@ export default function NowPlayingModal({
     typeof track?.artwork === 'string' ? track.artwork : null,
     fallbackDominantBgColor
   );
+  // Tom escuro da cor predominante para a folha de leitura e tom ainda mais profundo para a barra fixa do topo (estilo YTM)
+  const readingBgColor = useMemo(() => darkenHexColor(dominantBgColor, 0.50, 8), [dominantBgColor]);
+  const stickyHeaderBgColor = useMemo(() => darkenHexColor(dominantBgColor, 0.26, 4), [dominantBgColor]);
 
   useLayoutEffect(() => {
     clearSwipeFallbackTimer();
     swipeTranslateX.setValue(0);
   }, [clearSwipeFallbackTimer, swipeTranslateX, track?.id]);
+
+  const trackArtworkUri = typeof track?.artwork === 'string' && track.artwork ? track.artwork : undefined;
+  const trackArtworkSource = useMemo(
+    () => (trackArtworkUri ? { uri: trackArtworkUri } : undefined),
+    [trackArtworkUri]
+  );
 
   if (!track || (!visible && !persistentMode)) return null;
 
@@ -2688,20 +3482,20 @@ export default function NowPlayingModal({
   const renderArtworkVisual = (targetTrack: Track | null | undefined, isCurrent: boolean) => {
     const artworkUri = typeof targetTrack?.artwork === 'string' ? targetTrack.artwork : undefined;
     const hasLetterboxBars = hasLetterboxArtwork(artworkUri);
+    const resolvedSource =
+      isCurrent && trackArtworkSource ? trackArtworkSource : artworkUri ? { uri: artworkUri } : undefined;
 
-    return targetTrack?.artwork ? (
+    return resolvedSource ? (
       <Image
-        key={targetTrack.id}
-        source={{
-          uri: artworkUri,
-        }}
+        key={targetTrack?.id}
+        source={resolvedSource}
         fadeDuration={0}
         style={[styles.artwork, hasLetterboxBars && styles.artworkLetterboxCrop]}
         resizeMode="cover"
         accessible={isCurrent}
         accessibilityRole={isCurrent ? 'image' : undefined}
         accessibilityLabel={
-          isCurrent ? `Capa do álbum de ${targetTrack.title || 'música'}` : undefined
+          isCurrent ? `Capa do álbum de ${targetTrack?.title || 'música'}` : undefined
         }
       />
     ) : (
@@ -2715,6 +3509,66 @@ export default function NowPlayingModal({
     const RootWrapper = isInlinePreview || persistentMode ? View : GestureHandlerRootView;
     const attachRefs = !isInlinePreview;
     const allowPointers = persistentMode ? effectiveModalActive : !isInlinePreview;
+    const renderScrollArtworkLayerContent = (keyPrefix: string, includeBottomBlend: boolean = false) => (
+      <>
+        {track.artwork ? (
+          <Image
+            key={`${keyPrefix}-${track.id}`}
+            source={{
+              uri: typeof track.artwork === 'string' ? track.artwork : undefined,
+            }}
+            fadeDuration={0}
+            style={[
+              styles.artwork,
+              hasLetterboxArtwork(
+                typeof track.artwork === 'string' ? track.artwork : null
+              ) && styles.artworkLetterboxCrop,
+            ]}
+            resizeMode="cover"
+            accessible={false}
+          />
+        ) : (
+          <View style={styles.artworkFallback}>
+            <Music2 color="#555555" size={64} />
+          </View>
+        )}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFillObject,
+            { opacity: scrollCollapseInterpolations.artworkScrimOpacity },
+          ]}
+        >
+          <LinearGradient
+            colors={['rgba(0, 0, 0, 0.44)', 'rgba(0, 0, 0, 0.14)', 'rgba(0, 0, 0, 0)']}
+            locations={[0, 0.55, 1]}
+            style={styles.scrollArtworkTopScrim}
+          />
+        </Animated.View>
+        {includeBottomBlend && (
+          <Animated.View
+            pointerEvents="none"
+            testID="player-scroll-bottom-blend"
+            style={[
+              styles.scrollArtworkBottomBlend,
+              { opacity: scrollCollapseInterpolations.artworkBottomScrimOpacity },
+            ]}
+          >
+            <LinearGradient
+              colors={[
+                hexToRgba(readingBgColor, 0),
+                hexToRgba(readingBgColor, 0.24),
+                hexToRgba(readingBgColor, 0.60),
+                hexToRgba(readingBgColor, 0.92),
+                readingBgColor,
+              ]}
+              locations={[0, 0.28, 0.58, 0.82, 1]}
+              style={StyleSheet.absoluteFillObject}
+            />
+          </Animated.View>
+        )}
+      </>
+    );
     return (
       <RootWrapper pointerEvents={allowPointers ? 'auto' : 'none'} style={{ flex: 1 }}>
         <View style={styles.safeContainer}>
@@ -2743,6 +3597,11 @@ export default function NowPlayingModal({
             onHandlerStateChange={(evt: any) => {
               const { state, oldState, translationY = 0, velocityY = 0 } = evt.nativeEvent;
               if (state === GestureState.ACTIVE) {
+                if (scrollYRef.current > 14) {
+                  isNativePanActiveRef.current = false;
+                  resetDragTranslate();
+                  return;
+                }
                 isClosingRef.current = false;
                 stopModalAnim();
                 isNativePanActiveRef.current = true;
@@ -2780,9 +3639,6 @@ export default function NowPlayingModal({
               ]}
             >
               <Animated.View
-                renderToHardwareTextureAndroid={
-                  !isQueueSheetVisible && !showContextMenu && !isArtistPickerVisible
-                }
                 style={[
                   styles.modalContentWrapper,
                   {
@@ -2795,6 +3651,9 @@ export default function NowPlayingModal({
               >
                 <Animated.View
                   pointerEvents="none"
+                  renderToHardwareTextureAndroid={
+                    !isQueueSheetVisible && !showContextMenu && !isArtistPickerVisible
+                  }
                   style={[
                     StyleSheet.absoluteFillObject,
                     {
@@ -2805,6 +3664,55 @@ export default function NowPlayingModal({
                 >
                   <AmbientGlowBackground
                     artworkUri={typeof track.artwork === 'string' ? track.artwork : null}
+                  />
+                  {/* Fundo uniforme escurecido na cor dominante (mantém continuidade durante scroll e ao minimizar do meio) */}
+                  <Animated.View
+                    pointerEvents="none"
+                    accessible={false}
+                    testID="player-scroll-reading-surface"
+                    style={[
+                      StyleSheet.absoluteFillObject,
+                      {
+                        backgroundColor: readingBgColor,
+                        opacity: scrollCollapseInterpolations.readingSurfaceOpacity,
+                      },
+                    ]}
+                  />
+                </Animated.View>
+                {/* Folha de leitura estilo bottom-sheet (atrás do ScrollView): escurece o player acima e desliza junto com Letras */}
+                <Animated.View
+                  pointerEvents="none"
+                  accessible={false}
+                  style={[
+                    StyleSheet.absoluteFillObject,
+                    { opacity: morphInterpolations.sheetBodyOpacity },
+                  ]}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      StyleSheet.absoluteFillObject,
+                      {
+                        backgroundColor: stickyHeaderBgColor,
+                        opacity: scrollCollapseInterpolations.sheetRiseOpacity,
+                      },
+                    ]}
+                  />
+                  <Animated.View
+                    pointerEvents="none"
+                    testID="sheet-rising-surface"
+                    style={{
+                      position: 'absolute',
+                      top: stickyHeaderTotalHeight,
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      borderTopLeftRadius: 20,
+                      borderTopRightRadius: 20,
+                      backgroundColor: readingBgColor,
+                      opacity: scrollCollapseInterpolations.sheetRiseOpacity,
+                      transform: [{ translateY: scrollCollapseInterpolations.sheetTopTranslateY }],
+                    }}
                   />
                 </Animated.View>
                 <Animated.View
@@ -2828,19 +3736,17 @@ export default function NowPlayingModal({
                       left: (SCREEN_WIDTH - ARTWORK_BOX_SIZE) / 2,
                       opacity: morphInterpolations.morphArtworkOpacity,
                       transform: [
-                        { translateX: morphInterpolations.morphArtworkTranslateX },
-                        { translateY: morphInterpolations.morphArtworkTranslateY },
-                        { scale: morphInterpolations.morphArtworkScale },
+                        { translateX: morphArtworkComposed.translateX },
+                        { translateY: morphArtworkComposed.translateY },
+                        { scale: morphArtworkComposed.scale },
                       ],
                     },
                   ]}
                 >
-                  {track.artwork ? (
+                  {trackArtworkSource ? (
                     <Image
                       key={`morph-${track.id}`}
-                      source={{
-                        uri: typeof track.artwork === 'string' ? track.artwork : undefined,
-                      }}
+                      source={trackArtworkSource}
                       fadeDuration={0}
                       style={[
                         styles.artwork,
@@ -2858,11 +3764,42 @@ export default function NowPlayingModal({
                   )}
                 </Animated.View>
 
+                {/* Layer A (zIndex 0, atrás do Header e do Título/Artista): capa full-bleed (Frames 1->3) */}
+                <Animated.View
+                  pointerEvents="none"
+                  accessible={false}
+                  style={[
+                    StyleSheet.absoluteFillObject,
+                    { opacity: morphInterpolations.inScrollArtworkFade, zIndex: 0 },
+                  ]}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    accessible={false}
+                    testID="player-scroll-backdrop-artwork"
+                    style={[
+                      styles.scrollArtworkOverlay,
+                      {
+                        top: morphArtworkTop,
+                        left: (SCREEN_WIDTH - ARTWORK_BOX_SIZE) / 2,
+                        opacity: scrollCollapseInterpolations.backdropArtworkOpacity,
+                        transform: [
+                          { translateX: scrollCollapseInterpolations.scrollArtworkTranslateX },
+                          { translateY: scrollCollapseInterpolations.scrollArtworkTranslateY },
+                          { scale: scrollCollapseInterpolations.scrollArtworkScale },
+                        ],
+                      },
+                    ]}
+                  >
+                    {renderScrollArtworkLayerContent('scroll-backdrop', true)}
+                  </Animated.View>
+                </Animated.View>
+
           <SafeAreaView style={[styles.safeContainer, { zIndex: 1 }]}>
           <PanGestureHandler
             ref={attachRefs ? horizontalPanRef : undefined}
             testID="player-horizontal-pan"
-            enabled={attachRefs && !showContextMenu && !isQueueSheetVisible && !isArtistPickerVisible && !isLyricsExpanded && !isArtistModalVisible && !isScrubbing}
+            enabled={attachRefs && isAtTop && !showContextMenu && !isQueueSheetVisible && !isArtistPickerVisible && !isLyricsExpanded && !isArtistModalVisible && !isScrubbing}
             activeOffsetX={[-15, 15]}
             failOffsetY={[-12, 12]}
             simultaneousHandlers={dismissPanRef}
@@ -2881,6 +3818,23 @@ export default function NowPlayingModal({
           >
           <Animated.View style={styles.container}>
                     <Animated.View
+                      testID="hero-top-header"
+                      pointerEvents={isStickyHeaderActive ? 'none' : 'box-none'}
+                      style={[
+                        styles.headerOverlayWrapper,
+                        { opacity: scrollCollapseInterpolations.topHeaderScrollOpacity },
+                      ]}
+                      onLayout={(e) => {
+                        const h = Math.round(e.nativeEvent.layout.height);
+                        if (!isInlinePreview && h > 32) {
+                          updateArtworkLayoutMetric('scrollY', h);
+                          if (Math.abs(h - headerLayoutHeight) > 1) {
+                            setHeaderLayoutHeight(h);
+                          }
+                        }
+                      }}
+                    >
+                    <Animated.View
                       style={[
                         styles.header,
                         { opacity: morphInterpolations.expandedControlsOpacity },
@@ -2896,15 +3850,30 @@ export default function NowPlayingModal({
                         accessibilityRole="button"
                         accessibilityLabel="Minimizar player"
                       >
+                        <Animated.View
+                          pointerEvents="none"
+                          testID="hero-minimize-btn-backdrop"
+                          style={[
+                            styles.headerCornerBtnBackdrop,
+                            { opacity: scrollCollapseInterpolations.headerBtnBackdropOpacity },
+                          ]}
+                        />
                         <ChevronDown color="#FFFFFF" size={28} />
                       </TouchableOpacity>
 
-                      <View style={styles.headerCenter} pointerEvents="none">
+                      <Animated.View
+                        testID="hero-header-center"
+                        style={[
+                          styles.headerCenter,
+                          { opacity: scrollCollapseInterpolations.headerCenterScrollOpacity },
+                        ]}
+                        pointerEvents="none"
+                      >
                         <Text style={styles.headerSubtitle}>TOCANDO AGORA</Text>
                         <Text style={styles.headerTitle} numberOfLines={1}>
                           {track.album || 'Sonary'}
                         </Text>
-                      </View>
+                      </Animated.View>
 
                       <TouchableOpacity
                         style={styles.headerAction}
@@ -2913,42 +3882,87 @@ export default function NowPlayingModal({
                         accessibilityRole="button"
                         accessibilityLabel="Mais opções"
                       >
+                        <Animated.View
+                          pointerEvents="none"
+                          testID="hero-more-btn-backdrop"
+                          style={[
+                            styles.headerCornerBtnBackdrop,
+                            { opacity: scrollCollapseInterpolations.headerBtnBackdropOpacity },
+                          ]}
+                        />
                         <MoreVertical color={showContextMenu ? '#FFFFFF' : '#AAAAAA'} size={24} />
                       </TouchableOpacity>
                     </Animated.View>
+                    </Animated.View>
 
-                    {/* ScrollView Vertical Unificado */}
-                    <GHScrollView
-                      ref={attachRefs ? mainScrollRef : undefined}
+                    {/* ScrollView Nativo de 60/120Hz (NativeViewGestureHandler + Animated.ScrollView direto no RCTScrollView) */}
+                    <NativeViewGestureHandler
                       waitFor={attachRefs ? [dismissPanRef, horizontalPanRef] : undefined}
+                    >
+                    <Animated.ScrollView
+                      ref={attachRefs ? mainScrollRef : undefined}
                       bounces={false}
                       overScrollMode="never"
+                      decelerationRate="normal"
+                      snapToOffsets={
+                        isStickyHeaderActive
+                          ? undefined
+                          : [0, midDetentY, collapseScrollDistance]
+                      }
+                      snapToStart={!isStickyHeaderActive}
+                      snapToEnd={false}
+                      disableIntervalMomentum={!isStickyHeaderActive}
                       style={styles.mainScrollView}
                       contentContainerStyle={styles.mainScrollContent}
                       showsVerticalScrollIndicator={false}
                       scrollEventThrottle={16}
-                      onScroll={(e) => {
-                        updateTopScrollState(e?.nativeEvent?.contentOffset?.y ?? 0);
+                      onScroll={mainScrollOnEvent}
+                      onScrollBeginDrag={(e: any) => {
+                        cancelSmoothScroll();
+                        clearProgrammaticScrollTimer();
+                        isProgrammaticScrollRef.current = false;
+                        isScrollGestureInFlightRef.current = true;
+                        isFingerDraggingScrollRef.current = true;
+                        const y = Math.max(0, e?.nativeEvent?.contentOffset?.y ?? 0);
+                        dragStartedBelowCollapseRef.current = y > collapseScrollDistance + 8;
+                        scrollYRef.current = y;
+                        if (y > 4 && isAtTopRef.current) {
+                          isAtTopRef.current = false;
+                          setIsAtTop(false);
+                        }
                       }}
-                      onScrollBeginDrag={(e) => {
-                        updateTopScrollState(e?.nativeEvent?.contentOffset?.y ?? 0);
+                      onScrollEndDrag={(e: any) => {
+                        const y = Math.max(0, e?.nativeEvent?.contentOffset?.y ?? 0);
+                        const vy = e?.nativeEvent?.velocity?.y ?? 0;
+                        isFingerDraggingScrollRef.current = false;
+                        if ((y > 4 || vy > 0.05) && isAtTopRef.current) {
+                          isAtTopRef.current = false;
+                          setIsAtTop(false);
+                        }
+                        if (Math.abs(vy) < 0.08 || (y <= 1 && vy <= 0)) {
+                          dragStartedBelowCollapseRef.current = false;
+                          isScrollGestureInFlightRef.current = false;
+                          syncScrollThresholdStates(y);
+                          snapHeroScrollIfStationary(y);
+                        }
                       }}
-                      onScrollEndDrag={(e) => {
-                        updateTopScrollState(e?.nativeEvent?.contentOffset?.y ?? 0);
-                      }}
-                      onMomentumScrollEnd={(e) => {
-                        updateTopScrollState(e?.nativeEvent?.contentOffset?.y ?? 0);
+                      onMomentumScrollEnd={(e: any) => {
+                        const y = Math.max(0, e?.nativeEvent?.contentOffset?.y ?? 0);
+                        dragStartedBelowCollapseRef.current = false;
+                        isFingerDraggingScrollRef.current = false;
+                        isScrollGestureInFlightRef.current = false;
+                        syncScrollThresholdStates(y);
+                        snapHeroScrollIfStationary(y);
                       }}
                       onLayout={(e) => {
-                        const { y, height: h } = e.nativeEvent.layout;
-                        if (!isInlinePreview) {
-                          updateArtworkLayoutMetric('scrollY', y);
-                        }
-                        if (h > 400 && Math.abs(h - viewportHeight) > 10) {
-                          setViewportHeight(h);
+                        const { height: h } = e.nativeEvent.layout;
+                        const bodyH = h - headerLayoutHeight;
+                        if (bodyH > 400 && Math.abs(bodyH - viewportHeight) > 10) {
+                          setViewportHeight(bodyH);
                         }
                       }}
                     >
+                      <View pointerEvents="none" style={{ height: headerLayoutHeight }} />
                       {/* 1. SEÇÃO HERO DO PLAYER (Layout ergonômico: thumb zone inferior) */}
                       <View style={[styles.heroSection, { minHeight: viewportHeight - 64 }]}>
                         {/* Capa expansiva em carrossel: revela capa anterior/próxima ao arrastar */}
@@ -3018,32 +4032,49 @@ export default function NowPlayingModal({
                             }}
                           >
                             <Animated.View
-                              style={[
-                                styles.artworkWrapper,
-                                {
-                                  opacity: swipeTranslateX.interpolate({
-                                    inputRange: [-SCREEN_WIDTH * 0.5, 0, SCREEN_WIDTH * 0.5],
-                                    outputRange: [0.45, 1, 0.45],
-                                    extrapolate: 'clamp',
-                                  }),
-                                  transform: [{ scale: scaleAnim }, { translateX: swipeTranslateX }],
-                                },
-                              ]}
+                              style={{ opacity: scrollCollapseInterpolations.inScrollArtworkFade }}
                             >
-                              {renderArtworkVisual(track, true)}
+                              <Animated.View
+                                style={[
+                                  styles.artworkWrapper,
+                                  {
+                                    opacity: swipeTranslateX.interpolate({
+                                      inputRange: [-SCREEN_WIDTH * 0.5, 0, SCREEN_WIDTH * 0.5],
+                                      outputRange: [0.45, 1, 0.45],
+                                      extrapolate: 'clamp',
+                                    }),
+                                    transform: [{ scale: scaleAnim }, { translateX: swipeTranslateX }],
+                                  },
+                                ]}
+                              >
+                                {renderArtworkVisual(track, true)}
+                              </Animated.View>
                             </Animated.View>
                           </Animated.View>
                         </View>
 
-                        {/* Bloco de Controles aproximado da parte inferior (Thumb Zone natural) */}
+                        {/* Bloco de Controles aproximado da parte inferior (Thumb Zone natural — 1:1 com scroll, sem invadir Letras) */}
                         <Animated.View
                           style={[
                             styles.heroControlsArea,
                             { opacity: morphInterpolations.expandedControlsOpacity },
                           ]}
+                          onLayout={(e) => {
+                            const h = Math.round(e.nativeEvent.layout.height);
+                            if (!isInlinePreview && h > 160 && Math.abs(h - heroControlsHeight) > 2) {
+                              setHeroControlsHeight(h);
+                            }
+                          }}
                         >
                           {/* Metadados da Faixa: Título com Chevron, Artista e Botão de Favoritar */}
-                          <View style={styles.metadataRow}>
+                          <Animated.View
+                            testID="hero-metadata-row"
+                            pointerEvents={isStickyHeaderActive ? 'none' : 'auto'}
+                            style={[
+                              styles.metadataRow,
+                              { opacity: scrollCollapseInterpolations.heroMetadataScrollOpacity },
+                            ]}
+                          >
                             <Animated.View
                               style={[
                                 styles.titleCol,
@@ -3113,15 +4144,25 @@ export default function NowPlayingModal({
                                 />
                               </TouchableOpacity>
                             )}
-                          </View>
+                          </Animated.View>
 
-                          {/* Scrubber de Progresso Interativo isolado com useProgress */}
+                          {/* Controles inferiores que dissolvem durante a transição de scroll (após ~44% do scroll, estilo YT Music) */}
+                          <Animated.View
+                            testID="hero-transport-controls"
+                            pointerEvents={isStickyHeaderActive ? 'none' : 'auto'}
+                            style={{ opacity: scrollCollapseInterpolations.transportControlsScrollOpacity }}
+                          >
+                          {/* Scrubber de Progresso Interativo isolado com useGatedProgress */}
                           <PlayerProgressSection
                             trackDuration={track.duration}
                             fallbackPosition={fallbackPosition}
                             onSeek={onSeek}
                             scrubberPanRef={attachRefs ? scrubberPanRef : dummyScrubberPanRef}
                             onScrubbingChange={handleScrubbingChange}
+                            active={!persistentMode || effectiveModalActive}
+                            pausedRef={isMorphBusyRef}
+                            seedRef={lastKnownProgressRef}
+                            deferFirstPollMs={persistentMode ? PLAYER_OPEN_MS + 30 : 0}
                           />
 
                           {/* Controles Principais de Reprodução: Linha de 5 Botões no Thumb Zone */}
@@ -3292,31 +4333,44 @@ export default function NowPlayingModal({
                               />
                             </TouchableOpacity>
                           </View>
+                          </Animated.View>
                         </Animated.View>
                       </View>
 
-                      {/* 2. CARD DE LETRAS (Componente desacoplado e memoizado) */}
-                      <Animated.View style={{ opacity: morphInterpolations.expandedControlsOpacity }}>
-                        <PlayerLyricsSection
-                          track={track}
-                          fallbackPosition={fallbackPosition}
-                          lyricsPayload={lyricsPayload}
-                          syncedLyricsProp={syncedLyrics}
-                          isLoading={isLoadingLyrics}
-                          isExpanded={isLyricsExpanded}
-                          onToggleExpand={handleLyricsToggleExpand}
-                          onHeaderPress={handleLyricsHeaderPress}
-                          onRetry={handleLyricsRetry}
-                          ambientColor={ambientColor}
-                          onCardLayout={handleLyricsCardLayout}
-                          variant="card"
-                        />
-                      </Animated.View>
+                      {/* 2. CARD DE LETRAS (Medido diretamente como filho do ScrollView para Y real) */}
+                      <View
+                        onLayout={(e) => {
+                          const y = e.nativeEvent.layout.y;
+                          if (y > 200) {
+                            handleLyricsCardLayout(y);
+                          }
+                        }}
+                      >
+                        <Animated.View style={{ opacity: morphInterpolations.expandedControlsOpacity }}>
+                          <PlayerLyricsSection
+                            track={track}
+                            fallbackPosition={fallbackPosition}
+                            lyricsPayload={lyricsPayload}
+                            syncedLyricsProp={syncedLyrics}
+                            isLoading={isLoadingLyrics}
+                            isExpanded={isLyricsExpanded}
+                            onToggleExpand={handleLyricsToggleExpand}
+                            onHeaderPress={handleLyricsHeaderPress}
+                            onRetry={handleLyricsRetry}
+                            ambientColor={ambientColor}
+                            variant="card"
+                            active={!persistentMode || effectiveModalActive}
+                            pausedRef={isMorphBusyRef}
+                            seedRef={lastKnownProgressRef}
+                            deferFirstPollMs={persistentMode ? PLAYER_OPEN_MS + 50 : 0}
+                          />
+                        </Animated.View>
+                      </View>
 
-                      {/* 3. CARD DE RELACIONADOS E SOBRE O ARTISTA */}
+                      {/* 3. SEÇÃO SOBRE O ARTISTA (Aberta direto no fundo dominante, sem card pesado) */}
                       <Animated.View
                         style={[
-                          styles.cardDeckArtistCard,
+                          styles.cardDeckArtistSection,
                           { opacity: morphInterpolations.expandedControlsOpacity },
                         ]}
                         onLayout={(e) => {
@@ -3324,7 +4378,26 @@ export default function NowPlayingModal({
                           setCardPositions((prev) => ({ ...prev, related: y }));
                         }}
                       >
-                        <Text style={styles.cardDeckCardTitle}>Sobre o artista</Text>
+                        <View style={styles.cardDeckArtistHeader}>
+                          <Text style={styles.cardDeckSectionTitle}>Sobre o artista</Text>
+                          {canOpenArtistProfile && (
+                            <TouchableOpacity
+                              style={styles.cardDeckArtistProfileLink}
+                              onPress={() =>
+                                openArtistCredit({
+                                  name: artistProfile?.name || effectiveArtistName,
+                                  id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
+                                })
+                              }
+                              activeOpacity={0.7}
+                              accessibilityRole="button"
+                              accessibilityLabel="Ver perfil do artista"
+                            >
+                              <Text style={styles.cardDeckArtistProfileLinkText}>Ver perfil</Text>
+                              <ChevronRight color="rgba(255, 255, 255, 0.72)" size={15} />
+                            </TouchableOpacity>
+                          )}
+                        </View>
 
                         <TouchableOpacity
                           style={styles.cardDeckArtistHero}
@@ -3351,7 +4424,7 @@ export default function NowPlayingModal({
                                 accessibilityLabel={`Foto de ${track.artist || 'Artista'}`}
                               />
                             ) : (
-                              <Sparkles color="#FFFFFF" size={24} />
+                              <Sparkles color="#FFFFFF" size={20} />
                             )}
                           </View>
                           <View style={styles.cardDeckArtistMeta}>
@@ -3359,46 +4432,62 @@ export default function NowPlayingModal({
                               {artistProfile?.name || effectiveArtistName}
                             </Text>
                             <Text style={styles.cardDeckArtistSub} numberOfLines={1}>
-                              {`${
-                                (artistProfile?.monthlyListenersText &&
-                                  artistProfile.monthlyListenersText.toLowerCase() !== 'artista'
-                                  ? artistProfile.monthlyListenersText
-                                  : undefined) ||
+                              {(artistProfile?.monthlyListenersText &&
+                                artistProfile.monthlyListenersText.toLowerCase() !== 'artista'
+                                ? artistProfile.monthlyListenersText
+                                : undefined) ||
                                 artistProfile?.subscriberCountText ||
-                                'Artista Verificado'
-                              } • Explorar discografia e canais recomendados`}
+                                'Artista Verificado'}
                             </Text>
                           </View>
-                          <ChevronRight color="#AAAAAA" size={20} />
                         </TouchableOpacity>
 
-                        <Text style={styles.cardDeckArtistBio}>
-                          {artistProfile?.bio ||
-                            'Ouça os maiores sucessos, novas faixas e mergulhe na rádio personalizada com base nas suas preferências musicais.'}
-                        </Text>
-
-                        <View style={styles.cardDeckDivider} />
-
-                        <Text style={styles.cardDeckSectionHeading}>Você também pode gostar</Text>
-
-                        {/* Ação 1: Rádio da Música (Track Radio) */}
-                        <View style={styles.cardDeckRelatedCard}>
-                          <View style={styles.cardDeckRelatedLeft}>
-                            <View style={styles.cardDeckRelatedIconBadge}>
-                              <Music2 color="#FFFFFF" size={20} />
-                            </View>
-                            <View style={styles.cardDeckRelatedInfo}>
-                              <Text style={styles.cardDeckRelatedTrackTitle} numberOfLines={1}>
-                                {`Mix Especial de ${resolvedTrackMeta.cleanTitle || track.title || 'Músicas'}`}
+                        {(() => {
+                          const artistBioText =
+                            artistProfile?.bio ||
+                            'Ouça os maiores sucessos, novas faixas e mergulhe na rádio personalizada com base nas suas preferências musicais.';
+                          const isLongBio = artistBioText.length > 165;
+                          return (
+                            <>
+                              <Text
+                                style={styles.cardDeckArtistBio}
+                                numberOfLines={isArtistBioExpanded ? undefined : 4}
+                              >
+                                {artistBioText}
                               </Text>
-                              <Text style={styles.cardDeckRelatedSubtitle}>
-                                Sonary Smart Radio
-                              </Text>
-                            </View>
-                          </View>
+                              {isLongBio && (
+                                <TouchableOpacity
+                                  style={styles.cardDeckBioToggleBtn}
+                                  onPress={() => setIsArtistBioExpanded((prev) => !prev)}
+                                  activeOpacity={0.75}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={
+                                    isArtistBioExpanded ? 'Mostrar menos da biografia' : 'Ler mais da biografia'
+                                  }
+                                >
+                                  <Text style={styles.cardDeckBioToggleText}>
+                                    {isArtistBioExpanded ? 'Mostrar menos' : 'Ler mais'}
+                                  </Text>
+                                </TouchableOpacity>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </Animated.View>
 
+                      {/* 4. SEÇÃO VOCÊ TAMBÉM PODE GOSTAR (Chips de rádio + lista limpa nativa sem caixas) */}
+                      <Animated.View
+                        style={[
+                          styles.cardDeckRelatedSection,
+                          { opacity: morphInterpolations.expandedControlsOpacity },
+                        ]}
+                      >
+                        <Text style={styles.cardDeckRelatedSectionTitle}>Você também pode gostar</Text>
+
+                        {/* Chips compactos de Rádio (sem caixas pesadas) */}
+                        <View style={styles.radioChipsRow}>
                           <TouchableOpacity
-                            style={styles.cardDeckPlayCircle}
+                            style={styles.radioChipButton}
                             onPress={() => {
                               if (onStartTrackRadio) {
                                 onStartTrackRadio();
@@ -3406,61 +4495,51 @@ export default function NowPlayingModal({
                                 onTogglePlay();
                               }
                             }}
+                            activeOpacity={0.75}
                             accessibilityRole="button"
                             accessibilityLabel="Tocar mix relacionado"
                           >
                             {isLoadingRadio ? (
-                              <ActivityIndicator color="#030303" size="small" />
+                              <ActivityIndicator color="#FFFFFF" size="small" />
                             ) : (
-                              <Play color="#030303" size={16} fill="#030303" style={{ marginLeft: 2 }} />
+                              <Sparkles color="#FFFFFF" size={14} />
                             )}
+                            <Text style={styles.radioChipText} numberOfLines={1}>
+                              Sonary Smart Radio
+                            </Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={[styles.radioChipButton, { flexShrink: 1 }]}
+                            onPress={() => {
+                              if (onStartArtistRadio) {
+                                onStartArtistRadio(
+                                  effectiveArtistName,
+                                  artistProfile?.channelId
+                                );
+                              } else {
+                                onTogglePlay();
+                              }
+                            }}
+                            activeOpacity={0.75}
+                            accessibilityRole="button"
+                            accessibilityLabel="Iniciar rádio do artista"
+                          >
+                            <Radio color="#FFFFFF" size={14} />
+                            <Text style={styles.radioChipText} numberOfLines={1}>
+                              {`Rádio de ${effectiveArtistName}`}
+                            </Text>
                           </TouchableOpacity>
                         </View>
 
-                        {/* Ação 2: Rádio do Artista (Artist Radio) */}
-                        <TouchableOpacity
-                          style={styles.cardDeckRelatedCard}
-                          onPress={() => {
-                            if (onStartArtistRadio) {
-                              onStartArtistRadio(
-                                effectiveArtistName,
-                                artistProfile?.channelId
-                              );
-                            } else {
-                              onTogglePlay();
-                            }
-                          }}
-                          activeOpacity={0.8}
-                          accessibilityRole="button"
-                          accessibilityLabel="Iniciar rádio do artista"
-                        >
-                          <View style={styles.cardDeckRelatedLeft}>
-                            <View style={[styles.cardDeckRelatedIconBadge, { backgroundColor: '#333333' }]}>
-                              <Radio color="#FFFFFF" size={20} />
-                            </View>
-                            <View style={styles.cardDeckRelatedInfo}>
-                              <Text style={styles.cardDeckRelatedTrackTitle} numberOfLines={1}>
-                                {`Rádio de ${effectiveArtistName}`}
-                              </Text>
-                              <Text style={styles.cardDeckRelatedSubtitle}>
-                                Descobertas e faixas similares
-                              </Text>
-                            </View>
-                          </View>
-
-                          <View style={styles.cardDeckPillBadge}>
-                            <Text style={styles.cardDeckPillBadgeText}>Mix Contínuo</Text>
-                          </View>
-                        </TouchableOpacity>
-
-                        {/* Lista Dinâmica de Faixas Relacionadas Reais */}
+                        {/* Lista Dinâmica de Faixas Relacionadas Reais (linhas limpas nativas) */}
                         {(isLoadingRelated || isFetchingRelated) &&
                           effectiveRelatedTracks.length === 0 ? (
                           <View style={styles.relatedSkeletonWrap}>
                             <TrackRowSkeleton
                               count={4}
-                              thumbnailSize={40}
-                              thumbnailRadius={8}
+                              thumbnailSize={48}
+                              thumbnailRadius={6}
                               horizontalPadding={0}
                               showDuration={false}
                             />
@@ -3472,9 +4551,9 @@ export default function NowPlayingModal({
                             return (
                               <TouchableOpacity
                                 key={`${relTrack.id}-${rIdx}`}
-                                style={styles.cardDeckRelatedCard}
+                                style={styles.cardDeckRelatedRow}
                                 onPress={() => onPlayRelatedTrack?.(relTrack)}
-                                activeOpacity={isRelatedUnavailableOffline ? 0.5 : 0.8}
+                                activeOpacity={isRelatedUnavailableOffline ? 0.5 : 0.75}
                                 accessibilityRole="button"
                                 accessibilityLabel={
                                   isRelatedUnavailableOffline
@@ -3500,8 +4579,8 @@ export default function NowPlayingModal({
                                       resizeMode="cover"
                                     />
                                   ) : (
-                                    <View style={styles.cardDeckRelatedIconBadge}>
-                                      <Music2 color="#FFFFFF" size={18} />
+                                    <View style={styles.relatedThumbFallback}>
+                                      <Music2 color="rgba(255, 255, 255, 0.55)" size={18} />
                                     </View>
                                   )}
                                   <View style={styles.cardDeckRelatedInfo}>
@@ -3539,25 +4618,230 @@ export default function NowPlayingModal({
                                       e?.stopPropagation?.();
                                       onAddRelatedToQueue(relTrack);
                                     }}
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                                     accessibilityRole="button"
                                     accessibilityLabel={`Adicionar ${relTrack.title} à fila`}
                                   >
-                                    <ListPlus color="#FFFFFF" size={18} />
+                                    <ListPlus color="rgba(255, 255, 255, 0.78)" size={19} />
                                   </TouchableOpacity>
                                 ) : (
-                                  <View style={styles.cardDeckPlayCircle}>
-                                    <Play color="#030303" size={14} fill="#030303" style={{ marginLeft: 2 }} />
-                                  </View>
+                                  <Play color="rgba(255, 255, 255, 0.85)" size={16} fill="rgba(255, 255, 255, 0.85)" />
                                 )}
                               </TouchableOpacity>
                             );
                           })
                         )}
                       </Animated.View>
-                    </GHScrollView>
+                    </Animated.ScrollView>
+                    </NativeViewGestureHandler>
                   </Animated.View>
                 </PanGestureHandler>
               </SafeAreaView>
+
+              {/* Sticky Top Mini-Player Header (Frames 5 -> 6 quando o usuário desce para Letras/Artista) */}
+              <Animated.View
+                pointerEvents={isStickyHeaderActive ? 'box-none' : 'none'}
+                style={[
+                  styles.stickyCollapsedOuter,
+                  { opacity: morphInterpolations.expandedControlsOpacity },
+                ]}
+              >
+                <PanGestureHandler
+                  testID="sticky-header-expand-pan"
+                  enabled={attachRefs && isStickyHeaderActive}
+                  activeOffsetY={6}
+                  failOffsetY={-10}
+                  failOffsetX={[-20, 20]}
+                  onGestureEvent={handleStickyHeaderPanMove}
+                  onHandlerStateChange={handleStickyHeaderPanStateChange}
+                >
+                <View
+                  collapsable={false}
+                  pointerEvents={isStickyHeaderActive ? 'box-none' : 'none'}
+                >
+                <View
+                  pointerEvents={isStickyHeaderActive ? 'auto' : 'none'}
+                  testID="player-sticky-collapsed-header"
+                  style={[styles.stickyCollapsedHeader, { paddingTop: stickyTopInset }]}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      StyleSheet.absoluteFillObject,
+                      styles.stickyCollapsedSurface,
+                      {
+                        backgroundColor: stickyHeaderBgColor,
+                        opacity: scrollCollapseInterpolations.stickyBarSurfaceOpacity,
+                      },
+                    ]}
+                  />
+
+                  <View style={styles.stickyCollapsedRow}>
+                    <TouchableOpacity
+                      style={styles.stickyCollapsedLeftTap}
+                      onPress={scrollBackToHeroTop}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Voltar para o topo do player"
+                      testID="sticky-header-expand-top"
+                    >
+                      <View style={styles.stickyCollapsedThumbSpacer} />
+
+                      <Animated.View
+                        style={[
+                          styles.stickyCollapsedMetaCol,
+                          {
+                            opacity: scrollCollapseInterpolations.stickyBarContentOpacity,
+                            transform: [
+                              { translateX: scrollCollapseInterpolations.stickyBarMetaTranslateX },
+                            ],
+                          },
+                        ]}
+                      >
+                        <Text style={styles.stickyCollapsedTitle} numberOfLines={1}>
+                          {track.title || 'Música'}
+                        </Text>
+                        <Text style={styles.stickyCollapsedArtist} numberOfLines={1}>
+                          {track.artist || 'Artista'}
+                        </Text>
+                      </Animated.View>
+                    </TouchableOpacity>
+
+                    <Animated.View
+                      style={[
+                        styles.stickyCollapsedActions,
+                        { opacity: scrollCollapseInterpolations.stickyBarContentOpacity },
+                      ]}
+                    >
+                      {onToggleFavorite && (
+                        <TouchableOpacity
+                          style={styles.stickyCollapsedActionBtn}
+                          onPress={onToggleFavorite}
+                          hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                          accessibilityRole="button"
+                          accessibilityLabel={
+                            isFavorite ? 'Descurtir no mini topo' : 'Curtir no mini topo'
+                          }
+                          testID="sticky-header-favorite-btn"
+                        >
+                          <Heart
+                            color={isFavorite ? '#FF0000' : '#FFFFFF'}
+                            fill={isFavorite ? '#FF0000' : 'transparent'}
+                            size={20}
+                          />
+                        </TouchableOpacity>
+                      )}
+
+                      <TouchableOpacity
+                        style={styles.stickyCollapsedActionBtn}
+                        onPress={onTogglePlay}
+                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isPlaying ? 'Pausar no mini topo' : 'Reproduzir no mini topo'
+                        }
+                        testID="sticky-header-play-btn"
+                      >
+                        {isBuffering ? (
+                          <ActivityIndicator color="#FFFFFF" size="small" />
+                        ) : isPlaying ? (
+                          <Pause
+                            color="#FFFFFF"
+                            size={22}
+                            fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                            strokeWidth={isOutlineButtons ? 1.85 : 2}
+                          />
+                        ) : (
+                          <Play
+                            color="#FFFFFF"
+                            size={22}
+                            fill={isOutlineButtons ? 'none' : '#FFFFFF'}
+                            strokeWidth={isOutlineButtons ? 1.85 : 2}
+                            style={{ marginLeft: 1.5 }}
+                          />
+                        )}
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.stickyCollapsedActionBtn}
+                        onPress={openQueueSheet}
+                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                        accessibilityRole="button"
+                        accessibilityLabel="Abrir fila pelo topo"
+                        testID="sticky-header-queue-btn"
+                      >
+                        <ListMusic color="#FFFFFF" size={20} strokeWidth={2} />
+                      </TouchableOpacity>
+                    </Animated.View>
+                  </View>
+                </View>
+
+                {/* Borda superior arredondada da folha de leitura (desce 1:1 com Letras e estaciona acoplada em y >= S) */}
+                <Animated.View
+                  pointerEvents={isStickyHeaderActive ? 'auto' : 'none'}
+                  accessible={false}
+                  testID="sticky-sheet-rounded-cap"
+                  style={[
+                    styles.stickySheetCapOuter,
+                    {
+                      opacity: scrollCollapseInterpolations.sheetRiseOpacity,
+                      transform: [{ translateY: scrollCollapseInterpolations.sheetTopTranslateY }],
+                    },
+                  ]}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      StyleSheet.absoluteFillObject,
+                      {
+                        backgroundColor: stickyHeaderBgColor,
+                        opacity: scrollCollapseInterpolations.sheetDockedCornerOpacity,
+                      },
+                    ]}
+                  />
+                  <View
+                    style={[
+                      styles.stickySheetCapInner,
+                      { backgroundColor: readingBgColor },
+                    ]}
+                  >
+                    <View style={styles.stickySheetCapHandle} />
+                  </View>
+                </Animated.View>
+                </View>
+                </PanGestureHandler>
+              </Animated.View>
+
+              {/* Layer B (zIndex 19, acima do Sticky Header e dos cards): assume em tHandoff e acopla em 48x48 (Frames 4->6) */}
+              <Animated.View
+                pointerEvents="none"
+                accessible={false}
+                style={[
+                  StyleSheet.absoluteFillObject,
+                  { opacity: morphInterpolations.inScrollArtworkFade, zIndex: 19 },
+                ]}
+              >
+                <Animated.View
+                  pointerEvents="none"
+                  accessible={false}
+                  testID="player-scroll-morph-artwork"
+                  style={[
+                    styles.scrollArtworkOverlay,
+                    {
+                      top: morphArtworkTop,
+                      left: (SCREEN_WIDTH - ARTWORK_BOX_SIZE) / 2,
+                      opacity: scrollCollapseInterpolations.scrollArtworkOpacity,
+                      transform: [
+                        { translateX: scrollCollapseInterpolations.scrollArtworkTranslateX },
+                        { translateY: scrollCollapseInterpolations.scrollArtworkTranslateY },
+                        { scale: scrollCollapseInterpolations.scrollArtworkScale },
+                      ],
+                    },
+                  ]}
+                >
+                  {renderScrollArtworkLayerContent('scroll-morph')}
+                </Animated.View>
+              </Animated.View>
 
               <Animated.View
                 pointerEvents="none"
@@ -3655,6 +4939,9 @@ export default function NowPlayingModal({
                   <CompactMiniBarProgress
                     trackDuration={track.duration}
                     fallbackPosition={fallbackPosition}
+                    active={!persistentMode || !effectiveModalActive}
+                    pausedRef={isMorphBusyRef}
+                    onProgressSample={handleCompactProgressSample}
                   />
                 </Animated.View>
               </Animated.View>
@@ -4383,6 +5670,114 @@ const styles = StyleSheet.create({
     backgroundColor: '#161616',
     zIndex: 25,
   },
+  scrollArtworkOverlay: {
+    position: 'absolute',
+    width: ARTWORK_BOX_SIZE,
+    height: ARTWORK_BOX_SIZE,
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#161616',
+  },
+  scrollArtworkTopScrim: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '28%',
+  },
+  scrollArtworkBottomBlend: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    height: '52%',
+  },
+  headerOverlayWrapper: {
+    position: 'absolute',
+    top: 0,
+    left: 20,
+    right: 20,
+    zIndex: 12,
+  },
+  stickyCollapsedOuter: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 18,
+  },
+  stickyCollapsedHeader: {
+    width: '100%',
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  stickyCollapsedSurface: {},
+  stickySheetCapOuter: {
+    width: '100%',
+    height: 16,
+    overflow: 'hidden',
+  },
+  stickySheetCapInner: {
+    width: '100%',
+    height: 28,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    alignItems: 'center',
+    paddingTop: 7,
+  },
+  stickySheetCapHandle: {
+    width: 34,
+    height: 3.5,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+  },
+  stickyCollapsedRow: {
+    height: STICKY_HEADER_BAR_HEIGHT,
+    paddingHorizontal: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  stickyCollapsedLeftTap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    minWidth: 0,
+    marginRight: 8,
+  },
+  stickyCollapsedThumbSpacer: {
+    width: STICKY_THUMB_SIZE,
+    height: STICKY_THUMB_SIZE,
+  },
+  stickyCollapsedMetaCol: {
+    flex: 1,
+    marginLeft: 12,
+    justifyContent: 'center',
+    minWidth: 0,
+  },
+  stickyCollapsedTitle: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: -0.1,
+  },
+  stickyCollapsedArtist: {
+    fontSize: 12.5,
+    fontWeight: '400',
+    color: '#B3B3B3',
+    marginTop: 1,
+  },
+  stickyCollapsedActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  stickyCollapsedActionBtn: {
+    width: 38,
+    height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   compactMiniBar: {
     position: 'absolute',
     top: 0,
@@ -4499,6 +5894,8 @@ const styles = StyleSheet.create({
   },
   minimizeButton: {
     padding: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   headerCenter: {
     flex: 1,
@@ -4520,6 +5917,15 @@ const styles = StyleSheet.create({
   },
   headerAction: {
     padding: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerCornerBtnBackdrop: {
+    position: 'absolute',
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(0, 0, 0, 0.48)',
   },
   centerStageContainer: {
     alignItems: 'center',
@@ -4718,78 +6124,127 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '500',
   },
-  cardDeckArtistCard: {
-    backgroundColor: 'rgba(0, 0, 0, 0.52)',
-    borderRadius: 24,
-    padding: 20,
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.09)',
+  cardDeckArtistSection: {
+    paddingTop: 10,
+    paddingBottom: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  cardDeckArtistHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  cardDeckSectionTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: -0.2,
+  },
+  cardDeckArtistProfileLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingVertical: 4,
+    paddingLeft: 8,
+  },
+  cardDeckArtistProfileLinkText: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontSize: 13,
+    fontWeight: '600',
   },
   cardDeckArtistHero: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: 12,
-    marginBottom: 10,
+    marginBottom: 12,
   },
   cardDeckArtistAvatar: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: '#FF0000',
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 14,
+    marginRight: 12,
     overflow: 'hidden',
   },
   cardDeckArtistAvatarImg: {
     width: '100%',
     height: '100%',
-    borderRadius: 25,
+    borderRadius: 24,
   },
   cardDeckArtistMeta: {
     flex: 1,
-    marginRight: 8,
   },
   cardDeckArtistName: {
     color: '#FFFFFF',
-    fontSize: 18,
+    fontSize: 16.5,
     fontWeight: '700',
+    letterSpacing: -0.2,
   },
   cardDeckArtistSub: {
-    color: '#AAAAAA',
-    fontSize: 12,
+    color: 'rgba(255, 255, 255, 0.62)',
+    fontSize: 12.5,
+    fontWeight: '500',
     marginTop: 2,
   },
   cardDeckArtistBio: {
-    color: '#CCCCCC',
-    fontSize: 13,
-    lineHeight: 18,
-    marginTop: 4,
-    marginBottom: 12,
+    color: 'rgba(255, 255, 255, 0.74)',
+    fontSize: 13.5,
+    lineHeight: 20,
   },
-  cardDeckDivider: {
-    height: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
-    marginVertical: 14,
+  cardDeckBioToggleBtn: {
+    alignSelf: 'flex-start',
+    marginTop: 8,
+    paddingVertical: 2,
   },
-  cardDeckSectionHeading: {
+  cardDeckBioToggleText: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 12.5,
     fontWeight: '700',
-    marginBottom: 10,
-    letterSpacing: 0.2,
   },
-  cardDeckRelatedCard: {
+  cardDeckRelatedSection: {
+    paddingTop: 22,
+    paddingBottom: 8,
+  },
+  cardDeckRelatedSectionTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: -0.2,
+    marginBottom: 14,
+  },
+  radioChipsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 14,
+  },
+  radioChipButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  radioChipText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  cardDeckRelatedRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: 'rgba(255, 255, 255, 0.045)',
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.06)',
+    paddingVertical: 9,
   },
   cardDeckRelatedLeft: {
     flexDirection: 'row',
@@ -4799,66 +6254,45 @@ const styles = StyleSheet.create({
     minWidth: 0,
     marginRight: 10,
   },
-  cardDeckRelatedIconBadge: {
-    width: 40,
-    height: 40,
-    borderRadius: 8,
-    backgroundColor: '#FF0000',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   cardDeckRelatedInfo: {
     flex: 1,
     minWidth: 0,
   },
   cardDeckRelatedTrackTitle: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 14.5,
     fontWeight: '600',
   },
   cardDeckRelatedMetaRow: {
     marginTop: 2,
   },
   cardDeckRelatedSubtitle: {
-    color: '#AAAAAA',
-    fontSize: 12,
+    color: 'rgba(255, 255, 255, 0.60)',
+    fontSize: 12.5,
   },
   relatedDurationText: {
-    color: '#AAAAAA',
+    color: 'rgba(255, 255, 255, 0.50)',
     fontSize: 12,
     fontVariant: ['tabular-nums'],
     flexShrink: 0,
     marginRight: 10,
   },
-  cardDeckPlayCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: '#FFFFFF',
+  relatedThumbImg: {
+    width: 48,
+    height: 48,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  relatedThumbFallback: {
+    width: 48,
+    height: 48,
+    borderRadius: 6,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  cardDeckPillBadge: {
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  cardDeckPillBadgeText: {
-    color: '#AAAAAA',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  relatedThumbImg: {
-    width: 40,
-    height: 40,
-    borderRadius: 8,
-    backgroundColor: '#222222',
-  },
   relatedQueueAddBtn: {
-    padding: 8,
-    borderRadius: 16,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    padding: 6,
   },
   relatedSkeletonWrap: {
     marginTop: 4,
@@ -5286,14 +6720,14 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.4,
     shadowRadius: 10,
-    elevation: 8,
+    // Evita artefato de sombra octogonal do HWUI do Android quando o botão preenchido entra em opacity < 1
+    elevation: 0,
   },
   mainPlayButtonOutline: {
     backgroundColor: 'transparent',
     borderWidth: 1.5,
     borderColor: '#FFFFFF',
     shadowOpacity: 0,
-    elevation: 0,
   },
   sheetTabsRow: {
     flexDirection: 'row',

@@ -222,6 +222,9 @@ Module._load = function (request, parent, isMain) {
       PanGestureHandler: React.forwardRef((props, ref) =>
         React.createElement('PanGestureHandler', { ...props, ref }, props.children)
       ),
+      NativeViewGestureHandler: React.forwardRef((props, ref) =>
+        React.createElement('NativeViewGestureHandler', { ...props, ref }, props.children)
+      ),
       ScrollView: React.forwardRef((props, ref) =>
         React.createElement('ScrollView', { ...props, ref }, props.children)
       ),

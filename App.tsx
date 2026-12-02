@@ -94,7 +94,7 @@ import {
   DRAWER_SHELL_TRANSLATE_RATIO,
   SideDrawerMenu,
 } from './components/SideDrawerMenu';
-import { getEaseOutCubic, theme } from './theme';
+import { getEaseOutCubic, getPlayerMorphEasing, PLAYER_OPEN_MS, theme } from './theme';
 import {
   AlertCircle,
   Download,
@@ -549,12 +549,18 @@ export default function App() {
       : defaultCollapseDistance;
   const modalTranslateY = useRef(new Animated.Value(defaultCollapseDistance)).current;
   const activeMorphAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const openMorphRafRef = useRef<number | null>(null);
   const isMiniDraggingRef = useRef(false);
   const isNowPlayingVisibleRef = useRef(isNowPlayingVisible);
   isNowPlayingVisibleRef.current = isNowPlayingVisible;
 
   useEffect(() => {
-    if (!isNowPlayingVisible && !isMiniDragging && !isMiniDraggingRef.current) {
+    if (
+      !isNowPlayingVisible &&
+      !isNowPlayingVisibleRef.current &&
+      !isMiniDragging &&
+      !isMiniDraggingRef.current
+    ) {
       modalTranslateY.setValue(collapseDistance);
     }
   }, [collapseDistance, isMiniDragging, isNowPlayingVisible, modalTranslateY]);
@@ -1864,9 +1870,19 @@ export default function App() {
   isPlaylistDetailVisibleRef.current = isPlaylistDetailVisible;
   const isOpeningPlaylistRef = useRef<boolean>(false);
 
+  const cancelPendingOpenMorphRaf = useCallback(() => {
+    if (openMorphRafRef.current !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(openMorphRafRef.current);
+      }
+      openMorphRafRef.current = null;
+    }
+  }, []);
+
   const openNowPlayingPlayer = useCallback(
     (fromDrag = false) => {
       lastBackExitPressRef.current = 0;
+      cancelPendingOpenMorphRaf();
       activeMorphAnimRef.current?.stop();
       activeMorphAnimRef.current = null;
       isMiniDraggingRef.current = false;
@@ -1875,36 +1891,72 @@ export default function App() {
       } else if (!isNowPlayingVisibleRef.current) {
         modalTranslateY.setValue(collapseDistance);
       }
+      if (isPersistentPlayerEnv && !fromDrag && typeof requestAnimationFrame === 'function') {
+        isNowPlayingVisibleRef.current = true;
+        const anim = Animated.timing(modalTranslateY, {
+          toValue: 0,
+          duration: PLAYER_OPEN_MS,
+          easing: getPlayerMorphEasing(Easing),
+          useNativeDriver: true,
+        });
+        activeMorphAnimRef.current = anim;
+        anim.start(({ finished }) => {
+          if (activeMorphAnimRef.current === anim) {
+            activeMorphAnimRef.current = null;
+          }
+          if (finished !== false) {
+            isMiniDraggingRef.current = false;
+          }
+        });
+        openMorphRafRef.current = requestAnimationFrame(() => {
+          openMorphRafRef.current = null;
+          setMorphEpoch((e) => e + 1);
+          setIsNowPlayingVisible(true);
+          setIsMiniDragging(false);
+        });
+        return;
+      }
       // Order matters: called from an Animated callback (no batching on old arch), so
       // clearing isMiniDragging first would render visible=false and snap the player to collapsed.
       setMorphEpoch((e) => e + 1);
       setIsNowPlayingVisible(true);
       setIsMiniDragging(false);
     },
-    [collapseDistance, modalTranslateY]
+    [cancelPendingOpenMorphRaf, collapseDistance, isPersistentPlayerEnv, modalTranslateY]
   );
 
   const closeNowPlayingImmediate = useCallback(() => {
+    cancelPendingOpenMorphRaf();
     activeMorphAnimRef.current?.stop();
     activeMorphAnimRef.current = null;
     isMiniDraggingRef.current = false;
+    isNowPlayingVisibleRef.current = false;
     setIsMiniDragging(false);
     modalTranslateY.setValue(collapseDistance);
     setIsNowPlayingVisible(false);
-  }, [collapseDistance, modalTranslateY]);
+  }, [cancelPendingOpenMorphRaf, collapseDistance, modalTranslateY]);
 
   const handleMiniDragMove = useCallback(
     (dy: number) => {
       if (!isMiniDraggingRef.current) {
         isMiniDraggingRef.current = true;
-        setIsMiniDragging(true);
+        if (!isPersistentPlayerEnv || Boolean(effectiveToastMessage)) {
+          setIsMiniDragging(true);
+        }
       }
+      cancelPendingOpenMorphRaf();
       activeMorphAnimRef.current?.stop();
       activeMorphAnimRef.current = null;
       const nextY = Math.max(0, Math.min(collapseDistance, collapseDistance + dy));
       modalTranslateY.setValue(nextY);
     },
-    [collapseDistance, modalTranslateY]
+    [
+      cancelPendingOpenMorphRaf,
+      collapseDistance,
+      effectiveToastMessage,
+      isPersistentPlayerEnv,
+      modalTranslateY,
+    ]
   );
 
   const handleMiniDragCancel = useCallback(() => {
@@ -4617,6 +4669,7 @@ export default function App() {
                 isPlaying={effectiveIsPlaying}
                 isLoadingAudio={showPlayerSpinner}
                 isBuffering={showPlayerSpinner}
+                hiddenVisuals={isPersistentPlayerEnv}
                 progressPct={
                   !nativeActiveTrack &&
                     restoredSession &&
@@ -4679,7 +4732,9 @@ export default function App() {
             isMiniDragging={isMiniDragging}
             isModalActive={isNowPlayingVisible}
             onClose={() => {
+              cancelPendingOpenMorphRaf();
               isMiniDraggingRef.current = false;
+              isNowPlayingVisibleRef.current = false;
               setIsMiniDragging(false);
               setIsNowPlayingVisible(false);
             }}

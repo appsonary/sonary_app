@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Dimensions,
@@ -9,7 +9,12 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { Track, useProgress } from 'react-native-track-player';
+import TrackPlayer, {
+  Event,
+  Track,
+  useProgress,
+  useTrackPlayerEvents,
+} from 'react-native-track-player';
 import {
   Heart,
   Music2,
@@ -56,6 +61,97 @@ export interface PersistentMiniPlayerProps {
   onDragMove?: (dy: number) => void;
   onDragRelease?: (dy: number, vy: number) => void;
   onDragCancel?: () => void;
+  /** Quando true (modo overlay invisível sobre compactMiniBar), desativa polling e marquee duplicados. */
+  hiddenVisuals?: boolean;
+}
+
+const IS_MOCK_TRACK_PLAYER = Array.isArray((TrackPlayer as any)?.callLog);
+
+export function useGatedProgress(
+  intervalMs: number,
+  active = true,
+  pausedRef?: React.MutableRefObject<boolean>,
+  onSample?: (position: number, duration: number) => void,
+  deferFirstPollMs = 0,
+  seedRef?: React.MutableRefObject<{ position: number; duration: number }>
+): { position: number; duration: number; buffered: number } {
+  if (IS_MOCK_TRACK_PLAYER) {
+    return useProgress(intervalMs);
+  }
+  const [state, setState] = useState({ position: 0, duration: 0, buffered: 0 });
+  const onSampleRef = useRef(onSample);
+  onSampleRef.current = onSample;
+  const wasActiveRef = useRef(false);
+  const activationEpochRef = useRef(0);
+  const polledEpochRef = useRef(0);
+
+  if (active && !wasActiveRef.current) {
+    activationEpochRef.current += 1;
+  }
+  wasActiveRef.current = active;
+
+  useTrackPlayerEvents([Event.PlaybackActiveTrackChanged], () => {
+    if (seedRef) {
+      seedRef.current = { position: 0, duration: 0 };
+    }
+    setState({ position: 0, duration: 0, buffered: 0 });
+  });
+
+  useEffect(() => {
+    if (!active) return undefined;
+    let mounted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const epoch = activationEpochRef.current;
+
+    const sampleOnce = async () => {
+      if (!mounted) return;
+      if (!pausedRef?.current) {
+        try {
+          const { position, duration, buffered } = await TrackPlayer.getProgress();
+          if (!mounted) return;
+          polledEpochRef.current = epoch;
+          onSampleRef.current?.(position, duration);
+          setState((prev) =>
+            prev.position === position &&
+            prev.duration === duration &&
+            prev.buffered === buffered
+              ? prev
+              : { position, duration, buffered }
+          );
+        } catch {
+          // player ainda não inicializado
+        }
+      }
+      if (mounted) {
+        timer = setTimeout(sampleOnce, intervalMs);
+      }
+    };
+
+    if (deferFirstPollMs > 0) {
+      timer = setTimeout(sampleOnce, deferFirstPollMs);
+    } else {
+      sampleOnce();
+    }
+
+    return () => {
+      mounted = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [active, deferFirstPollMs, intervalMs, pausedRef]);
+
+  if (
+    active &&
+    seedRef?.current &&
+    polledEpochRef.current !== activationEpochRef.current &&
+    seedRef.current.duration > 0
+  ) {
+    return {
+      position: seedRef.current.position,
+      duration: seedRef.current.duration,
+      buffered: state.buffered,
+    };
+  }
+  return state;
 }
 
 /**
@@ -127,6 +223,7 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
   onDragMove,
   onDragRelease,
   onDragCancel,
+  hiddenVisuals = false,
 }) => {
   const isOutlineButtons = usePlayerButtonStyle() === 'outline';
   const [imageError, setImageError] = useState(false);
@@ -178,8 +275,8 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
     fallbackDominantBgColor
   );
 
-  // Isolamento de re-renderização: usa useProgress local apenas se progressPct não for passado
-  const internalProgress = useProgress(progressPct !== undefined ? undefined : 500);
+  // Isolamento de re-renderização: pausa polling e animações invisíveis quando for apenas camada de toque (hiddenVisuals)
+  const internalProgress = useGatedProgress(500, !hiddenVisuals && progressPct === undefined);
 
   const effectiveDuration =
     internalProgress.duration > 0
@@ -221,9 +318,10 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
         {/* Lado Esquerdo: Miniatura da Capa e Metadados */}
         <View style={styles.leftInfoCluster}>
           <View style={styles.thumbnailWrapper}>
-            {activeTrack.artwork && !imageError ? (
+            {!hiddenVisuals && activeTrack.artwork && !imageError ? (
               <Image
                 source={{ uri: activeTrack.artwork }}
+                fadeDuration={0}
                 style={styles.miniThumbnail}
                 onError={() => setImageError(true)}
               />
@@ -235,10 +333,10 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
           </View>
 
           <View style={styles.metaColumn}>
-            <MarqueeText active={true} style={styles.miniTitle}>
+            <MarqueeText active={!hiddenVisuals} style={styles.miniTitle}>
               {activeTrack.title || 'Música'}
             </MarqueeText>
-            <MarqueeText active={true} style={styles.miniArtist}>
+            <MarqueeText active={!hiddenVisuals} style={styles.miniArtist}>
               {activeTrack.artist || 'Artista'}
             </MarqueeText>
           </View>

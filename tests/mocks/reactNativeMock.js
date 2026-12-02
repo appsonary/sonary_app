@@ -254,6 +254,22 @@ class AnimatedValue {
 
 const Animated = {
   Value: AnimatedValue,
+  add: (a, b) => ({
+    __getValue() {
+      const read = (v) =>
+        typeof v === 'number'
+          ? v
+          : v && typeof v.__getValue === 'function'
+            ? v.__getValue()
+            : v && typeof v._value === 'number'
+              ? v._value
+              : 0;
+      return read(a) + read(b);
+    },
+    get _value() {
+      return this.__getValue();
+    },
+  }),
   timing: (val, config) => ({
     start: (cb) => {
       if (config && config.toValue !== undefined && val && typeof val.setValue === 'function') {
@@ -305,7 +321,7 @@ const Animated = {
   Text: Text,
   Image: Image,
   ScrollView: ScrollView,
-  event: (argMapping) => (...args) => {
+  event: (argMapping, config) => (...args) => {
     const assignMapping = (pattern, payload) => {
       if (!pattern || !payload || typeof pattern !== 'object') return;
       for (const [k, target] of Object.entries(pattern)) {
@@ -323,6 +339,9 @@ const Animated = {
     };
     if (Array.isArray(argMapping)) {
       argMapping.forEach((pattern, idx) => assignMapping(pattern, args[idx]));
+    }
+    if (config && typeof config.listener === 'function') {
+      config.listener(...args);
     }
   },
   createAnimatedComponent: (Comp) => Comp,
