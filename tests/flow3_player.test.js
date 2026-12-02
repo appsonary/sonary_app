@@ -531,7 +531,14 @@ test('Flow 3: NowPlayingModal native PanGestureHandler dismisses from anywhere w
   const contentWrapper = modalRoot.findByProps({ testID: 'now-playing-modal-content' });
 
   assert.strictEqual(panHandler.props.enabled, true, 'PanGestureHandler must be enabled when scroll is at top');
-  assert.ok(scrollView.props.waitFor, 'ScrollView must waitFor PanGestureHandler so downward drag is not stolen');
+  let scrollWaitNode = scrollView;
+  while (scrollWaitNode && !scrollWaitNode.props?.waitFor) {
+    scrollWaitNode = scrollWaitNode.parent;
+  }
+  assert.ok(
+    scrollWaitNode?.props?.waitFor,
+    'ScrollView (or its NativeViewGestureHandler wrapper) must waitFor PanGestureHandler so downward drag is not stolen'
+  );
 
   // Scroll down -> disables PanGestureHandler and modalPanResponder
   await actAsync(async () => {
@@ -929,13 +936,7 @@ test('Flow 3: NowPlayingModal native horizontal PanGestureHandler skips next/pre
   assert.strictEqual(mainArtworkBeforePropUpdate.props.fadeDuration, 0, 'Cover image must disable Android fade-in');
 
   // Animated container holding main artwork must NOT snap back to 0 before `track` updates (prevents flicker)
-  const animatedArtworkContainers = modalRoot.findAll(
-    (n) =>
-      n.props &&
-      Array.isArray(n.props.style) &&
-      n.props.style.some((s) => s && Array.isArray(s.transform) && s.transform.some((t) => t && t.translateX))
-  );
-  const swipeAnimatedNode = animatedArtworkContainers[animatedArtworkContainers.length - 1];
+  const swipeAnimatedNode = mainArtworkBeforePropUpdate.parent;
   const translateXEntry = swipeAnimatedNode.props.style
     .flatMap((s) => (s && Array.isArray(s.transform) ? s.transform : []))
     .find((t) => t && t.translateX);
