@@ -10,6 +10,7 @@ import {
   DatabaseUserSnapshot,
   exportUserDatabaseSnapshot,
   FAVORITES_PLAYLIST_ID,
+  getAppSetting,
   getDownloadedTrackIds,
   getPlaybackHistory,
   getPlaylistById,
@@ -28,6 +29,14 @@ import {
   PLAYLIST_COVERS_DIRECTORY,
 } from './storage';
 import { resolveFallbackArtworkUrl } from './api';
+import {
+  EXTENSION_SETTINGS_KEY,
+  getExtensionManagerSnapshot,
+  inspectExtensionFromUrl,
+  installReviewedExtension,
+  normalizeGitHubManifestUrl,
+  setExtensionEnabled,
+} from './mediaExtensionManager';
 import { formatDurationSeconds } from './trackMetadata';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -70,6 +79,11 @@ export interface SonaryBackupPlaylistV1 {
   tracks: SonaryBackupTrackV1[];
 }
 
+export interface SonaryBackupMediaProviderV1 {
+  manifestUrl: string;
+  name?: string;
+}
+
 export interface SonaryBackupV1 {
   app: typeof BACKUP_APP_ID;
   schemaVersion: typeof BACKUP_SCHEMA_VERSION;
@@ -80,6 +94,7 @@ export interface SonaryBackupV1 {
     playbackHistory: DatabaseBackupHistoryItem[];
     searchHistory: string[];
     offlineTrackRefs: DatabaseBackupOfflineRef[];
+    mediaProvider?: SonaryBackupMediaProviderV1 | null;
   };
 }
 
@@ -101,6 +116,8 @@ export interface BackupPreviewSummary {
   customCoverCount: number;
   offlineTotalCount: number;
   offlineMissingCount: number;
+  mediaProviderName: string | null;
+  mediaProviderUrl: string | null;
 }
 
 export type ImportBackupMode = 'merge' | 'replace';
@@ -124,11 +141,15 @@ export interface RestoreBackupOptions {
   enqueueOfflineDownloads?: boolean;
 }
 
+export type RestoreMediaProviderStatus = 'restored' | 'already_active' | 'failed' | 'none';
+
 export interface RestoreBackupResult {
   mode: ImportBackupMode;
   stats: ImportSnapshotStats;
   restoredCoversCount: number;
   enqueuedOfflineCount: number;
+  mediaProviderStatus: RestoreMediaProviderStatus;
+  mediaProviderError?: string;
 }
 
 export class BackupValidationError extends Error {
@@ -429,6 +450,29 @@ export function validateAndNormalizeBackupJson(rawJson: string): SonaryBackupV1 
     });
   }
 
+  // Fonte de músicas configurada (opcional; validada na fronteira de confiança)
+  let mediaProvider: SonaryBackupMediaProviderV1 | undefined;
+  if (
+    dataObj.mediaProvider &&
+    typeof dataObj.mediaProvider === 'object' &&
+    !Array.isArray(dataObj.mediaProvider)
+  ) {
+    const mpObj = dataObj.mediaProvider as Record<string, unknown>;
+    const rawManifestUrl = typeof mpObj.manifestUrl === 'string' ? mpObj.manifestUrl.trim() : '';
+    if (rawManifestUrl) {
+      try {
+        const normalizedUrl = normalizeGitHubManifestUrl(rawManifestUrl);
+        const name = sanitizeText(mpObj.name, 120, '');
+        mediaProvider = {
+          manifestUrl: normalizedUrl,
+          ...(name ? { name } : {}),
+        };
+      } catch {
+        // Ignora URL não autorizada/corrompida para não bloquear a restauração das playlists
+      }
+    }
+  }
+
   return {
     app: BACKUP_APP_ID,
     schemaVersion: BACKUP_SCHEMA_VERSION,
@@ -439,6 +483,7 @@ export function validateAndNormalizeBackupJson(rawJson: string): SonaryBackupV1 
       playbackHistory,
       searchHistory,
       offlineTrackRefs,
+      ...(mediaProvider ? { mediaProvider } : {}),
     },
   };
 }
@@ -504,7 +549,35 @@ export async function getBackupPreview(backup: SonaryBackupV1): Promise<BackupPr
     customCoverCount,
     offlineTotalCount: backup.data.offlineTrackRefs.length,
     offlineMissingCount,
+    mediaProviderName: backup.data.mediaProvider?.name || null,
+    mediaProviderUrl: backup.data.mediaProvider?.manifestUrl || null,
   };
+}
+
+async function readConfiguredMediaProviderForBackup(): Promise<SonaryBackupMediaProviderV1 | null> {
+  const snap = getExtensionManagerSnapshot();
+  if (snap.installed?.manifestUrl) {
+    return {
+      manifestUrl: snap.installed.manifestUrl,
+      ...(snap.installed.manifest?.name ? { name: snap.installed.manifest.name } : {}),
+    };
+  }
+  try {
+    const raw = await getAppSetting(EXTENSION_SETTINGS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { manifestUrl?: unknown; manifest?: { name?: unknown } };
+    if (typeof parsed?.manifestUrl === 'string' && parsed.manifestUrl.trim()) {
+      const normalizedUrl = normalizeGitHubManifestUrl(parsed.manifestUrl);
+      const name = sanitizeText(parsed?.manifest?.name, 120, '');
+      return {
+        manifestUrl: normalizedUrl,
+        ...(name ? { name } : {}),
+      };
+    }
+  } catch {
+    // Sem extensão válida persistida
+  }
+  return null;
 }
 
 /**
@@ -561,6 +634,7 @@ export async function buildBackupPayload(): Promise<SonaryBackupV1> {
   }
 
   const thumbLookup = buildHttpThumbnailLookup(playlists, snapshot.playbackHistory);
+  const mediaProvider = await readConfiguredMediaProviderForBackup();
 
   return {
     app: BACKUP_APP_ID,
@@ -582,6 +656,7 @@ export async function buildBackupPayload(): Promise<SonaryBackupV1> {
           ...o,
           thumbnailUrl: resolveHttpThumbnailForTrack(o.id, o.thumbnailUrl, thumbLookup),
         })),
+      ...(mediaProvider ? { mediaProvider } : {}),
     },
   };
 }
@@ -859,6 +934,34 @@ export async function restoreBackup(
     }
     const adoptedCoversCount = Math.max(0, restoredCoversCount - stats.unusedCustomCoverUris.length);
 
+    // Restaura e ativa automaticamente a fonte de músicas salva no backup (não faz rollback das playlists se falhar offline)
+    let mediaProviderStatus: RestoreMediaProviderStatus = 'none';
+    let mediaProviderError: string | undefined;
+    const backupProviderUrl = backup.data.mediaProvider?.manifestUrl;
+    if (backupProviderUrl) {
+      try {
+        const currentInstalled = getExtensionManagerSnapshot().installed;
+        if (currentInstalled && currentInstalled.manifestUrl === backupProviderUrl) {
+          if (currentInstalled.enabled) {
+            mediaProviderStatus = 'already_active';
+          } else {
+            await setExtensionEnabled(true);
+            mediaProviderStatus = 'restored';
+          }
+        } else if (!currentInstalled || options.mode === 'replace') {
+          const review = await inspectExtensionFromUrl(backupProviderUrl);
+          await installReviewedExtension(review);
+          mediaProviderStatus = 'restored';
+        } else {
+          mediaProviderStatus = 'already_active';
+        }
+      } catch (mpErr) {
+        mediaProviderStatus = 'failed';
+        mediaProviderError =
+          mpErr instanceof Error ? mpErr.message : 'Não foi possível ativar a fonte de músicas.';
+      }
+    }
+
     let enqueuedOfflineCount = 0;
     if (options.enqueueOfflineDownloads && backup.data.offlineTrackRefs.length > 0) {
       const cloudOfflineRefs = backup.data.offlineTrackRefs.filter(
@@ -896,6 +999,8 @@ export async function restoreBackup(
       stats,
       restoredCoversCount: adoptedCoversCount,
       enqueuedOfflineCount,
+      mediaProviderStatus,
+      ...(mediaProviderError ? { mediaProviderError } : {}),
     };
   } catch (err) {
     // Rollback de capas gravadas em disco caso a transação do SQLite falhe

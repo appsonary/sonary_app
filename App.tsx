@@ -5223,6 +5223,7 @@ export default function App() {
         <MediaProviderExtensionModal
           visible={isExtensionModalVisible}
           onClose={() => setIsExtensionModalVisible(false)}
+          onInstalled={() => handleTabChange('search')}
           onShowToast={showToast}
         />
 
@@ -5249,11 +5250,22 @@ export default function App() {
               }
               await loadDiscoveryHome();
             })();
-            const extra =
-              result.enqueuedOfflineCount > 0
-                ? ` • ${result.enqueuedOfflineCount} offline na fila`
-                : '';
-            showToast(`Backup restaurado com sucesso${extra}`, 'success');
+            const extraParts: string[] = [];
+            if (result.mediaProviderStatus === 'restored') {
+              extraParts.push('fonte ativada');
+            }
+            if (result.enqueuedOfflineCount > 0) {
+              extraParts.push(`${result.enqueuedOfflineCount} offline na fila`);
+            }
+            const extra = extraParts.length > 0 ? ` • ${extraParts.join(' • ')}` : '';
+            if (result.mediaProviderStatus === 'failed') {
+              showToast(
+                'Backup restaurado, mas não foi possível ativar a fonte automaticamente',
+                'warning'
+              );
+            } else {
+              showToast(`Backup restaurado com sucesso${extra}`, 'success');
+            }
           }}
         />
 

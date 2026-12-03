@@ -319,7 +319,7 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
   });
   const drawerText = getAllText(drawerTree.root);
   assert.ok(drawerText.includes('Fonte de músicas'));
-  assert.ok(drawerText.includes('Configurar'));
+  assert.ok(drawerText.includes('Desconectada'));
   assert.strictEqual(/github/i.test(drawerText), false, 'SideDrawerMenu não deve mencionar GitHub');
 
   // 2. App sem provedor exibe card CTA na aba Buscar
@@ -350,12 +350,23 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
       return { ok: true, status: 200, text: async () => realBundle };
     };
 
+    let modalClosed = false;
+    let onInstalledCalled = false;
+    let toastPayload = null;
     let modalTree;
     await actAsync(async () => {
       modalTree = renderer.create(
         React.createElement(MediaProviderExtensionModal, {
           visible: true,
-          onClose: () => {},
+          onClose: () => {
+            modalClosed = true;
+          },
+          onInstalled: () => {
+            onInstalledCalled = true;
+          },
+          onShowToast: (message, variant) => {
+            toastPayload = { message, variant };
+          },
           showDevShortcut: true,
         })
       );
@@ -388,8 +399,17 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
       await confirmBtn.props.onPress();
     });
 
-    const installedView = modalTree.root.findByProps({ testID: 'extension-installed-view' });
-    assert.ok(installedView, 'Deve exibir tela de gerenciamento após instalação');
+    const successModal = modalTree.root.findByProps({ testID: 'extension-install-success-modal' });
+    assert.ok(getAllText(successModal).includes('Tudo pronto'));
+    assert.strictEqual(toastPayload, null, 'Não deve disparar toast ao usar o modal de sucesso');
+    assert.strictEqual(modalClosed, false, 'Deve aguardar clique no modal de sucesso antes de fechar');
+
+    const successBtn = modalTree.root.findByProps({ testID: 'extension-install-success-btn' });
+    await actAsync(async () => {
+      successBtn.props.onPress();
+    });
+    assert.strictEqual(onInstalledCalled, true);
+    assert.strictEqual(modalClosed, true);
   } finally {
     if (prevProvider) registerMediaProvider(prevProvider);
   }
@@ -802,4 +822,121 @@ test('No MediaProvider connected: Genjutsu head-cache is disabled and online tra
     }
     if (prevProvider) registerMediaProvider(prevProvider);
   }
+});
+
+test('Removing MediaProvider requires 2-step warning + typing "remover fonte" confirmation', async () => {
+  const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
+  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+  global.fetch = async (url) => {
+    if (String(url).endsWith('manifest.json')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
+    }
+    return { ok: true, status: 200, text: async () => realBundle };
+  };
+
+  const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+  await installReviewedExtension(review);
+
+  let modalTree;
+  await actAsync(async () => {
+    modalTree = renderer.create(
+      React.createElement(MediaProviderExtensionModal, {
+        visible: true,
+        onClose: () => {},
+      })
+    );
+  });
+
+  // 0. Clicar em "Trocar de fonte" exige aviso + digitar "trocar fonte" antes de abrir o campo de link
+  await actAsync(async () => {
+    modalTree.root.findByProps({ testID: 'extension-replace-btn' }).props.onPress();
+  });
+  const replaceModal = modalTree.root.findByProps({ testID: 'extension-replace-confirm-modal' });
+  assert.ok(getAllText(replaceModal).includes('playlists'));
+  assert.strictEqual(
+    modalTree.root.findAllByProps({ testID: 'extension-install-step' }).length,
+    0,
+    'Não deve abrir input de troca antes de confirmar o alerta'
+  );
+  await actAsync(async () => {
+    modalTree.root.findByProps({ testID: 'extension-replace-continue-btn' }).props.onPress();
+  });
+  const replacePhraseInput = modalTree.root.findByProps({ testID: 'extension-replace-phrase-input' });
+  const replaceConfirmBtn = () =>
+    modalTree.root.findByProps({ testID: 'extension-replace-confirm-btn' });
+  assert.strictEqual(replaceConfirmBtn().props.disabled, true);
+  await actAsync(async () => {
+    replacePhraseInput.props.onChangeText('trocar');
+  });
+  assert.strictEqual(replaceConfirmBtn().props.disabled, true);
+  await actAsync(async () => {
+    replacePhraseInput.props.onChangeText(' Trocar Fonte ');
+  });
+  assert.strictEqual(replaceConfirmBtn().props.disabled, false);
+  await actAsync(async () => {
+    replaceConfirmBtn().props.onPress();
+  });
+  assert.ok(modalTree.root.findByProps({ testID: 'extension-install-step' }));
+  // Volta para a tela instalada para testar o fluxo de remoção
+  const backFromReplace = modalTree.root.findByProps({ testID: 'extension-replace-back-btn' });
+  await actAsync(async () => {
+    backFromReplace.props.onPress();
+  });
+
+  // 1. Clicar em "Remover fonte" não remove imediatamente: abre aviso sobre playlists
+  const uninstallBtn = modalTree.root.findByProps({ testID: 'extension-uninstall-btn' });
+  await actAsync(async () => {
+    uninstallBtn.props.onPress();
+  });
+  const confirmModal = modalTree.root.findByProps({ testID: 'extension-uninstall-confirm-modal' });
+  assert.ok(getAllText(confirmModal).includes('playlists'));
+  assert.ok(getExtensionManagerSnapshot().installed, 'Fonte não deve ser removida antes da confirmação');
+
+  // 2. Cancelar fecha o modal de confirmação sem remover
+  const cancelBtn = modalTree.root.findByProps({ testID: 'extension-uninstall-cancel-btn' });
+  await actAsync(async () => {
+    cancelBtn.props.onPress();
+  });
+  assert.strictEqual(
+    modalTree.root.findAllByProps({ testID: 'extension-uninstall-confirm-modal' }).length,
+    0
+  );
+  assert.ok(getExtensionManagerSnapshot().installed);
+
+  // 3. Abrir novamente e avançar para a etapa de digitar "remover fonte"
+  await actAsync(async () => {
+    modalTree.root.findByProps({ testID: 'extension-uninstall-btn' }).props.onPress();
+  });
+  await actAsync(async () => {
+    modalTree.root.findByProps({ testID: 'extension-uninstall-continue-btn' }).props.onPress();
+  });
+
+  const phraseInput = modalTree.root.findByProps({ testID: 'extension-uninstall-phrase-input' });
+  const confirmRemoveBtn = () =>
+    modalTree.root.findByProps({ testID: 'extension-uninstall-confirm-btn' });
+
+  // Botão começa desabilitado e continua desabilitado com frase incorreta
+  assert.strictEqual(confirmRemoveBtn().props.disabled, true);
+  await actAsync(async () => {
+    phraseInput.props.onChangeText('remover');
+  });
+  assert.strictEqual(confirmRemoveBtn().props.disabled, true);
+
+  // 4. Digitar "Remover fonte " (case/espaços tolerados) habilita e executa remoção
+  await actAsync(async () => {
+    phraseInput.props.onChangeText('  Remover fonte ');
+  });
+  assert.strictEqual(confirmRemoveBtn().props.disabled, false);
+
+  await actAsync(async () => {
+    await confirmRemoveBtn().props.onPress();
+  });
+
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+  assert.strictEqual(getExtensionManagerSnapshot().installed, null);
+  assert.strictEqual(
+    modalTree.root.findAllByProps({ testID: 'extension-uninstall-confirm-modal' }).length,
+    0
+  );
+  assert.ok(modalTree.root.findByProps({ testID: 'extension-install-step' }));
 });

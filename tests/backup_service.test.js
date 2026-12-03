@@ -1203,3 +1203,108 @@ test('Backup preview: verifies downloaded files in bounded chunks across >32 off
   assert.strictEqual(preview.offlineTotalCount, 40);
   assert.strictEqual(preview.offlineMissingCount, 20, 'Chunked verification must detect all 20 missing .m4a files');
 });
+
+test('Backup export & restore: includes configured media provider URL, validates origin, and auto-activates on restore (with offline fallback)', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  const {
+    DEV_PROVISIONAL_MANIFEST_URL,
+    getExtensionManagerSnapshot,
+    inspectExtensionFromUrl,
+    installReviewedExtension,
+    setExtensionEnabled,
+    uninstallExtension,
+  } = require('../services/mediaExtensionManager');
+
+  const projectRoot = path.resolve(__dirname, '..');
+  const realManifest = JSON.parse(
+    fs.readFileSync(path.join(projectRoot, 'media-provider', 'dist', 'manifest.json'), 'utf8')
+  );
+  const realBundle = fs.readFileSync(
+    path.join(projectRoot, 'media-provider', 'dist', 'bundle.js'),
+    'utf8'
+  );
+
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).endsWith('manifest.json')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
+    }
+    if (String(url).endsWith('bundle.js')) {
+      return { ok: true, status: 200, text: async () => realBundle };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+
+  try {
+    // 1. Instala fonte, cria playlist e gera backup
+    const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+    await installReviewedExtension(review);
+    const pl = await createPlaylist('Mix Backup Fonte');
+    await addTrackToPlaylist(pl.id, {
+      id: 'trk_mp_1',
+      title: 'Song A',
+      artist: 'Artist A',
+      duration: 200,
+      thumbnailUrl: 'https://img.example.com/a.jpg',
+    });
+
+    const payload = await buildBackupPayload();
+    assert.strictEqual(payload.data.mediaProvider?.manifestUrl, DEV_PROVISIONAL_MANIFEST_URL);
+    assert.strictEqual(payload.data.mediaProvider?.name, realManifest.name);
+
+    // Preview expõe nome e URL da fonte
+    const normalized = validateAndNormalizeBackupJson(JSON.stringify(payload));
+    const preview = await getBackupPreview(normalized);
+    assert.strictEqual(preview.mediaProviderUrl, DEV_PROVISIONAL_MANIFEST_URL);
+    assert.strictEqual(preview.mediaProviderName, realManifest.name);
+
+    // URL não-GitHub maliciosa no JSON é descartada silenciosamente na fronteira de confiança
+    const tampered = validateAndNormalizeBackupJson(
+      JSON.stringify({
+        ...payload,
+        data: {
+          ...payload.data,
+          mediaProvider: { manifestUrl: 'https://evil.example.com/manifest.json', name: 'Evil' },
+        },
+      })
+    );
+    assert.strictEqual(tampered.data.mediaProvider, undefined);
+
+    // 2. Simula reinstalação limpa (sem fonte) e restaura backup -> ativa fonte automaticamente
+    await uninstallExtension();
+    assert.strictEqual(getExtensionManagerSnapshot().installed, null);
+
+    const restored = await restoreBackup(normalized, { mode: 'replace' });
+    assert.strictEqual(restored.mediaProviderStatus, 'restored');
+    assert.strictEqual(
+      getExtensionManagerSnapshot().installed?.manifestUrl,
+      DEV_PROVISIONAL_MANIFEST_URL
+    );
+    assert.strictEqual(getExtensionManagerSnapshot().installed?.enabled, true);
+
+    // 3. Se a mesma fonte estiver pausada, restaurar reativa sem precisar baixar novamente
+    await setExtensionEnabled(false);
+    assert.strictEqual(getExtensionManagerSnapshot().installed?.enabled, false);
+    const reactivated = await restoreBackup(normalized, { mode: 'merge' });
+    assert.strictEqual(reactivated.mediaProviderStatus, 'restored');
+    assert.strictEqual(getExtensionManagerSnapshot().installed?.enabled, true);
+
+    // 4. Se o aparelho estiver offline durante o restore, playlists são restauradas e falha da fonte é degradada
+    await uninstallExtension();
+    global.fetch = async () => {
+      throw new Error('Network offline');
+    };
+    const offlineRestore = await restoreBackup(normalized, { mode: 'replace' });
+    assert.strictEqual(offlineRestore.mediaProviderStatus, 'failed');
+    assert.ok(offlineRestore.mediaProviderError);
+    const playlistsAfterOffline = await getPlaylists();
+    assert.ok(
+      playlistsAfterOffline.some((p) => p.name === 'Mix Backup Fonte'),
+      'Playlists devem ser preservadas mesmo se ativação da fonte falhar offline'
+    );
+  } finally {
+    global.fetch = originalFetch;
+    await uninstallExtension().catch(() => {});
+  }
+});

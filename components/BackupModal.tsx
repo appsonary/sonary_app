@@ -393,6 +393,13 @@ export const BackupModal: React.FC<BackupModalProps> = ({
                   </Text>
                 )}
 
+                {pickedBackup.preview.mediaProviderUrl && (
+                  <Text style={styles.extraMetaText} testID="backup-preview-media-provider">
+                    Inclui fonte de músicas:{' '}
+                    {pickedBackup.preview.mediaProviderName || 'Fonte externa'}.
+                  </Text>
+                )}
+
                 <Text style={styles.sectionLabel}>Como deseja restaurar?</Text>
                 <View style={styles.modeRow}>
                   <TouchableOpacity

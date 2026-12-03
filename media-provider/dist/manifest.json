@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "sonary-ytm-provider",
-  "name": "Sonary Media Provider (Dev)",
+  "name": "Sonary Media Provider",
   "version": "1.0.25",
-  "description": "Extensão de busca, catálogo, rádio e extração de áudio para validação na branch dev.",
+  "description": "Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.",
   "repo": "https://github.com/appsonary/sonary_app",
   "entry": "./bundle.js",
   "sha256": "95fa19e70897fb41ac3c2f61bf29388f0fc2147cb18444904a5d32f327042e6a",

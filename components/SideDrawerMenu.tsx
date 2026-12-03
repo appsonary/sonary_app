@@ -332,17 +332,17 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
                   <Text style={styles.providerActivePillText}>Conectada</Text>
                 </View>
               ) : mediaProviderStatus === 'disabled' ? (
-                <Text style={styles.emptyStatusText} testID="drawer-provider-disabled-pill">
-                  Pausada
-                </Text>
+                <View style={styles.providerInactivePill} testID="drawer-provider-disabled-pill">
+                  <Text style={styles.providerInactivePillText}>Pausada</Text>
+                </View>
               ) : mediaProviderStatus === 'error' ? (
-                <Text style={styles.providerErrorText} testID="drawer-provider-error-pill">
-                  Erro
-                </Text>
+                <View style={styles.providerInactivePill} testID="drawer-provider-error-pill">
+                  <Text style={styles.providerInactivePillText}>Erro</Text>
+                </View>
               ) : (
-                <Text style={styles.emptyStatusText} testID="drawer-provider-empty-pill">
-                  Configurar
-                </Text>
+                <View style={styles.providerInactivePill} testID="drawer-provider-empty-pill">
+                  <Text style={styles.providerInactivePillText}>Desconectada</Text>
+                </View>
               ),
           },
         ]
@@ -719,8 +719,14 @@ const styles = StyleSheet.create({
     color: '#4ADE80',
     fontWeight: '600',
   },
-  providerErrorText: {
-    fontSize: 12,
+  providerInactivePill: {
+    backgroundColor: 'rgba(255, 78, 69, 0.18)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  providerInactivePillText: {
+    fontSize: 11,
     color: '#FF4E45',
     fontWeight: '600',
   },

@@ -170,10 +170,10 @@ function main() {
   const manifest = {
     schemaVersion: 1,
     id: 'sonary-ytm-provider',
-    name: 'Sonary Media Provider (Dev)',
+    name: 'Sonary Media Provider',
     version: pkg.version || '1.0.0',
     description:
-      'Extensão de busca, catálogo, rádio e extração de áudio para validação na branch dev.',
+      'Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.',
     repo: 'https://github.com/appsonary/sonary_app',
     entry: './bundle.js',
     sha256,

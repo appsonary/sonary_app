@@ -7,8 +7,10 @@ import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
+  KeyboardAvoidingView,
   Linking,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -45,7 +47,6 @@ import {
   uninstallExtension,
 } from '../services/mediaExtensionManager';
 import { useBackModalLock } from '../services/backNavigation';
-import { useDevMode } from '../services/devMode';
 import { MaterialTextInput } from './MaterialTextInput';
 import { useBottomSheetController } from './sheetMotion';
 import { theme } from '../theme';
@@ -80,9 +81,13 @@ async function readClipboardText(): Promise<string> {
   return '';
 }
 
+const UNINSTALL_CONFIRM_PHRASE = 'remover fonte';
+const REPLACE_CONFIRM_PHRASE = 'trocar fonte';
+
 export interface MediaProviderExtensionModalProps {
   visible: boolean;
   onClose: () => void;
+  onInstalled?: () => void;
   onShowToast?: (message: string, variant?: 'success' | 'info' | 'warning' | 'error') => void;
   showDevShortcut?: boolean;
 }
@@ -90,15 +95,12 @@ export interface MediaProviderExtensionModalProps {
 export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalProps> = ({
   visible,
   onClose,
+  onInstalled,
   onShowToast,
   showDevShortcut,
 }) => {
   useBackModalLock(visible);
-  const runtimeDevMode = useDevMode();
-  const canShowDevShortcut =
-    typeof showDevShortcut === 'boolean'
-      ? showDevShortcut
-      : Boolean((typeof __DEV__ !== 'undefined' && __DEV__) || runtimeDevMode);
+  const canShowDevShortcut = typeof showDevShortcut === 'boolean' ? showDevShortcut : true;
 
   const {
     translateY,
@@ -126,6 +128,11 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showReplaceInput, setShowReplaceInput] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<
+    'closed' | 'uninstall_warning' | 'uninstall_phrase' | 'replace_warning' | 'replace_phrase'
+  >('closed');
+  const [confirmPhrase, setConfirmPhrase] = useState('');
+  const [installedSuccessName, setInstalledSuccessName] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = subscribeExtensionManager(setSnapshot);
@@ -140,6 +147,9 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       setStatusMessage(null);
       setShowReplaceInput(false);
       setShowTechDetails(false);
+      setConfirmDialog('closed');
+      setConfirmPhrase('');
+      setInstalledSuccessName(null);
     }
   }, [visible]);
 
@@ -183,8 +193,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       setShowReplaceInput(false);
       setShowTechDetails(false);
       setUrlInput('');
-      setStatusMessage(`"${installed.manifest.name}" conectada e pronta para uso.`);
-      onShowToast?.('Fonte de músicas conectada!', 'success');
+      setInstalledSuccessName(installed.manifest.name);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Não foi possível concluir a instalação.');
     } finally {
@@ -230,12 +239,41 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
     }
   };
 
+  const expectedConfirmPhrase =
+    confirmDialog === 'replace_phrase' ? REPLACE_CONFIRM_PHRASE : UNINSTALL_CONFIRM_PHRASE;
+  const isConfirmPhraseValid = confirmPhrase.trim().toLowerCase() === expectedConfirmPhrase;
+
+  const handleFinishInstallSuccess = () => {
+    setInstalledSuccessName(null);
+    onInstalled?.();
+    onClose();
+  };
+
+  const openUninstallConfirm = () => {
+    setErrorMessage(null);
+    setConfirmPhrase('');
+    setConfirmDialog('uninstall_warning');
+  };
+
+  const openReplaceConfirm = () => {
+    setErrorMessage(null);
+    setConfirmPhrase('');
+    setConfirmDialog('replace_warning');
+  };
+
+  const closeConfirmDialog = () => {
+    setConfirmDialog('closed');
+    setConfirmPhrase('');
+  };
+
   const handleUninstall = async () => {
+    if (!isConfirmPhraseValid || isBusy) return;
     setErrorMessage(null);
     setStatusMessage(null);
     setIsMutating(true);
     try {
       await uninstallExtension();
+      closeConfirmDialog();
       setPendingReview(null);
       setShowReplaceInput(false);
       setShowTechDetails(false);
@@ -266,29 +304,37 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
     return { label: 'Não conectada', color: theme.colors.textSecondary, bg: 'rgba(255, 255, 255, 0.08)' };
   })();
 
-  const renderTechnicalAccordion = (repo: string, sha256: string, allowedHosts: string[]) => (
-    <View style={styles.accordionBox}>
+  const renderTechnicalAccordion = (
+    repo: string,
+    sha256: string,
+    allowedHosts: string[],
+    inline = false
+  ) => (
+    <View style={inline ? styles.inlineAccordionWrap : styles.accordionBox}>
       <TouchableOpacity
-        style={styles.accordionHeader}
+        style={inline ? styles.inlineAccordionHeader : styles.accordionHeader}
         onPress={() => setShowTechDetails((prev) => !prev)}
         activeOpacity={0.75}
         accessibilityRole="button"
         accessibilityLabel="Ver detalhes técnicos e endereços"
         testID="extension-tech-details-toggle"
       >
-        <Text style={styles.accordionTitle}>
+        <Text style={inline ? styles.inlineAccordionTitle : styles.accordionTitle}>
           Detalhes técnicos ({allowedHosts.length}{' '}
           {allowedHosts.length === 1 ? 'endereço' : 'endereços'})
         </Text>
         {showTechDetails ? (
-          <ChevronUp color="#AAAAAA" size={16} />
+          <ChevronUp color="#AAAAAA" size={15} />
         ) : (
-          <ChevronDown color="#AAAAAA" size={16} />
+          <ChevronDown color="#AAAAAA" size={15} />
         )}
       </TouchableOpacity>
 
       {showTechDetails ? (
-        <View style={styles.accordionBody} testID="extension-tech-details-body">
+        <View
+          style={inline ? styles.inlineAccordionBody : styles.accordionBody}
+          testID="extension-tech-details-body"
+        >
           <TouchableOpacity
             style={styles.repoLinkRow}
             onPress={() => void Linking.openURL(repo)}
@@ -326,25 +372,37 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       visible={visible}
       transparent
       animationType="none"
-      onRequestClose={() => dismissSheet()}
+      onRequestClose={() => {
+        if (installedSuccessName) {
+          handleFinishInstallSuccess();
+          return;
+        }
+        if (confirmDialog !== 'closed') {
+          if (!isBusy) closeConfirmDialog();
+          return;
+        }
+        dismissSheet();
+      }}
       onShow={onModalShow}
       statusBarTranslucent
     >
       <View style={styles.overlay}>
-        <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
-          <TouchableOpacity
-            style={styles.backdropTouch}
-            activeOpacity={1}
-            onPress={() => dismissSheet()}
-            accessibilityRole="button"
-            accessibilityLabel="Fechar fonte de músicas"
-          />
-        </Animated.View>
+        {!installedSuccessName ? (
+          <>
+            <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
+              <TouchableOpacity
+                style={styles.backdropTouch}
+                activeOpacity={1}
+                onPress={() => dismissSheet()}
+                accessibilityRole="button"
+                accessibilityLabel="Fechar fonte de músicas"
+              />
+            </Animated.View>
 
-        <Animated.View
-          style={[styles.sheet, { transform: [{ translateY }] }]}
-          testID="media-provider-extension-modal"
-        >
+            <Animated.View
+              style={[styles.sheet, { transform: [{ translateY }] }]}
+              testID="media-provider-extension-modal"
+            >
           <View style={styles.handleZone} {...panResponder.panHandlers}>
             <View style={styles.handleBar} />
           </View>
@@ -363,20 +421,18 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
               >
                 <ArrowLeft color="#FFFFFF" size={20} />
               </TouchableOpacity>
-            ) : (
-              <View style={styles.headerIconWrap}>
-                <Plug color="#FFFFFF" size={19} />
-              </View>
-            )}
+            ) : null}
             <View style={styles.headerTitleCol}>
               <Text style={styles.headerTitle} numberOfLines={1}>
                 {pendingReview ? 'Confirmar instalação' : 'Fonte de músicas'}
               </Text>
-              <Text style={styles.headerSubtitle} numberOfLines={1}>
-                {pendingReview
-                  ? 'Revise antes de ativar no Sonary'
-                  : 'Escolha de onde o Sonary busca músicas online'}
-              </Text>
+              {pendingReview || !installed || showReplaceInput ? (
+                <Text style={styles.headerSubtitle} numberOfLines={1}>
+                  {pendingReview
+                    ? 'Revise antes de ativar no Sonary'
+                    : 'Escolha de onde o Sonary busca músicas online'}
+                </Text>
+              ) : null}
             </View>
             <TouchableOpacity
               style={styles.headerIconBtn}
@@ -493,51 +549,64 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                 </View>
               </View>
             ) : installed && !showReplaceInput ? (
-              /* ESTADO INSTALADO: GERENCIAMENTO SIMPLES */
-              <View style={styles.section} testID="extension-installed-view">
-                <View style={styles.installedCard}>
-                  <View style={styles.reviewTopRow}>
-                    <Text style={styles.reviewName}>{installed.manifest.name}</Text>
-                    <View style={[styles.statusPill, { backgroundColor: statusBadge.bg }]}>
-                      <Text style={[styles.statusPillText, { color: statusBadge.color }]}>
+              /* ESTADO INSTALADO: LAYOUT EDITORIAL SONARY */
+              <View style={styles.installedSection} testID="extension-installed-view">
+                <View style={styles.installedIdentityRow}>
+                  <View style={styles.installedEmblem}>
+                    <Plug color={statusBadge.color} size={22} />
+                  </View>
+                  <View style={styles.installedIdentityCol}>
+                    <Text style={styles.installedName} numberOfLines={1}>
+                      {installed.manifest.name}
+                    </Text>
+                    <Text style={styles.installedMeta} numberOfLines={1}>
+                      <Text style={[styles.installedStatusText, { color: statusBadge.color }]}>
                         {statusBadge.label}
                       </Text>
-                    </View>
+                      {'  •  '}Versão {installed.manifest.version}
+                    </Text>
                   </View>
-                  <Text style={styles.reviewMeta}>Versão {installed.manifest.version}</Text>
-                  {installed.manifest.description ? (
-                    <Text style={styles.reviewDesc}>{installed.manifest.description}</Text>
-                  ) : null}
                 </View>
+
+                {installed.manifest.description ? (
+                  <Text style={styles.installedDesc}>{installed.manifest.description}</Text>
+                ) : null}
 
                 {renderTechnicalAccordion(
                   installed.manifest.repo,
                   installed.manifest.sha256,
-                  installed.manifest.allowedHosts
+                  installed.manifest.allowedHosts,
+                  true
                 )}
+
+                <View style={styles.sectionDivider} />
+
+                <Text style={styles.manageSectionTitle}>Gerenciar fonte</Text>
 
                 <View style={styles.manageList}>
                   <TouchableOpacity
-                    style={styles.manageBtn}
+                    style={styles.manageRowItem}
                     onPress={() => void handleToggleEnabled()}
                     disabled={isBusy}
+                    activeOpacity={0.65}
                     accessibilityRole="button"
                     accessibilityLabel={installed.enabled ? 'Pausar fonte' : 'Reativar fonte'}
                     testID="extension-toggle-enabled-btn"
                   >
                     <Power
-                      color={installed.enabled ? theme.colors.warning : theme.colors.success}
-                      size={18}
+                      color={installed.enabled ? theme.colors.warning : '#4ADE80'}
+                      size={20}
                     />
-                    <Text style={styles.manageBtnText}>
+                    <Text style={styles.manageRowText}>
                       {installed.enabled ? 'Pausar fonte' : 'Reativar fonte'}
                     </Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={styles.manageBtn}
+                    style={styles.manageRowItem}
                     onPress={() => void handleCheckUpdate()}
                     disabled={isBusy}
+                    activeOpacity={0.65}
                     accessibilityRole="button"
                     accessibilityLabel="Procurar atualização"
                     testID="extension-check-update-btn"
@@ -545,35 +614,35 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     {isCheckingUpdate ? (
                       <ActivityIndicator color="#FFFFFF" size="small" />
                     ) : (
-                      <RefreshCw color="#FFFFFF" size={18} />
+                      <RefreshCw color="#E4E4E7" size={20} />
                     )}
-                    <Text style={styles.manageBtnText}>Procurar atualização</Text>
+                    <Text style={styles.manageRowText}>Procurar atualização</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={styles.manageBtn}
-                    onPress={() => {
-                      setShowReplaceInput(true);
-                      setShowTechDetails(false);
-                    }}
+                    style={styles.manageRowItem}
+                    onPress={openReplaceConfirm}
                     disabled={isBusy}
+                    activeOpacity={0.65}
                     accessibilityRole="button"
                     accessibilityLabel="Trocar de fonte"
+                    testID="extension-replace-btn"
                   >
-                    <Plug color="#AAAAAA" size={18} />
-                    <Text style={styles.manageBtnText}>Trocar de fonte</Text>
+                    <Plug color="#E4E4E7" size={20} />
+                    <Text style={styles.manageRowText}>Trocar de fonte</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={[styles.manageBtn, styles.dangerBtn]}
-                    onPress={() => void handleUninstall()}
+                    style={styles.manageRowItem}
+                    onPress={openUninstallConfirm}
                     disabled={isBusy}
+                    activeOpacity={0.65}
                     accessibilityRole="button"
                     accessibilityLabel="Remover fonte"
                     testID="extension-uninstall-btn"
                   >
-                    <Trash2 color={theme.colors.danger} size={18} />
-                    <Text style={[styles.manageBtnText, styles.dangerBtnText]}>
+                    <Trash2 color={theme.colors.danger} size={20} />
+                    <Text style={[styles.manageRowText, styles.dangerBtnText]}>
                       Remover fonte
                     </Text>
                   </TouchableOpacity>
@@ -656,6 +725,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                       style={styles.secondaryBtn}
                       onPress={() => setShowReplaceInput(false)}
                       disabled={isBusy}
+                      testID="extension-replace-back-btn"
                     >
                       <Text style={styles.secondaryBtnText}>Voltar</Text>
                     </TouchableOpacity>
@@ -678,7 +748,263 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
               </View>
             )}
           </ScrollView>
-        </Animated.View>
+            </Animated.View>
+          </>
+        ) : null}
+
+        {confirmDialog !== 'closed' && installed ? (
+          <KeyboardAvoidingView
+            style={styles.confirmOverlay}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            testID={
+              confirmDialog === 'replace_warning' || confirmDialog === 'replace_phrase'
+                ? 'extension-replace-confirm-modal'
+                : 'extension-uninstall-confirm-modal'
+            }
+          >
+            <TouchableOpacity
+              style={styles.confirmBackdrop}
+              activeOpacity={1}
+              onPress={() => {
+                if (!isBusy) closeConfirmDialog();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Fechar confirmação"
+            />
+            <View style={styles.confirmCard}>
+              <View style={styles.confirmHeader}>
+                <Text style={styles.confirmTitle}>
+                  {confirmDialog === 'replace_warning'
+                    ? 'Trocar de fonte?'
+                    : confirmDialog === 'replace_phrase'
+                      ? 'Confirmar troca'
+                      : confirmDialog === 'uninstall_warning'
+                        ? 'Remover fonte?'
+                        : 'Confirmar remoção'}
+                </Text>
+                <TouchableOpacity
+                  style={styles.confirmCloseBtn}
+                  onPress={closeConfirmDialog}
+                  disabled={isBusy}
+                  accessibilityRole="button"
+                  accessibilityLabel="Fechar confirmação"
+                >
+                  <X color="#AAAAAA" size={18} />
+                </TouchableOpacity>
+              </View>
+
+              {confirmDialog === 'replace_warning' ? (
+                <>
+                  <Text style={styles.confirmBody}>
+                    Ao trocar para outra fonte, faixas salvas nas suas playlists podem ficar
+                    indisponíveis, ser perdidas ou deixar de corresponder.
+                  </Text>
+                  <Text style={styles.confirmSubBody}>
+                    Músicas baixadas e arquivos locais não são afetados.
+                  </Text>
+
+                  <View style={styles.confirmActionsRow}>
+                    <TouchableOpacity
+                      style={styles.confirmCancelBtn}
+                      onPress={closeConfirmDialog}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancelar"
+                      testID="extension-replace-cancel-btn"
+                    >
+                      <Text style={styles.confirmCancelBtnText}>Cancelar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.confirmContinueBtn, isBusy && styles.btnDisabled]}
+                      onPress={() => {
+                        setConfirmPhrase('');
+                        setConfirmDialog('replace_phrase');
+                      }}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Continuar troca de fonte"
+                      testID="extension-replace-continue-btn"
+                    >
+                      <Text style={styles.confirmContinueBtnText}>Continuar</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              ) : confirmDialog === 'replace_phrase' ? (
+                <>
+                  <Text style={styles.confirmBody}>
+                    Digite <Text style={styles.confirmHighlight}>{REPLACE_CONFIRM_PHRASE}</Text>{' '}
+                    para trocar{' '}
+                    <Text style={styles.confirmHighlight}>{installed.manifest.name}</Text>.
+                  </Text>
+
+                  <MaterialTextInput
+                    label="Frase de confirmação"
+                    placeholder={REPLACE_CONFIRM_PHRASE}
+                    value={confirmPhrase}
+                    onChangeText={setConfirmPhrase}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    testID="extension-replace-phrase-input"
+                  />
+
+                  <View style={styles.confirmActionsRow}>
+                    <TouchableOpacity
+                      style={styles.confirmCancelBtn}
+                      onPress={closeConfirmDialog}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancelar"
+                      testID="extension-replace-cancel-btn"
+                    >
+                      <Text style={styles.confirmCancelBtnText}>Cancelar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.confirmContinueBtn,
+                        (!isConfirmPhraseValid || isBusy) && styles.confirmBtnDisabled,
+                      ]}
+                      onPress={() => {
+                        if (!isConfirmPhraseValid || isBusy) return;
+                        closeConfirmDialog();
+                        setShowReplaceInput(true);
+                        setShowTechDetails(false);
+                      }}
+                      disabled={!isConfirmPhraseValid || isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirmar troca de fonte"
+                      testID="extension-replace-confirm-btn"
+                    >
+                      <Text style={styles.confirmContinueBtnText}>Trocar fonte</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              ) : confirmDialog === 'uninstall_warning' ? (
+                <>
+                  <Text style={styles.confirmBody}>
+                    Faixas salvas nas suas playlists podem ficar indisponíveis ou ser perdidas se
+                    você trocar de fonte depois.
+                  </Text>
+                  <Text style={styles.confirmSubBody}>
+                    Músicas baixadas e arquivos locais não são afetados.
+                  </Text>
+
+                  <View style={styles.confirmActionsRow}>
+                    <TouchableOpacity
+                      style={styles.confirmCancelBtn}
+                      onPress={closeConfirmDialog}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancelar"
+                      testID="extension-uninstall-cancel-btn"
+                    >
+                      <Text style={styles.confirmCancelBtnText}>Cancelar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.confirmContinueBtn, isBusy && styles.btnDisabled]}
+                      onPress={() => {
+                        setConfirmPhrase('');
+                        setConfirmDialog('uninstall_phrase');
+                      }}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Continuar remoção"
+                      testID="extension-uninstall-continue-btn"
+                    >
+                      <Text style={styles.confirmContinueBtnText}>Continuar</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.confirmBody}>
+                    Digite <Text style={styles.confirmHighlight}>{UNINSTALL_CONFIRM_PHRASE}</Text>{' '}
+                    para remover{' '}
+                    <Text style={styles.confirmHighlight}>{installed.manifest.name}</Text>.
+                  </Text>
+
+                  <MaterialTextInput
+                    label="Frase de confirmação"
+                    placeholder={UNINSTALL_CONFIRM_PHRASE}
+                    value={confirmPhrase}
+                    onChangeText={setConfirmPhrase}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    testID="extension-uninstall-phrase-input"
+                  />
+
+                  <View style={styles.confirmActionsRow}>
+                    <TouchableOpacity
+                      style={styles.confirmCancelBtn}
+                      onPress={closeConfirmDialog}
+                      disabled={isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancelar"
+                      testID="extension-uninstall-cancel-btn"
+                    >
+                      <Text style={styles.confirmCancelBtnText}>Cancelar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.confirmDangerBtn,
+                        (!isConfirmPhraseValid || isBusy) && styles.confirmBtnDisabled,
+                      ]}
+                      onPress={() => void handleUninstall()}
+                      disabled={!isConfirmPhraseValid || isBusy}
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirmar remoção da fonte"
+                      testID="extension-uninstall-confirm-btn"
+                    >
+                      {isMutating ? (
+                        <ActivityIndicator color={theme.colors.danger} size="small" />
+                      ) : (
+                        <Text style={styles.confirmDangerBtnText}>Remover fonte</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+            </View>
+          </KeyboardAvoidingView>
+        ) : null}
+
+        {installedSuccessName ? (
+          <View style={styles.confirmOverlay} testID="extension-install-success-modal">
+            <TouchableOpacity
+              style={styles.confirmBackdrop}
+              activeOpacity={1}
+              onPress={handleFinishInstallSuccess}
+              accessibilityRole="button"
+              accessibilityLabel="Fechar aviso de sucesso"
+            />
+            <View style={styles.confirmCard}>
+              <View style={styles.successHeader}>
+                <CheckCircle2 color="#4ADE80" size={22} />
+                <Text style={styles.confirmTitle}>Tudo pronto!</Text>
+              </View>
+
+              <Text style={styles.confirmBody}>
+                A fonte <Text style={styles.confirmHighlight}>{installedSuccessName}</Text> foi
+                conectada ao Sonary.
+              </Text>
+              <Text style={styles.confirmSubBody}>
+                Agora você já pode buscar, ouvir e baixar suas músicas online normalmente.
+              </Text>
+
+              <View style={styles.confirmActionsRow}>
+                <TouchableOpacity
+                  style={styles.confirmContinueBtn}
+                  onPress={handleFinishInstallSuccess}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Começar a ouvir"
+                  testID="extension-install-success-btn"
+                >
+                  <Text style={styles.confirmContinueBtnText}>Começar a ouvir</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        ) : null}
       </View>
     </Modal>
   );
@@ -698,11 +1024,11 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   sheet: {
-    backgroundColor: '#121214',
+    backgroundColor: theme.colors.card,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     borderTopWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
+    borderColor: theme.colors.borderSubtle,
     maxHeight: '88%',
     marginBottom: -72,
     paddingBottom: 92,
@@ -712,32 +1038,23 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   handleBar: {
-    width: 38,
+    width: 36,
     height: 4,
     borderRadius: 2,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 20,
-    paddingBottom: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(255, 255, 255, 0.06)',
-    gap: 12,
-  },
-  headerIconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: '#212124',
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingTop: 2,
+    paddingBottom: 8,
+    gap: 10,
   },
   headerIconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -746,19 +1063,21 @@ const styles = StyleSheet.create({
   },
   headerTitle: {
     color: '#FFFFFF',
-    fontSize: 17,
+    fontSize: 19,
     fontWeight: '700',
   },
   headerSubtitle: {
-    color: '#AAAAAA',
-    fontSize: 12,
+    color: theme.colors.textSecondary,
+    fontSize: 12.5,
     marginTop: 2,
   },
   scroll: {
     maxHeight: 540,
   },
   scrollContent: {
-    padding: 20,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 24,
     gap: 14,
   },
   section: {
@@ -1084,30 +1403,198 @@ const styles = StyleSheet.create({
   btnDisabled: {
     opacity: 0.6,
   },
-  manageList: {
-    gap: 8,
+  installedSection: {
+    gap: 14,
   },
-  manageBtn: {
+  installedIdentityRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#1B1B1F',
-    borderRadius: 12,
+    gap: 14,
+  },
+  installedEmblem: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: theme.colors.elevated,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.06)',
-    paddingHorizontal: 14,
+    borderColor: theme.colors.borderSubtle,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  installedIdentityCol: {
+    flex: 1,
+    gap: 2,
+  },
+  installedName: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  installedMeta: {
+    color: theme.colors.textSecondary,
+    fontSize: 13.5,
+  },
+  installedStatusText: {
+    fontWeight: '600',
+  },
+  installedDesc: {
+    color: '#D4D4D8',
+    fontSize: 14,
+    lineHeight: 21,
+  },
+  inlineAccordionWrap: {
+    gap: 10,
+  },
+  inlineAccordionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    paddingVertical: 2,
+  },
+  inlineAccordionTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  inlineAccordionBody: {
+    backgroundColor: theme.colors.elevated,
+    borderRadius: 12,
+    padding: 13,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: theme.colors.borderSubtle,
+  },
+  sectionDivider: {
+    height: 1,
+    backgroundColor: theme.colors.borderSubtle,
+    marginVertical: 4,
+  },
+  manageSectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  manageList: {
+    gap: 2,
+  },
+  manageRowItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
     paddingVertical: 13,
   },
-  manageBtnText: {
+  manageRowText: {
     color: '#FFFFFF',
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '500',
-  },
-  dangerBtn: {
-    borderColor: 'rgba(255, 78, 69, 0.25)',
-    backgroundColor: 'rgba(255, 78, 69, 0.08)',
   },
   dangerBtnText: {
     color: theme.colors.danger,
+  },
+  confirmOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    zIndex: 20,
+  },
+  confirmBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0, 0, 0, 0.8)',
+  },
+  confirmCard: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: theme.colors.card,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: theme.colors.borderSubtle,
+    padding: 20,
+    gap: 12,
+  },
+  confirmHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 2,
+  },
+  successHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 2,
+  },
+  confirmTitle: {
+    flex: 1,
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  confirmCloseBtn: {
+    padding: 4,
+  },
+  confirmBody: {
+    color: '#D4D4D8',
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  confirmSubBody: {
+    color: theme.colors.textSecondary,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  confirmHighlight: {
+    color: '#FFFFFF',
+    fontWeight: '600',
+  },
+  confirmActionsRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 8,
+  },
+  confirmCancelBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  confirmCancelBtnText: {
+    color: theme.colors.textSecondary,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  confirmContinueBtn: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 22,
+    paddingHorizontal: 22,
+    paddingVertical: 10,
+    minWidth: 104,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmContinueBtnText: {
+    color: '#030303',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  confirmDangerBtn: {
+    backgroundColor: 'rgba(255, 78, 69, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 78, 69, 0.35)',
+    borderRadius: 22,
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    minWidth: 128,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmBtnDisabled: {
+    opacity: 0.4,
+  },
+  confirmDangerBtnText: {
+    color: theme.colors.danger,
+    fontSize: 14,
+    fontWeight: '700',
   },
 });
