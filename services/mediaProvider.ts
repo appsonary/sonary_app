@@ -3,6 +3,8 @@
  * Desacopla toda a lógica de busca, catálogo e extração de áudio de serviços externos.
  */
 
+import { getAppSetting, setAppSetting } from './database';
+
 export interface TrackArtistCredit {
   name: string;
   id?: string;
@@ -256,6 +258,7 @@ export interface MediaProviderHooks {
 let activeProvider: MediaProvider | null = null;
 let lazyBootstrap: (() => void) | null = null;
 let registeredHooks: MediaProviderHooks | null = null;
+let mediaProviderBooting = false;
 const providerStateListeners = new Set<(hasProvider: boolean, providerId: string | null) => void>();
 
 function notifyProviderStateListeners(): void {
@@ -293,6 +296,7 @@ export function setMediaProviderBootstrap(bootstrap: (() => void) | null): void 
 
 export function registerMediaProvider(provider: MediaProvider): void {
   activeProvider = provider;
+  mediaProviderBooting = false;
   notifyProviderStateListeners();
 }
 
@@ -301,8 +305,27 @@ export function resetMediaProvider(): void {
   notifyProviderStateListeners();
 }
 
+export function setMediaProviderBooting(booting: boolean): void {
+  const next = Boolean(booting);
+  if (mediaProviderBooting === next) return;
+  mediaProviderBooting = next;
+  notifyProviderStateListeners();
+}
+
+export function isMediaProviderBooting(): boolean {
+  return mediaProviderBooting;
+}
+
 export function hasRegisteredMediaProvider(): boolean {
   return activeProvider !== null;
+}
+
+/**
+ * Retorna true se existe um MediaProvider pronto para uso (já registrado ou via bootstrap de testes).
+ * No app real (`providerBootstrap.ts` define bootstrap=null), equivale exatamente a `activeProvider !== null`.
+ */
+export function isMediaProviderAvailable(): boolean {
+  return ensureProviderBootstrapped() !== null;
 }
 
 export function getMediaProvider(): MediaProvider {
@@ -350,12 +373,214 @@ export async function reconcileStreamMetadataAsync(
   return reconcileStreamMetadata(track, stream);
 }
 
+export const ARTWORK_LETTERBOX_CACHE_KEY = 'artwork_letterbox_cache_v1';
+const MAX_DETECTED_LETTERBOX_CACHE = 500;
+const LETTERBOX_PERSIST_DEBOUNCE_MS = 300;
+const detectedLetterboxCache = new Map<string, boolean>();
+const LOCAL_DEVICE_ARTWORK_URI_REGEX = /(?:^|\/)(?:local_artwork|local_track_covers)\//i;
+let installedExtensionLetterboxSubstrings: string[] = [];
+let letterboxCacheHydrated = false;
+let letterboxCacheHydratePromise: Promise<void> | null = null;
+let letterboxPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let letterboxCacheGeneration = 0;
+
 /**
- * Consulta o provedor ativo para saber se uma URI de capa precisa de crop anti-tarjas (4:3 letterbox).
+ * Registra substrings declaradas em `manifest.syncRules.letterboxThumbSubstrings` da extensão instalada,
+ * mantendo detecção síncrona em cold start (antes do boot da WebView) e quando a extensão está pausada.
+ */
+export function setInstalledExtensionLetterboxSubstrings(
+  substrings?: readonly string[] | null
+): void {
+  if (!Array.isArray(substrings) || substrings.length === 0) {
+    installedExtensionLetterboxSubstrings = [];
+    return;
+  }
+  installedExtensionLetterboxSubstrings = substrings
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map((s) => s.trim().toLowerCase());
+}
+
+function matchesInstalledExtensionLetterbox(uri: string): boolean {
+  if (installedExtensionLetterboxSubstrings.length === 0) return false;
+  const lower = uri.toLowerCase();
+  return installedExtensionLetterboxSubstrings.some((sub) => lower.includes(sub));
+}
+
+function schedulePersistLetterboxCache(): void {
+  if (letterboxPersistTimer) {
+    clearTimeout(letterboxPersistTimer);
+  }
+  const gen = letterboxCacheGeneration;
+  letterboxPersistTimer = setTimeout(() => {
+    letterboxPersistTimer = null;
+    if (gen !== letterboxCacheGeneration) return;
+    void persistArtworkLetterboxCacheNow();
+  }, LETTERBOX_PERSIST_DEBOUNCE_MS);
+  (letterboxPersistTimer as { unref?: () => void }).unref?.();
+}
+
+export async function persistArtworkLetterboxCacheNow(): Promise<void> {
+  if (letterboxPersistTimer) {
+    clearTimeout(letterboxPersistTimer);
+    letterboxPersistTimer = null;
+  }
+  const payload: Record<string, 1 | 0> = {};
+  for (const [uri, isLb] of detectedLetterboxCache.entries()) {
+    payload[uri] = isLb ? 1 : 0;
+  }
+  try {
+    await setAppSetting(ARTWORK_LETTERBOX_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Falha de persistência não bloqueia a UI
+  }
+}
+
+/**
+ * Hidrata do SQLite o mapa de proporções 4:3 já detectadas em sessões anteriores,
+ * garantindo frame 0 já recortado em cold start mesmo sem provedor conectado.
+ * Aceita `rawValueOverride` vindo do batch inicial de `app_settings` para evitar query duplicada.
+ */
+export async function hydrateArtworkLetterboxCache(
+  rawValueOverride?: string | null
+): Promise<void> {
+  if (letterboxCacheHydrated) return;
+  if (rawValueOverride === undefined && letterboxCacheHydratePromise) {
+    return letterboxCacheHydratePromise;
+  }
+  const gen = letterboxCacheGeneration;
+  let pending: Promise<void> | null = null;
+  pending = (async () => {
+    try {
+      const raw =
+        rawValueOverride !== undefined
+          ? rawValueOverride
+          : await getAppSetting(ARTWORK_LETTERBOX_CACHE_KEY);
+      if (gen !== letterboxCacheGeneration) return;
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const entries = Object.entries(parsed as Record<string, unknown>);
+          for (const [uri, flag] of entries) {
+            if (!uri || isLocalDeviceArtworkUri(uri)) continue;
+            if (detectedLetterboxCache.has(uri)) continue;
+            if (flag === 1 || flag === true) {
+              detectedLetterboxCache.set(uri, true);
+            } else if (flag === 0 || flag === false) {
+              detectedLetterboxCache.set(uri, false);
+            }
+            if (detectedLetterboxCache.size >= MAX_DETECTED_LETTERBOX_CACHE) break;
+          }
+        }
+      }
+      letterboxCacheHydrated = true;
+    } catch {
+      if (gen === letterboxCacheGeneration) {
+        letterboxCacheHydrated = true;
+      }
+    } finally {
+      if (letterboxCacheHydratePromise === pending) {
+        letterboxCacheHydratePromise = null;
+      }
+    }
+  })();
+  letterboxCacheHydratePromise = pending;
+  return pending;
+}
+
+/**
+ * Detecta proporção 4:3 típica de thumbnails com tarjas horizontais embutidas (letterbox).
+ * Agnóstico de provedor: distingue 4:3 (~1.33) de capas 1:1 (1.0) e 16:9 (~1.78).
+ */
+export function isLetterboxAspectRatio(width?: number, height?: number): boolean {
+  if (
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return false;
+  }
+  const ratio = width / height;
+  return ratio >= 1.2 && ratio <= 1.5;
+}
+
+export function isLocalDeviceArtworkUri(uri?: string | null): boolean {
+  return Boolean(uri && LOCAL_DEVICE_ARTWORK_URI_REGEX.test(uri));
+}
+
+/**
+ * Registra em cache LRU (+ persistência SQLite debounced) se a imagem carregada possui
+ * proporção 4:3 (letterbox), permitindo crop consistente no frame 0 em cold starts futuros.
+ */
+export function recordArtworkDimensions(
+  uri?: string | null,
+  width?: number,
+  height?: number
+): boolean {
+  if (!uri || isLocalDeviceArtworkUri(uri)) return false;
+  const detected = isLetterboxAspectRatio(width, height);
+  const hadPrevious = detectedLetterboxCache.has(uri);
+  const prevValue = detectedLetterboxCache.get(uri);
+  detectedLetterboxCache.delete(uri);
+  detectedLetterboxCache.set(uri, detected);
+  if (detectedLetterboxCache.size > MAX_DETECTED_LETTERBOX_CACHE) {
+    const oldestKey = detectedLetterboxCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      detectedLetterboxCache.delete(oldestKey);
+    }
+  }
+  if (!hadPrevious || prevValue !== detected) {
+    schedulePersistLetterboxCache();
+  }
+  return detected;
+}
+
+export function resetDetectedLetterboxCacheForTest(): void {
+  letterboxCacheGeneration += 1;
+  if (letterboxPersistTimer) {
+    clearTimeout(letterboxPersistTimer);
+    letterboxPersistTimer = null;
+  }
+  detectedLetterboxCache.clear();
+  installedExtensionLetterboxSubstrings = [];
+  letterboxCacheHydrated = false;
+  letterboxCacheHydratePromise = null;
+}
+
+/**
+ * Indica se já sabemos (sem precisar esperar `onLoad`) se a URI precisa ou não de crop 4:3.
+ * Usado para evitar flash de barras pretas em cold start antes do primeiro `onLoad`.
+ */
+export function isArtworkAspectRatioKnown(uri?: string | null): boolean {
+  if (!uri || isLocalDeviceArtworkUri(uri)) return true;
+  if (detectedLetterboxCache.has(uri)) return true;
+  const isRemote = /^https?:\/\//i.test(uri);
+  const provider = ensureProviderBootstrapped();
+  if (provider?.hasLetterboxArtwork) {
+    if (provider.hasLetterboxArtwork(uri)) return true;
+    if (isRemote) return true;
+  }
+  if (installedExtensionLetterboxSubstrings.length > 0 && isRemote) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Consulta o provedor ativo, as regras declarativas da extensão instalada ou o cache persistido
+ * de proporção 4:3 detectada para saber se uma URI de capa precisa de crop anti-tarjas (letterbox).
  */
 export function hasLetterboxArtwork(uri?: string | null): boolean {
   if (!uri) return false;
-  return Boolean(ensureProviderBootstrapped()?.hasLetterboxArtwork?.(uri));
+  if (ensureProviderBootstrapped()?.hasLetterboxArtwork?.(uri)) {
+    return true;
+  }
+  if (matchesInstalledExtensionLetterbox(uri)) {
+    return true;
+  }
+  return detectedLetterboxCache.get(uri) === true;
 }
 
 /**

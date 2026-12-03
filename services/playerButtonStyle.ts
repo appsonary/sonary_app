@@ -53,12 +53,17 @@ export function usePlayerButtonStyle(): PlayerButtonStyle {
   return style;
 }
 
-export async function hydratePlayerButtonStyle(): Promise<PlayerButtonStyle> {
-  if (hydratePromise) return hydratePromise;
+export async function hydratePlayerButtonStyle(
+  rawValueOverride?: string | null
+): Promise<PlayerButtonStyle> {
+  if (rawValueOverride === undefined && hydratePromise) return hydratePromise;
   const startedEpoch = stateEpoch;
   const pending = (async () => {
     try {
-      const raw = await getAppSetting(PLAYER_BUTTON_STYLE_SETTING_KEY);
+      const raw =
+        rawValueOverride !== undefined
+          ? rawValueOverride
+          : await getAppSetting(PLAYER_BUTTON_STYLE_SETTING_KEY);
       if (startedEpoch !== stateEpoch) {
         return currentStyle;
       }

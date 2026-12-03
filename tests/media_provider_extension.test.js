@@ -29,6 +29,8 @@ const {
   inspectExtensionFromUrl,
   installReviewedExtension,
   hydrateInstalledExtension,
+  hydrateExtensionMetadataFast,
+  hydrateExtensionBundleAndVerify,
   setExtensionEnabled,
   uninstallExtension,
   executeExtensionFetch,
@@ -41,6 +43,9 @@ const {
 } = require('../components/MediaProviderWebViewHost');
 const { MediaProviderExtensionModal } = require('../components/MediaProviderExtensionModal');
 const { SideDrawerMenu } = require('../components/SideDrawerMenu');
+const { PlaylistCover } = require('../components/PlaylistCover');
+const { SearchDiscoveryHome } = require('../components/SearchDiscoveryHome');
+const { TrackCard } = require('../components/TrackCard');
 const {
   actAsync,
   getAllText,
@@ -313,8 +318,8 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
     );
   });
   const drawerText = getAllText(drawerTree.root);
-  assert.ok(drawerText.includes('Provedor de mídia'));
-  assert.ok(drawerText.includes('Não instalado'));
+  assert.ok(drawerText.includes('Fonte de músicas'));
+  assert.ok(drawerText.includes('Configurar'));
   assert.strictEqual(/github/i.test(drawerText), false, 'SideDrawerMenu não deve mencionar GitHub');
 
   // 2. App sem provedor exibe card CTA na aba Buscar
@@ -329,6 +334,11 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
     });
     const noProviderCard = appTree.root.findByProps({ testID: 'search-no-provider-card' });
     assert.ok(noProviderCard, 'Aba Buscar deve exibir card de instalar provedor quando ausente');
+    const noProviderBanner = appTree.root.findByProps({ testID: 'toast-banner' });
+    assert.ok(
+      getAllText(noProviderBanner).includes('Sem fonte de músicas'),
+      'Deve exibir toast persistente no rodapé informando que não há fonte de músicas conectada'
+    );
 
     // 3. Modal de extensão executa fluxo em 2 passos com atalho dev
     const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
@@ -361,10 +371,17 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
       await inspectBtn.props.onPress();
     });
 
-    // Passo 2: revisão de permissões visível
+    // Passo 2: confirmação simples + detalhes técnicos recolhíveis
     const reviewStep = modalTree.root.findByProps({ testID: 'extension-review-step' });
-    assert.ok(reviewStep, 'Deve exibir passo 2 de revisão de permissões');
-    assert.ok(getAllText(reviewStep).includes('music.youtube.com'));
+    assert.ok(reviewStep, 'Deve exibir passo 2 de confirmação');
+    assert.ok(getAllText(reviewStep).includes('Verificada'));
+
+    const techToggle = modalTree.root.findByProps({ testID: 'extension-tech-details-toggle' });
+    await actAsync(async () => {
+      techToggle.props.onPress();
+    });
+    const techBody = modalTree.root.findByProps({ testID: 'extension-tech-details-body' });
+    assert.ok(getAllText(techBody).includes('music.youtube.com'));
 
     const confirmBtn = modalTree.root.findByProps({ testID: 'extension-confirm-install-btn' });
     await actAsync(async () => {
@@ -374,6 +391,415 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
     const installedView = modalTree.root.findByProps({ testID: 'extension-installed-view' });
     assert.ok(installedView, 'Deve exibir tela de gerenciamento após instalação');
   } finally {
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
+test('Letterbox artwork crop works without any MediaProvider connected (or paused) via 4:3 aspect detection + SQLite cache + zero-flash reveal', async () => {
+  const {
+    hasLetterboxArtwork,
+    isArtworkAspectRatioKnown,
+    hydrateArtworkLetterboxCache,
+    persistArtworkLetterboxCacheNow,
+    resetDetectedLetterboxCacheForTest,
+  } = require('../services/api');
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  setMediaProviderBootstrap(null);
+  resetMediaProvider();
+
+  const flattenStyle = (style) =>
+    Object.assign({}, ...(Array.isArray(style) ? style.filter(Boolean) : [style || {}]));
+  const hasScale135 = (img) => {
+    const flat = Array.isArray(img.props.style) ? img.props.style.filter(Boolean) : [img.props.style];
+    return flat.some((s) => Array.isArray(s?.transform) && s.transform.some((t) => t?.scale === 1.35));
+  };
+  const isHiddenPendingReveal = (img) => flattenStyle(img.props.style).opacity === 0;
+
+  try {
+    assert.strictEqual(hasRegisteredMediaProvider(), false);
+
+    const uri4x3A = 'https://cdn.example.com/thumbs/rock_a.jpg';
+    const uri4x3B = 'https://cdn.example.com/thumbs/rock_b.jpg';
+    const uriSquare = 'https://cdn.example.com/thumbs/square_c.jpg';
+    const uri16x9 = 'https://cdn.example.com/thumbs/wide_d.jpg';
+    const uriLocalArt = 'file:///data/user/0/com.sonarypro.app/files/local_artwork/art_1.jpg';
+
+    // 1. Cold start #1 sem provedor e sem cache: imagem fica oculta (opacity 0) até onLoad confirmar proporção (zero flash de barras pretas)
+    let coverTree;
+    await actAsync(async () => {
+      coverTree = renderer.create(
+        React.createElement(PlaylistCover, {
+          coverThumbnails: [uri4x3A, uri4x3B, uriSquare, uri16x9],
+          size: 120,
+        })
+      );
+    });
+
+    const findImg = (tree, uri) =>
+      tree.root.findAllByType('Image').find((n) => n.props.source?.uri === uri);
+
+    assert.strictEqual(hasScale135(findImg(coverTree, uri4x3A)), false);
+    assert.strictEqual(
+      isHiddenPendingReveal(findImg(coverTree, uri4x3A)),
+      true,
+      'URI desconhecida sem provedor deve aguardar onLoad com opacity 0 para evitar flash de barras pretas'
+    );
+
+    await actAsync(async () => {
+      findImg(coverTree, uri4x3A).props.onLoad({ nativeEvent: { source: { width: 480, height: 360 } } });
+      findImg(coverTree, uri4x3B).props.onLoad({ nativeEvent: { source: { width: 640, height: 480 } } });
+      findImg(coverTree, uriSquare).props.onLoad({ nativeEvent: { source: { width: 544, height: 544 } } });
+      findImg(coverTree, uri16x9).props.onLoad({ nativeEvent: { source: { width: 1280, height: 720 } } });
+    });
+
+    assert.strictEqual(hasScale135(findImg(coverTree, uri4x3A)), true, '480x360 deve aplicar crop 1.35 sem provedor');
+    assert.strictEqual(isHiddenPendingReveal(findImg(coverTree, uri4x3A)), false, 'Após onLoad, capa 4:3 é revelada já recortada');
+    assert.strictEqual(hasScale135(findImg(coverTree, uri4x3B)), true, '640x480 deve aplicar crop 1.35 sem provedor');
+    assert.strictEqual(hasScale135(findImg(coverTree, uriSquare)), false, '544x544 (1:1) não deve sofrer zoom');
+    assert.strictEqual(isHiddenPendingReveal(findImg(coverTree, uriSquare)), false, 'Capa 1:1 é revelada após onLoad');
+    assert.strictEqual(hasScale135(findImg(coverTree, uri16x9)), false, '1280x720 (16:9) não deve sofrer zoom');
+    assert.strictEqual(hasLetterboxArtwork(uri4x3A), true, 'Cache LRU deve manter 4:3 para renders futuros');
+
+    // 2. Simula novo Cold Start (limpa RAM, mantém SQLite) e hidrata cache persistido: frame 0 já nasce visível e recortado!
+    await persistArtworkLetterboxCacheNow();
+    resetDetectedLetterboxCacheForTest();
+    assert.strictEqual(hasLetterboxArtwork(uri4x3A), false);
+    assert.strictEqual(isArtworkAspectRatioKnown(uri4x3A), false);
+
+    await hydrateArtworkLetterboxCache();
+    assert.strictEqual(hasLetterboxArtwork(uri4x3A), true);
+    assert.strictEqual(isArtworkAspectRatioKnown(uri4x3A), true);
+    assert.strictEqual(isArtworkAspectRatioKnown(uriSquare), true);
+    assert.strictEqual(hasLetterboxArtwork(uriSquare), false);
+
+    let coldStartTree;
+    await actAsync(async () => {
+      coldStartTree = renderer.create(
+        React.createElement(PlaylistCover, {
+          coverThumbnails: [uri4x3A],
+          size: 120,
+        })
+      );
+    });
+    assert.strictEqual(hasScale135(findImg(coldStartTree, uri4x3A)), true, 'Frame 0 pós-cold start já nasce recortado');
+    assert.strictEqual(isHiddenPendingReveal(findImg(coldStartTree, uri4x3A)), false, 'Frame 0 pós-cold start já nasce visível');
+
+    // 3. Extensão instalada e PAUSADA em cold start: regras declarativas syncRules garantem frame 0 recortado sem WebView
+    const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
+    const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+    global.fetch = async (url) => {
+      if (String(url).endsWith('manifest.json')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
+      }
+      return { ok: true, status: 200, text: async () => realBundle };
+    };
+    const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+    await installReviewedExtension(review);
+    await setExtensionEnabled(false);
+    resetDetectedLetterboxCacheForTest();
+    await hydrateInstalledExtension();
+    assert.strictEqual(hasRegisteredMediaProvider(), false);
+    const pausedThumbUri = 'https://i.ytimg.com/vi/pausedColdStart/hqdefault.jpg';
+    assert.strictEqual(hasLetterboxArtwork(pausedThumbUri), true, 'Extensão pausada mantém syncRules de letterbox no frame 0');
+    assert.strictEqual(isArtworkAspectRatioKnown(pausedThumbUri), true);
+    await uninstallExtension();
+
+    // 4. Arte local (local_artwork/) nunca fica oculta nem recebe crop letterbox
+    let localCoverTree;
+    await actAsync(async () => {
+      localCoverTree = renderer.create(
+        React.createElement(PlaylistCover, {
+          coverThumbnails: [uriLocalArt],
+          size: 120,
+        })
+      );
+    });
+    assert.strictEqual(isHiddenPendingReveal(findImg(localCoverTree, uriLocalArt)), false);
+    await actAsync(async () => {
+      findImg(localCoverTree, uriLocalArt).props.onLoad({
+        nativeEvent: { source: { width: 480, height: 360 } },
+      });
+    });
+    assert.strictEqual(hasScale135(findImg(localCoverTree, uriLocalArt)), false);
+
+    // 5. TrackCard fora da aba offline (ex.: Ouvidas recentemente) também oculta até onLoad e recorta 4:3 sem provedor
+    const recentUri = 'https://cdn.example.com/thumbs/recent_4x3.jpg';
+    let cardTree;
+    await actAsync(async () => {
+      cardTree = renderer.create(
+        React.createElement(TrackCard, {
+          id: 'recent_1',
+          title: 'Faixa Recente',
+          artist: 'Artista',
+          duration: 180,
+          thumbnailUrl: recentUri,
+          onPress: () => {},
+        })
+      );
+    });
+    assert.strictEqual(isHiddenPendingReveal(findImg(cardTree, recentUri)), true);
+    await actAsync(async () => {
+      findImg(cardTree, recentUri).props.onLoad({ nativeEvent: { source: { width: 480, height: 360 } } });
+    });
+    assert.strictEqual(hasScale135(findImg(cardTree, recentUri)), true);
+    assert.strictEqual(isHiddenPendingReveal(findImg(cardTree, recentUri)), false);
+
+    // TrackCard local nunca sofre zoom nem fica oculto
+    let localCardTree;
+    await actAsync(async () => {
+      localCardTree = renderer.create(
+        React.createElement(TrackCard, {
+          id: 'local_99',
+          title: 'Áudio Local',
+          artist: 'Local',
+          duration: 180,
+          thumbnailUrl: 'https://cdn.example.com/thumbs/any_local.jpg',
+          isLocalDevice: true,
+          onPress: () => {},
+        })
+      );
+    });
+    assert.strictEqual(findImg(localCardTree, 'https://cdn.example.com/thumbs/any_local.jpg').props.onLoad, undefined);
+    assert.strictEqual(isHiddenPendingReveal(findImg(localCardTree, 'https://cdn.example.com/thumbs/any_local.jpg')), false);
+  } finally {
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
+test('Cold-start fast boot: 2-phase extension hydration defers FileSystem/SHA-256 while preserving integrity, and SearchDiscoveryHome avoids false empty/banner flashes', async () => {
+  const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
+  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+
+  global.fetch = async (url) => {
+    if (String(url).endsWith('manifest.json')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
+    }
+    return { ok: true, status: 200, text: async () => realBundle };
+  };
+
+  const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+  const installed = await installReviewedExtension(review);
+
+  // Fase 1 (Tier 0): hidrata metadados sem ler bundle.js do disco
+  const { resetExtensionManagerForTest } = require('../services/mediaExtensionManager');
+  resetExtensionManagerForTest();
+
+  let readCount = 0;
+  const origRead = FileSystem.readAsStringAsync;
+  FileSystem.readAsStringAsync = async (...args) => {
+    readCount += 1;
+    return origRead(...args);
+  };
+  try {
+    const metaSnap = await hydrateExtensionMetadataFast();
+    assert.strictEqual(metaSnap.hydrated, true);
+    assert.strictEqual(metaSnap.status, 'loading');
+    assert.strictEqual(metaSnap.bundleCode, null, 'Fase 1 não deve ler bundleCode ainda');
+    assert.strictEqual(readCount, 0, 'Fase 1 não deve tocar no FileSystem');
+
+    // Fase 2 (Tier 1): lê bundle.js e valida SHA-256 integralmente
+    const verifiedSnap = await hydrateExtensionBundleAndVerify();
+    assert.strictEqual(readCount, 1);
+    assert.strictEqual(verifiedSnap.bundleCode, realBundle);
+    assert.strictEqual(verifiedSnap.status, 'loading');
+
+    // Adulteração em disco continua sendo bloqueada na Fase 2
+    await FileSystem.writeAsStringAsync(installed.bundleUri, `${realBundle}\n/* evil */`);
+    resetExtensionManagerForTest();
+    await hydrateExtensionMetadataFast();
+    const tamperedSnap = await hydrateExtensionBundleAndVerify();
+    assert.strictEqual(tamperedSnap.status, 'error');
+    assert.match(tamperedSnap.error || '', /SHA-256/i);
+  } finally {
+    FileSystem.readAsStringAsync = origRead;
+    await uninstallExtension();
+  }
+
+  // SearchDiscoveryHome durante hidratação: exibe skeleton (não empty state) e oculta banner Conectar fonte
+  let hydratingTree;
+  await actAsync(async () => {
+    hydratingTree = renderer.create(
+      React.createElement(SearchDiscoveryHome, {
+        playlists: [],
+        recentTracks: [],
+        favoriteArtists: [],
+        recommendedTracks: [],
+        isPlaying: false,
+        downloadedIds: new Set(),
+        downloadingId: null,
+        queuedDownloadIds: new Set(),
+        downloadProgress: 0,
+        hasMediaProvider: false,
+        isHydratingHome: true,
+        showProviderMissingCard: false,
+        onSelectGenre: () => {},
+        onSelectPlaylist: () => {},
+        onPlayRecentTrack: () => {},
+        onSelectFavoriteArtist: () => {},
+        onPlayRecommendedTrack: () => {},
+        onAddToPlaylist: () => {},
+        onDownloadTrack: () => {},
+        onPlayNext: () => {},
+        onAddToQueue: () => {},
+        onOpenMediaProvider: () => {},
+      })
+    );
+  });
+
+  assert.ok(
+    hydratingTree.root.findByProps({ testID: 'search-playlists-skeleton' }),
+    'Deve exibir skeleton de playlists durante hidratação inicial'
+  );
+  assert.strictEqual(
+    getAllText(hydratingTree.root).includes('crie sua primeira playlist'),
+    false,
+    'Não deve exibir empty state falso durante cold start'
+  );
+  assert.strictEqual(
+    hydratingTree.root.findAllByProps({ testID: 'search-no-provider-card' }).length,
+    0,
+    'Não deve piscar banner Conectar fonte enquanto extensão está hidratando/carregando'
+  );
+});
+
+test('No MediaProvider connected: Genjutsu head-cache is disabled and online tracks appear unavailable (except downloaded and local tracks)', async () => {
+  const { NativeModules, Platform } = require('react-native');
+  const {
+    initGenjutsuProxy,
+    hasCachedHead,
+    tryBuildGenjutsuPlaybackUrl,
+    getPrewarmerStateLabel,
+    prefetchOnTouch,
+  } = require('../services/headCache');
+  const { setMediaProviderBooting } = require('../services/mediaProvider');
+  const { OFFLINE_UNAVAILABLE_OPACITY } = require('../services/networkStatus');
+
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const origOS = Platform.OS;
+  const origProxy = NativeModules.SonaryStreamProxy;
+  Platform.OS = 'android';
+  NativeModules.SonaryStreamProxy = {
+    startServer: async () => ({
+      port: 18765,
+      token: 'tok_test',
+      cachedIds: ['cached_online_1'],
+    }),
+    prefetchHead: async () => ({ cached: true, sizeBytes: 163840 }),
+    provideTailStream: async () => ({ headValid: true }),
+    failTailStream: async () => {},
+    getCacheStats: async () => ({
+      count: 1,
+      totalBytes: 163840,
+      maxBytes: 30 * 1024 * 1024,
+      port: 18765,
+      isRunning: true,
+    }),
+    clearCache: async () => {},
+  };
+
+  setMediaProviderBootstrap(null);
+  resetMediaProvider();
+  setMediaProviderBooting(false);
+
+  const hasDimOpacity = (tree) =>
+    tree.root.findAllByType('View').some((v) => {
+      const flat = Object.assign(
+        {},
+        ...(Array.isArray(v.props.style) ? v.props.style.filter(Boolean) : [v.props.style || {}])
+      );
+      return flat.opacity === OFFLINE_UNAVAILABLE_OPACITY;
+    });
+
+  try {
+    // 1. Genjutsu com head em disco, mas SEM provedor: não deve retornar HIT nem proxy URL
+    await initGenjutsuProxy();
+    assert.strictEqual(hasCachedHead('cached_online_1'), false);
+    assert.strictEqual(tryBuildGenjutsuPlaybackUrl('cached_online_1'), null);
+    assert.match(getPrewarmerStateLabel(), /Sem fonte de músicas/i);
+    prefetchOnTouch('cached_online_1'); // no-op seguro sem lançar erro
+
+    // 2. UI: faixa online sem download fica indisponível (dimmed + disabled)
+    let onlineCard;
+    await actAsync(async () => {
+      onlineCard = renderer.create(
+        React.createElement(TrackCard, {
+          id: 'online_only_1',
+          title: 'Online Only',
+          artist: 'Artist',
+          duration: 180,
+          thumbnailUrl: 'https://cdn.example.com/a.jpg',
+          isDownloaded: false,
+          onPress: () => {},
+        })
+      );
+    });
+    assert.strictEqual(hasDimOpacity(onlineCard), true, 'Faixa online sem fonte deve ficar esmaecida');
+    assert.strictEqual(
+      onlineCard.root.findAllByType('TouchableOpacity')[0].props.accessibilityState?.disabled,
+      true
+    );
+
+    // 3. Exceção: faixa baixada continua 100% disponível (sem opacity 0.42 e sem disabled)
+    let downloadedCard;
+    await actAsync(async () => {
+      downloadedCard = renderer.create(
+        React.createElement(TrackCard, {
+          id: 'dl_ok_1',
+          title: 'Baixada',
+          artist: 'Artist',
+          duration: 180,
+          thumbnailUrl: 'https://cdn.example.com/b.jpg',
+          isDownloaded: true,
+          onPress: () => {},
+        })
+      );
+    });
+    assert.strictEqual(hasDimOpacity(downloadedCard), false, 'Faixa baixada deve permanecer disponível');
+    assert.strictEqual(
+      downloadedCard.root.findAllByType('TouchableOpacity')[0].props.accessibilityState,
+      undefined
+    );
+
+    // 4. Exceção: faixa local do aparelho continua 100% disponível
+    let localCard;
+    await actAsync(async () => {
+      localCard = renderer.create(
+        React.createElement(TrackCard, {
+          id: 'local_77',
+          title: 'Local',
+          artist: 'Device',
+          duration: 180,
+          thumbnailUrl: '',
+          isLocalDevice: true,
+          onPress: () => {},
+        })
+      );
+    });
+    assert.strictEqual(hasDimOpacity(localCard), false, 'Faixa local deve permanecer disponível');
+
+    // 5. Durante boot da extensão instalada (booting=true), não esmaece prematuramente
+    await actAsync(async () => {
+      setMediaProviderBooting(true);
+    });
+    assert.strictEqual(hasDimOpacity(onlineCard), false, 'Não deve piscar esmaecido enquanto extensão está carregando');
+
+    // 6. Quando o provedor conecta, Genjutsu volta a funcionar e faixa online fica disponível
+    if (prevProvider) {
+      await actAsync(async () => {
+        registerMediaProvider(prevProvider);
+      });
+      assert.strictEqual(hasCachedHead('cached_online_1'), true);
+      assert.ok(tryBuildGenjutsuPlaybackUrl('cached_online_1'));
+      assert.strictEqual(hasDimOpacity(onlineCard), false);
+    }
+  } finally {
+    setMediaProviderBooting(false);
+    Platform.OS = origOS;
+    if (origProxy === undefined) {
+      delete NativeModules.SonaryStreamProxy;
+    } else {
+      NativeModules.SonaryStreamProxy = origProxy;
+    }
     if (prevProvider) registerMediaProvider(prevProvider);
   }
 });

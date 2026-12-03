@@ -22,7 +22,7 @@ import {
   Code2,
   HardDriveDownload,
   Heart,
-  Puzzle,
+  Plug,
   RefreshCw,
   Settings,
 } from 'lucide-react-native';
@@ -323,17 +323,17 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
       ? [
           {
             id: 'media-provider',
-            label: 'Provedor de mídia',
-            icon: <Puzzle color="#D4D4D8" size={20} strokeWidth={1.6} />,
+            label: 'Fonte de músicas',
+            icon: <Plug color="#D4D4D8" size={20} strokeWidth={1.6} />,
             onPress: () => dismissDrawer(onOpenMediaProvider),
             rightAccessory:
               mediaProviderStatus === 'active' ? (
                 <View style={styles.providerActivePill} testID="drawer-provider-active-pill">
-                  <Text style={styles.providerActivePillText}>Ativo</Text>
+                  <Text style={styles.providerActivePillText}>Conectada</Text>
                 </View>
               ) : mediaProviderStatus === 'disabled' ? (
                 <Text style={styles.emptyStatusText} testID="drawer-provider-disabled-pill">
-                  Pausado
+                  Pausada
                 </Text>
               ) : mediaProviderStatus === 'error' ? (
                 <Text style={styles.providerErrorText} testID="drawer-provider-error-pill">
@@ -341,7 +341,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
                 </Text>
               ) : (
                 <Text style={styles.emptyStatusText} testID="drawer-provider-empty-pill">
-                  Não instalado
+                  Configurar
                 </Text>
               ),
           },

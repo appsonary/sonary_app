@@ -66,6 +66,7 @@ import { AmbientGlowBackground } from './AmbientGlowBackground';
 import { AtmosphericGradient } from './AtmosphericGradient';
 import { FavoritesRubyBadge } from './LibrarySection';
 import { hasLetterboxArtwork, PlaylistCover } from './PlaylistCover';
+import { isArtworkAspectRatioKnown, recordArtworkDimensions } from '../services/api';
 import { PlaylistOptionsSheet } from './PlaylistOptionsSheet';
 import { EditPlaylistModal, EditPlaylistSavePayload } from './EditPlaylistModal';
 import { CoverCropModal } from './CoverCropModal';
@@ -73,7 +74,11 @@ import { ToastVariant } from './ToastBanner';
 import { scheduleNextFrame } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 import { prefetchOnTouch, updatePrewarmPriorityQueue } from '../services/headCache';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -159,14 +164,29 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
   }) => {
     const isLast = index === totalTracks - 1;
     const isOffline = useIsOffline();
-    const isUnavailableOffline = isOffline && !isDownloaded && !item.isLocalDevice;
+    const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+    const [artworkLoadState, setArtworkLoadState] = useState<{
+      loaded: boolean;
+      letterbox: boolean;
+    }>({ loaded: false, letterbox: false });
+    useEffect(() => {
+      setArtworkLoadState({ loaded: false, letterbox: false });
+    }, [item.thumbnailUrl]);
+    const shouldCropLetterbox =
+      !item.isLocalDevice &&
+      (hasLetterboxArtwork(item.thumbnailUrl) || artworkLoadState.letterbox);
+    const isArtworkPendingReveal =
+      !item.isLocalDevice &&
+      !isArtworkAspectRatioKnown(item.thumbnailUrl) &&
+      !artworkLoadState.loaded;
+    const isUnavailableOffline = isOnlinePlaybackUnavailable && !isDownloaded && !item.isLocalDevice;
     const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
 
     return (
       <TouchableOpacity
         style={[styles.trackCard, isActive && styles.trackCardActive]}
         onPressIn={() => {
-          if (!isDownloaded && !item.isLocalDevice && !isOffline) {
+          if (!isDownloaded && !item.isLocalDevice && !isOnlinePlaybackUnavailable) {
             prefetchOnTouch(item.trackId || item.id);
           }
         }}
@@ -175,7 +195,9 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
         accessibilityRole="button"
         accessibilityLabel={
           isUnavailableOffline
-            ? `${item.title} de ${item.artist} (indisponível offline)`
+            ? isOffline
+              ? `${item.title} de ${item.artist} (indisponível offline)`
+              : `${item.title} de ${item.artist} (conecte uma fonte para reproduzir)`
             : `Tocar ${item.title} de ${item.artist}`
         }
         accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
@@ -215,9 +237,26 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
               source={{ uri: item.thumbnailUrl }}
               style={[
                 styles.trackThumbnail,
-                hasLetterboxArtwork(item.thumbnailUrl) && styles.trackThumbnailLetterboxCrop,
+                shouldCropLetterbox && styles.trackThumbnailLetterboxCrop,
+                isArtworkPendingReveal && styles.trackThumbnailPendingReveal,
               ]}
               resizeMode="cover"
+              onLoad={
+                !item.isLocalDevice
+                  ? (e) => {
+                      const src = e?.nativeEvent?.source;
+                      const wasKnown = isArtworkAspectRatioKnown(item.thumbnailUrl);
+                      const wasAlreadyCropped = hasLetterboxArtwork(item.thumbnailUrl);
+                      const detected =
+                        src && src.width > 0 && src.height > 0
+                          ? recordArtworkDimensions(item.thumbnailUrl, src.width, src.height)
+                          : false;
+                      if (!wasKnown || (detected && !wasAlreadyCropped)) {
+                        setArtworkLoadState({ loaded: true, letterbox: detected });
+                      }
+                    }
+                  : undefined
+              }
             />
           ) : (
             <View style={styles.trackThumbPlaceholder}>
@@ -1556,6 +1595,9 @@ const styles = StyleSheet.create({
   },
   trackThumbnailLetterboxCrop: {
     transform: [{ scale: 1.35 }],
+  },
+  trackThumbnailPendingReveal: {
+    opacity: 0,
   },
   trackInfo: {
     flex: 1,

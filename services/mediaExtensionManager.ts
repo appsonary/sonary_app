@@ -5,7 +5,11 @@
 
 import * as FileSystem from 'expo-file-system';
 import { getAppSetting, setAppSetting } from './database';
-import { resetMediaProvider } from './mediaProvider';
+import {
+  resetMediaProvider,
+  setInstalledExtensionLetterboxSubstrings,
+  setMediaProviderBooting,
+} from './mediaProvider';
 import { reportNetworkSample } from './networkStatus';
 import { sha256Hex } from './sha256';
 
@@ -155,6 +159,8 @@ export function subscribeExtensionManager(
 }
 
 export function resetExtensionManagerForTest(): void {
+  setInstalledExtensionLetterboxSubstrings(null);
+  setMediaProviderBooting(false);
   currentState = {
     status: 'not_installed',
     installed: null,
@@ -571,6 +577,8 @@ export async function installReviewedExtension(
   await setAppSetting(EXTENSION_SETTINGS_KEY, JSON.stringify(record));
 
   resetMediaProvider();
+  setInstalledExtensionLetterboxSubstrings(record.manifest.syncRules?.letterboxThumbSubstrings);
+  setMediaProviderBooting(true);
   currentState = {
     status: 'loading',
     installed: record,
@@ -583,12 +591,21 @@ export async function installReviewedExtension(
 }
 
 /**
- * Carrega e revalida a extensão instalada (verificação SHA-256 em todo boot).
+ * Fase 1 do boot (Tier 0, <1ms, zero FileSystem / zero SHA-256):
+ * lê apenas os metadados persistidos da extensão para configurar `syncRules` (crop de capas)
+ * e definir o estado inicial (`not_installed`, `disabled` ou `loading`), sem bloquear o 1º paint.
  */
-export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnapshot> {
+export async function hydrateExtensionMetadataFast(
+  rawSettingOverride?: string | null
+): Promise<ExtensionManagerSnapshot> {
   try {
-    const rawSetting = await getAppSetting(EXTENSION_SETTINGS_KEY);
+    const rawSetting =
+      rawSettingOverride !== undefined
+        ? rawSettingOverride
+        : await getAppSetting(EXTENSION_SETTINGS_KEY);
     if (!rawSetting) {
+      setInstalledExtensionLetterboxSubstrings(null);
+      setMediaProviderBooting(false);
       currentState = {
         status: 'not_installed',
         installed: null,
@@ -602,9 +619,11 @@ export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnaps
 
     const record = JSON.parse(rawSetting) as InstalledExtensionRecord;
     validateExtensionManifest(record.manifest);
+    setInstalledExtensionLetterboxSubstrings(record.manifest.syncRules?.letterboxThumbSubstrings);
 
     if (!record.enabled) {
       resetMediaProvider();
+      setMediaProviderBooting(false);
       currentState = {
         status: 'disabled',
         installed: record,
@@ -616,6 +635,54 @@ export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnaps
       return getExtensionManagerSnapshot();
     }
 
+    const keepExistingBundle =
+      currentState.installed?.manifest.id === record.manifest.id &&
+      currentState.installed?.manifest.sha256 === record.manifest.sha256
+        ? currentState.bundleCode
+        : null;
+    const keepStatus: ExtensionRuntimeStatus =
+      keepExistingBundle && currentState.status === 'active' ? 'active' : 'loading';
+    setMediaProviderBooting(keepStatus === 'loading');
+
+    currentState = {
+      status: keepStatus,
+      installed: record,
+      bundleCode: keepExistingBundle,
+      error: null,
+      hydrated: true,
+    };
+    emitSnapshot();
+    return getExtensionManagerSnapshot();
+  } catch (err) {
+    resetMediaProvider();
+    setMediaProviderBooting(false);
+    currentState = {
+      status: 'error',
+      installed: currentState.installed,
+      bundleCode: null,
+      error: err instanceof Error ? err.message : 'Erro ao carregar extensão instalada.',
+      hydrated: true,
+    };
+    emitSnapshot();
+    return getExtensionManagerSnapshot();
+  }
+}
+
+/**
+ * Fase 2 do boot (Tier 1, pós-1º paint):
+ * lê `bundle.js` do disco, verifica integridade SHA-256 contra `manifest.sha256`
+ * e só então libera `bundleCode` para o `MediaProviderWebViewHost` executar na sandbox.
+ */
+export async function hydrateExtensionBundleAndVerify(): Promise<ExtensionManagerSnapshot> {
+  if (!currentState.hydrated) {
+    await hydrateExtensionMetadataFast();
+  }
+  const record = currentState.installed;
+  if (!record || !record.enabled) {
+    return getExtensionManagerSnapshot();
+  }
+
+  try {
     const fileInfo = await FileSystem.getInfoAsync(record.bundleUri || BUNDLE_FILE_URI);
     if (!fileInfo.exists) {
       resetMediaProvider();
@@ -649,7 +716,7 @@ export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnaps
     }
 
     currentState = {
-      status: 'loading',
+      status: currentState.status === 'active' ? 'active' : 'loading',
       installed: record,
       bundleCode,
       error: null,
@@ -659,9 +726,10 @@ export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnaps
     return getExtensionManagerSnapshot();
   } catch (err) {
     resetMediaProvider();
+    setMediaProviderBooting(false);
     currentState = {
       status: 'error',
-      installed: currentState.installed,
+      installed: record,
       bundleCode: null,
       error: err instanceof Error ? err.message : 'Erro ao carregar extensão instalada.',
       hydrated: true,
@@ -669,6 +737,17 @@ export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnaps
     emitSnapshot();
     return getExtensionManagerSnapshot();
   }
+}
+
+/**
+ * Carrega e revalida a extensão instalada (verificação SHA-256 em todo boot).
+ */
+export async function hydrateInstalledExtension(): Promise<ExtensionManagerSnapshot> {
+  const metaSnap = await hydrateExtensionMetadataFast();
+  if (!metaSnap.installed || !metaSnap.installed.enabled || metaSnap.status === 'error') {
+    return metaSnap;
+  }
+  return hydrateExtensionBundleAndVerify();
 }
 
 export async function setExtensionEnabled(enabled: boolean): Promise<ExtensionManagerSnapshot> {
@@ -715,6 +794,8 @@ export async function checkForExtensionUpdate(): Promise<{
 
 export async function uninstallExtension(): Promise<void> {
   resetMediaProvider();
+  setInstalledExtensionLetterboxSubstrings(null);
+  setMediaProviderBooting(false);
   await FileSystem.deleteAsync(BUNDLE_FILE_URI, { idempotent: true }).catch(() => {});
   await FileSystem.deleteAsync(BUNDLE_PART_URI, { idempotent: true }).catch(() => {});
   await setAppSetting(EXTENSION_SETTINGS_KEY, '');
@@ -730,6 +811,7 @@ export async function uninstallExtension(): Promise<void> {
 
 export function reportExtensionRuntimeReady(): void {
   if (!currentState.installed || !currentState.installed.enabled) return;
+  setMediaProviderBooting(false);
   currentState = {
     ...currentState,
     status: 'active',
@@ -740,6 +822,7 @@ export function reportExtensionRuntimeReady(): void {
 
 export function reportExtensionRuntimeError(message: string): void {
   resetMediaProvider();
+  setMediaProviderBooting(false);
   currentState = {
     ...currentState,
     status: 'error',

@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
 import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
+import {
+  isMediaProviderAvailable,
+  isMediaProviderBooting,
+  subscribeMediaProviderState,
+} from './mediaProvider';
 
 export type NetworkStatus = 'online' | 'weak' | 'offline';
 
@@ -332,6 +337,29 @@ export function useIsOffline(): boolean {
   }, []);
 
   return offline;
+}
+
+/**
+ * Retorna true quando a reprodução de faixas online está indisponível:
+ * - aparelho sem internet (offline), OU
+ * - nenhuma fonte de músicas (MediaProvider) conectada/ativa (excluindo o breve estado de boot).
+ * Faixas baixadas e arquivos locais do dispositivo continuam disponíveis normalmente.
+ */
+export function useIsOnlinePlaybackUnavailable(): boolean {
+  const isOffline = useIsOffline();
+  const [providerUnavailable, setProviderUnavailable] = useState<boolean>(
+    () => !isMediaProviderAvailable() && !isMediaProviderBooting()
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      setProviderUnavailable(!isMediaProviderAvailable() && !isMediaProviderBooting());
+    };
+    sync();
+    return subscribeMediaProviderState(sync);
+  }, []);
+
+  return isOffline || providerUnavailable;
 }
 
 /**

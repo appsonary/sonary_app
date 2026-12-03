@@ -75,6 +75,8 @@ import {
   getTrackArtistCandidates,
   getTrackLyrics,
   hasLetterboxArtwork,
+  isArtworkAspectRatioKnown,
+  recordArtworkDimensions,
   LyricLine,
   normalizeArtistLabel,
   TrackArtistCredit,
@@ -103,7 +105,11 @@ import {
   theme,
 } from '../theme';
 import { useBackModalLock } from '../services/backNavigation';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 import { usePlayerButtonStyle } from '../services/playerButtonStyle';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -640,13 +646,14 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     onRemoveTrack,
   }) => {
     const touchRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-    const isOffline = useIsOffline();
+    const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
     const isLocalQueueTrack =
       isLocalDeviceTrackId(String(qTrack.id || '')) ||
       (typeof qTrack.url === 'string' &&
         qTrack.url.length > 0 &&
         !/^https?:\/\//i.test(qTrack.url));
-    const isQueueItemUnavailableOffline = isOffline && !isLocalQueueTrack && !isDownloaded;
+    const isQueueItemUnavailableOffline =
+      isOnlinePlaybackUnavailable && !isLocalQueueTrack && !isDownloaded;
     const edgeActiveSV = useSharedValue(false);
     const rowIdxSV = useSharedValue(qIdx);
     const rowEpochSV = useSharedValue(rowEpoch);
@@ -1060,10 +1067,38 @@ export default function NowPlayingModal({
   persistentMode = false,
 }: NowPlayingModalProps) {
   const isOffline = useIsOffline();
+  const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
   const isOutlineButtons = usePlayerButtonStyle() === 'outline';
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [activePlayerTab, setActivePlayerTab] = useState<'cover' | 'upnext' | 'lyrics' | 'related'>('cover');
   const [isLyricsExpanded, setIsLyricsExpanded] = useState(false);
+  const [artworkLoadState, setArtworkLoadState] = useState<
+    Record<string, { loaded: boolean; letterbox: boolean }>
+  >({});
+  const handleArtworkLoad = useCallback(
+    (
+      uri: string | undefined,
+      trackId: string | undefined,
+      e: { nativeEvent?: { source?: { width?: number; height?: number } } }
+    ) => {
+      if (!uri || isLocalDeviceTrackId(trackId)) return;
+      const src = e?.nativeEvent?.source;
+      const wasKnown = isArtworkAspectRatioKnown(uri);
+      const wasAlreadyCropped = hasLetterboxArtwork(uri);
+      const detected =
+        src && src.width && src.height
+          ? recordArtworkDimensions(uri, src.width, src.height)
+          : false;
+      if (!wasKnown || (detected && !wasAlreadyCropped)) {
+        setArtworkLoadState((prev) => {
+          const current = prev[uri];
+          if (current && current.loaded && current.letterbox === detected) return prev;
+          return { ...prev, [uri]: { loaded: true, letterbox: detected } };
+        });
+      }
+    },
+    []
+  );
   const [cardPositions, setCardPositions] = useState<{
     lyrics?: number;
     related?: number;
@@ -3481,7 +3516,16 @@ export default function NowPlayingModal({
 
   const renderArtworkVisual = (targetTrack: Track | null | undefined, isCurrent: boolean) => {
     const artworkUri = typeof targetTrack?.artwork === 'string' ? targetTrack.artwork : undefined;
-    const hasLetterboxBars = hasLetterboxArtwork(artworkUri);
+    const isLocalTrack = isLocalDeviceTrackId(targetTrack?.id ? String(targetTrack.id) : undefined);
+    const hasLetterboxBars =
+      !isLocalTrack &&
+      (hasLetterboxArtwork(artworkUri) ||
+        Boolean(artworkUri && artworkLoadState[artworkUri]?.letterbox));
+    const isPendingReveal =
+      !isLocalTrack &&
+      Boolean(artworkUri) &&
+      !isArtworkAspectRatioKnown(artworkUri) &&
+      !artworkLoadState[artworkUri!]?.loaded;
     const resolvedSource =
       isCurrent && trackArtworkSource ? trackArtworkSource : artworkUri ? { uri: artworkUri } : undefined;
 
@@ -3490,8 +3534,15 @@ export default function NowPlayingModal({
         key={targetTrack?.id}
         source={resolvedSource}
         fadeDuration={0}
-        style={[styles.artwork, hasLetterboxBars && styles.artworkLetterboxCrop]}
+        style={[
+          styles.artwork,
+          hasLetterboxBars && styles.artworkLetterboxCrop,
+          isPendingReveal && styles.artworkPendingReveal,
+        ]}
         resizeMode="cover"
+        onLoad={(e) =>
+          handleArtworkLoad(artworkUri, targetTrack?.id ? String(targetTrack.id) : undefined, e)
+        }
         accessible={isCurrent}
         accessibilityRole={isCurrent ? 'image' : undefined}
         accessibilityLabel={
@@ -3520,11 +3571,29 @@ export default function NowPlayingModal({
             fadeDuration={0}
             style={[
               styles.artwork,
-              hasLetterboxArtwork(
-                typeof track.artwork === 'string' ? track.artwork : null
-              ) && styles.artworkLetterboxCrop,
+              !isLocalDeviceTrackId(track?.id ? String(track.id) : undefined) &&
+                (hasLetterboxArtwork(
+                  typeof track.artwork === 'string' ? track.artwork : null
+                ) ||
+                  Boolean(
+                    typeof track.artwork === 'string' &&
+                      artworkLoadState[track.artwork]?.letterbox
+                  )) &&
+                styles.artworkLetterboxCrop,
+              !isLocalDeviceTrackId(track?.id ? String(track.id) : undefined) &&
+                typeof track.artwork === 'string' &&
+                !isArtworkAspectRatioKnown(track.artwork) &&
+                !artworkLoadState[track.artwork]?.loaded &&
+                styles.artworkPendingReveal,
             ]}
             resizeMode="cover"
+            onLoad={(e) =>
+              handleArtworkLoad(
+                typeof track.artwork === 'string' ? track.artwork : undefined,
+                track?.id ? String(track.id) : undefined,
+                e
+              )
+            }
             accessible={false}
           />
         ) : (
@@ -3750,11 +3819,29 @@ export default function NowPlayingModal({
                       fadeDuration={0}
                       style={[
                         styles.artwork,
-                        hasLetterboxArtwork(
-                          typeof track.artwork === 'string' ? track.artwork : null
-                        ) && styles.artworkLetterboxCrop,
+                        !isLocalDeviceTrackId(track?.id ? String(track.id) : undefined) &&
+                          (hasLetterboxArtwork(
+                            typeof track.artwork === 'string' ? track.artwork : null
+                          ) ||
+                            Boolean(
+                              typeof track.artwork === 'string' &&
+                                artworkLoadState[track.artwork]?.letterbox
+                            )) &&
+                          styles.artworkLetterboxCrop,
+                        !isLocalDeviceTrackId(track?.id ? String(track.id) : undefined) &&
+                          typeof track.artwork === 'string' &&
+                          !isArtworkAspectRatioKnown(track.artwork) &&
+                          !artworkLoadState[track.artwork]?.loaded &&
+                          styles.artworkPendingReveal,
                       ]}
                       resizeMode="cover"
+                      onLoad={(e) =>
+                        handleArtworkLoad(
+                          typeof track.artwork === 'string' ? track.artwork : undefined,
+                          track?.id ? String(track.id) : undefined,
+                          e
+                        )
+                      }
                       accessible={false}
                     />
                   ) : (
@@ -4547,7 +4634,8 @@ export default function NowPlayingModal({
                         ) : (
                           effectiveRelatedTracks.slice(0, 6).map((relTrack, rIdx) => {
                             const isRelatedDownloaded = Boolean(downloadedTrackIds?.has(relTrack.id));
-                            const isRelatedUnavailableOffline = isOffline && !isRelatedDownloaded;
+                            const isRelatedUnavailableOffline =
+                              isOnlinePlaybackUnavailable && !isRelatedDownloaded;
                             return (
                               <TouchableOpacity
                                 key={`${relTrack.id}-${rIdx}`}
@@ -4557,7 +4645,9 @@ export default function NowPlayingModal({
                                 accessibilityRole="button"
                                 accessibilityLabel={
                                   isRelatedUnavailableOffline
-                                    ? `${relTrack.title} (indisponível offline)`
+                                    ? isOffline
+                                      ? `${relTrack.title} (indisponível offline)`
+                                      : `${relTrack.title} (conecte uma fonte para reproduzir)`
                                     : `Tocar relacionada ${relTrack.title}`
                                 }
                                 accessibilityState={
@@ -5955,6 +6045,9 @@ const styles = StyleSheet.create({
   },
   artworkLetterboxCrop: {
     transform: [{ scale: 1.35 }],
+  },
+  artworkPendingReveal: {
+    opacity: 0,
   },
   artworkFallback: {
     width: '100%',

@@ -22,7 +22,11 @@ import type { TrackSummary } from '../services/api';
 import { theme } from '../theme';
 import { DownloadedTrackBadge } from './MarqueeText';
 import { CircularDownloadProgress } from './TrackCard';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 
 export interface DirectLinkResultCardProps {
   track: TrackSummary;
@@ -54,14 +58,17 @@ export const DirectLinkResultCard: React.FC<DirectLinkResultCardProps> = ({
   onDownload,
 }) => {
   const isOffline = useIsOffline();
-  const isUnavailableOffline = isOffline && !isDownloaded;
+  const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+  const isUnavailableOffline = isOnlinePlaybackUnavailable && !isDownloaded;
   const handlePrimaryAction = isActive ? onTogglePlay : onPlay;
   const primaryA11yLabel = isActive
     ? isPlaying
       ? `Pausar ${track.title}`
       : `Continuar ${track.title}`
     : isUnavailableOffline
-      ? `${track.title} de ${track.artist} (indisponível offline)`
+      ? isOffline
+        ? `${track.title} de ${track.artist} (indisponível offline)`
+        : `${track.title} de ${track.artist} (conecte uma fonte para reproduzir)`
       : `Tocar ${track.title} de ${track.artist}`;
 
   const subtitle = track.formattedDuration

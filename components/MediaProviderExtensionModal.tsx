@@ -1,6 +1,6 @@
 /**
- * Bottom sheet de instalação, revisão de segurança e gerenciamento
- * da extensão de provedor de mídia isolada em WebView.
+ * Bottom sheet de configuração e gerenciamento da Fonte de Músicas (extensão isolada).
+ * Projetado com linguagem simples e Progressive Disclosure (detalhes técnicos recolhíveis).
  */
 
 import React, { useEffect, useState } from 'react';
@@ -18,11 +18,15 @@ import {
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
   ExternalLink,
   Globe,
+  Plug,
   Power,
-  Puzzle,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -45,6 +49,36 @@ import { useDevMode } from '../services/devMode';
 import { MaterialTextInput } from './MaterialTextInput';
 import { useBottomSheetController } from './sheetMotion';
 import { theme } from '../theme';
+
+async function readClipboardText(): Promise<string> {
+  try {
+    const nav = (globalThis as { navigator?: { clipboard?: { readText?: () => Promise<string> } } })
+      .navigator;
+    if (nav?.clipboard && typeof nav.clipboard.readText === 'function') {
+      const text = await nav.clipboard.readText();
+      return String(text || '').trim();
+    }
+  } catch {
+    // fallback para RN Clipboard
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const rn = require('react-native') as {
+      Clipboard?: { getString?: () => Promise<string> };
+      NativeModules?: { Clipboard?: { getString?: () => Promise<string> } };
+    };
+    const nativeCb = rn?.NativeModules?.Clipboard;
+    if (nativeCb && typeof nativeCb.getString === 'function') {
+      return String((await nativeCb.getString()) || '').trim();
+    }
+    if (rn?.Clipboard && typeof rn.Clipboard.getString === 'function') {
+      return String((await rn.Clipboard.getString()) || '').trim();
+    }
+  } catch {
+    // ambiente sem clipboard
+  }
+  return '';
+}
 
 export interface MediaProviderExtensionModalProps {
   visible: boolean;
@@ -91,6 +125,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showReplaceInput, setShowReplaceInput] = useState(false);
+  const [showTechDetails, setShowTechDetails] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeExtensionManager(setSnapshot);
@@ -104,23 +139,35 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       setErrorMessage(null);
       setStatusMessage(null);
       setShowReplaceInput(false);
+      setShowTechDetails(false);
     }
   }, [visible]);
+
+  const handlePasteFromClipboard = async () => {
+    const pasted = await readClipboardText();
+    if (!pasted) {
+      setErrorMessage('Nenhum link encontrado na área de transferência.');
+      return;
+    }
+    setUrlInput(pasted);
+    setErrorMessage(null);
+  };
 
   const handleInspect = async (overrideUrl?: string) => {
     const target = (overrideUrl ?? urlInput).trim();
     if (!target) {
-      setErrorMessage('Informe a URL do repositório ou manifest.json no GitHub.');
+      setErrorMessage('Cole o link do GitHub da fonte de músicas para continuar.');
       return;
     }
     setErrorMessage(null);
     setStatusMessage(null);
+    setShowTechDetails(false);
     setIsInspecting(true);
     try {
       const review = await inspectExtensionFromUrl(target);
       setPendingReview(review);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Não foi possível ler o manifesto.');
+      setErrorMessage(err instanceof Error ? err.message : 'Não foi possível verificar esse link.');
     } finally {
       setIsInspecting(false);
     }
@@ -134,11 +181,12 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       const installed = await installReviewedExtension(pendingReview);
       setPendingReview(null);
       setShowReplaceInput(false);
+      setShowTechDetails(false);
       setUrlInput('');
-      setStatusMessage(`Extensão "${installed.manifest.name}" instalada com SHA-256 verificado.`);
-      onShowToast?.('Provedor de mídia instalado e isolado', 'success');
+      setStatusMessage(`"${installed.manifest.name}" conectada e pronta para uso.`);
+      onShowToast?.('Fonte de músicas conectada!', 'success');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Falha ao instalar extensão.');
+      setErrorMessage(err instanceof Error ? err.message : 'Não foi possível concluir a instalação.');
     } finally {
       setIsInstalling(false);
     }
@@ -153,11 +201,11 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       const nextEnabled = !snapshot.installed.enabled;
       await setExtensionEnabled(nextEnabled);
       onShowToast?.(
-        nextEnabled ? 'Provedor de mídia ativado' : 'Provedor de mídia desativado',
+        nextEnabled ? 'Fonte de músicas reativada' : 'Fonte de músicas pausada',
         'info'
       );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Falha ao alterar estado da extensão.');
+      setErrorMessage(err instanceof Error ? err.message : 'Falha ao alterar o estado da fonte.');
     } finally {
       setIsMutating(false);
     }
@@ -170,12 +218,13 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
     try {
       const result = await checkForExtensionUpdate();
       if (result.hasUpdate) {
+        setShowTechDetails(false);
         setPendingReview(result.review);
       } else {
-        setStatusMessage('A extensão já está na versão mais recente.');
+        setStatusMessage('Sua fonte já está na versão mais recente.');
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Não foi possível verificar atualizações.');
+      setErrorMessage(err instanceof Error ? err.message : 'Não foi possível procurar atualizações.');
     } finally {
       setIsCheckingUpdate(false);
     }
@@ -189,9 +238,10 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
       await uninstallExtension();
       setPendingReview(null);
       setShowReplaceInput(false);
-      onShowToast?.('Extensão removida. App em modo local/offline.', 'info');
+      setShowTechDetails(false);
+      onShowToast?.('Fonte removida. Suas músicas offline continuam disponíveis.', 'info');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Falha ao remover extensão.');
+      setErrorMessage(err instanceof Error ? err.message : 'Falha ao remover a fonte.');
     } finally {
       setIsMutating(false);
     }
@@ -202,19 +252,74 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
 
   const statusBadge = (() => {
     if (snapshot.status === 'active') {
-      return { label: 'Ativo e isolado', color: theme.colors.success, bg: 'rgba(43, 166, 64, 0.16)' };
+      return { label: 'Conectada', color: '#4ADE80', bg: 'rgba(43, 166, 64, 0.16)' };
     }
     if (snapshot.status === 'loading') {
-      return { label: 'Iniciando sandbox…', color: theme.colors.info, bg: 'rgba(33, 150, 243, 0.16)' };
+      return { label: 'Conectando…', color: theme.colors.info, bg: 'rgba(33, 150, 243, 0.16)' };
     }
     if (snapshot.status === 'disabled') {
-      return { label: 'Desativado', color: theme.colors.textSecondary, bg: 'rgba(255, 255, 255, 0.08)' };
+      return { label: 'Pausada', color: theme.colors.textSecondary, bg: 'rgba(255, 255, 255, 0.08)' };
     }
     if (snapshot.status === 'error') {
-      return { label: 'Bloqueado / Erro', color: theme.colors.danger, bg: 'rgba(255, 78, 69, 0.16)' };
+      return { label: 'Com problema', color: theme.colors.danger, bg: 'rgba(255, 78, 69, 0.16)' };
     }
-    return { label: 'Não instalado', color: theme.colors.textSecondary, bg: 'rgba(255, 255, 255, 0.08)' };
+    return { label: 'Não conectada', color: theme.colors.textSecondary, bg: 'rgba(255, 255, 255, 0.08)' };
   })();
+
+  const renderTechnicalAccordion = (repo: string, sha256: string, allowedHosts: string[]) => (
+    <View style={styles.accordionBox}>
+      <TouchableOpacity
+        style={styles.accordionHeader}
+        onPress={() => setShowTechDetails((prev) => !prev)}
+        activeOpacity={0.75}
+        accessibilityRole="button"
+        accessibilityLabel="Ver detalhes técnicos e endereços"
+        testID="extension-tech-details-toggle"
+      >
+        <Text style={styles.accordionTitle}>
+          Detalhes técnicos ({allowedHosts.length}{' '}
+          {allowedHosts.length === 1 ? 'endereço' : 'endereços'})
+        </Text>
+        {showTechDetails ? (
+          <ChevronUp color="#AAAAAA" size={16} />
+        ) : (
+          <ChevronDown color="#AAAAAA" size={16} />
+        )}
+      </TouchableOpacity>
+
+      {showTechDetails ? (
+        <View style={styles.accordionBody} testID="extension-tech-details-body">
+          <TouchableOpacity
+            style={styles.repoLinkRow}
+            onPress={() => void Linking.openURL(repo)}
+            activeOpacity={0.75}
+            accessibilityRole="link"
+            accessibilityLabel="Abrir código no GitHub"
+          >
+            <ExternalLink color="#AAAAAA" size={13} />
+            <Text style={styles.repoLinkText} numberOfLines={1}>
+              {repo}
+            </Text>
+          </TouchableOpacity>
+
+          <View style={styles.hashRow}>
+            <ShieldCheck color={theme.colors.success} size={14} />
+            <Text style={styles.hashText}>SHA-256: {sha256.slice(0, 18)}…</Text>
+          </View>
+
+          <Text style={styles.hostsCaption}>Endereços autorizados:</Text>
+          <View style={styles.hostsWrap}>
+            {allowedHosts.map((host) => (
+              <View key={host} style={styles.hostChip}>
+                <Globe color="#AAAAAA" size={11} />
+                <Text style={styles.hostChipText}>{host}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
 
   return (
     <Modal
@@ -232,7 +337,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
             activeOpacity={1}
             onPress={() => dismissSheet()}
             accessibilityRole="button"
-            accessibilityLabel="Fechar provedor de mídia"
+            accessibilityLabel="Fechar fonte de músicas"
           />
         </Animated.View>
 
@@ -251,6 +356,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                 onPress={() => {
                   setPendingReview(null);
                   setErrorMessage(null);
+                  setShowTechDetails(false);
                 }}
                 accessibilityRole="button"
                 accessibilityLabel="Voltar"
@@ -259,15 +365,17 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
               </TouchableOpacity>
             ) : (
               <View style={styles.headerIconWrap}>
-                <Puzzle color="#FFFFFF" size={19} />
+                <Plug color="#FFFFFF" size={19} />
               </View>
             )}
             <View style={styles.headerTitleCol}>
               <Text style={styles.headerTitle} numberOfLines={1}>
-                {pendingReview ? 'Revisar permissões' : 'Provedor de mídia'}
+                {pendingReview ? 'Confirmar instalação' : 'Fonte de músicas'}
               </Text>
               <Text style={styles.headerSubtitle} numberOfLines={1}>
-                Extensão isolada • Origem pública no GitHub
+                {pendingReview
+                  ? 'Revise antes de ativar no Sonary'
+                  : 'Escolha de onde o Sonary busca músicas online'}
               </Text>
             </View>
             <TouchableOpacity
@@ -307,73 +415,59 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
               </View>
             ) : null}
 
-            {/* PASSO 2: REVISÃO DE SEGURANÇA & CONSENTIMENTO */}
+            {/* PASSO 2: CONFIRMAÇÃO SIMPLES + DETALHES TÉCNICOS RECOLHÍVEIS */}
             {pendingReview ? (
               <View style={styles.section} testID="extension-review-step">
                 <View style={styles.reviewCard}>
                   <View style={styles.reviewTopRow}>
                     <Text style={styles.reviewName}>{pendingReview.manifest.name}</Text>
-                    <View style={styles.versionPill}>
-                      <Text style={styles.versionPillText}>v{pendingReview.manifest.version}</Text>
+                    <View style={styles.verifiedPill}>
+                      <ShieldCheck color="#4ADE80" size={13} />
+                      <Text style={styles.verifiedPillText}>Verificada</Text>
                     </View>
                   </View>
-                  <Text style={styles.reviewMeta}>ID: {pendingReview.manifest.id}</Text>
+                  <Text style={styles.reviewMeta}>Versão {pendingReview.manifest.version}</Text>
                   {pendingReview.manifest.description ? (
                     <Text style={styles.reviewDesc}>{pendingReview.manifest.description}</Text>
                   ) : null}
+                </View>
 
-                  <TouchableOpacity
-                    style={styles.repoLinkRow}
-                    onPress={() => void Linking.openURL(pendingReview.manifest.repo)}
-                    activeOpacity={0.75}
-                    accessibilityRole="link"
-                    accessibilityLabel="Auditar repositório no GitHub"
-                  >
-                    <ExternalLink color="#AAAAAA" size={14} />
-                    <Text style={styles.repoLinkText} numberOfLines={1}>
-                      {pendingReview.manifest.repo}
+                <View style={styles.guaranteesBox}>
+                  <Text style={styles.guaranteesTitle}>Sua privacidade está protegida</Text>
+                  <View style={styles.guaranteeRow}>
+                    <Check color="#4ADE80" size={15} strokeWidth={2.4} />
+                    <Text style={styles.guaranteeText}>
+                      Não acessa seus arquivos, fotos nem dados do aparelho
                     </Text>
-                  </TouchableOpacity>
-
-                  <View style={styles.hashRow}>
-                    <ShieldCheck color={theme.colors.success} size={15} />
-                    <Text style={styles.hashText}>
-                      SHA-256: {pendingReview.manifest.sha256.slice(0, 16)}…
+                  </View>
+                  <View style={styles.guaranteeRow}>
+                    <Check color="#4ADE80" size={15} strokeWidth={2.4} />
+                    <Text style={styles.guaranteeText}>
+                      Conecta apenas aos {pendingReview.manifest.allowedHosts.length} sites
+                      autorizados por esta fonte
                     </Text>
                   </View>
                 </View>
 
-                <View style={styles.permissionsBox}>
-                  <Text style={styles.permissionsTitle}>
-                    Domínios de rede solicitados ({pendingReview.manifest.allowedHosts.length})
-                  </Text>
-                  <Text style={styles.permissionsHint}>
-                    A extensão roda isolada sem acesso a arquivos ou dados do app. O firewall
-                    bloqueará qualquer requisição fora dos domínios abaixo e bloqueará toda a rede
-                    local (127.0.0.1 / LAN):
-                  </Text>
-                  <View style={styles.hostsWrap}>
-                    {pendingReview.manifest.allowedHosts.map((host) => (
-                      <View key={host} style={styles.hostChip}>
-                        <Globe color="#AAAAAA" size={12} />
-                        <Text style={styles.hostChipText}>{host}</Text>
-                      </View>
-                    ))}
-                  </View>
-                </View>
+                {renderTechnicalAccordion(
+                  pendingReview.manifest.repo,
+                  pendingReview.manifest.sha256,
+                  pendingReview.manifest.allowedHosts
+                )}
 
-                <View style={styles.disclaimerBox}>
-                  <AlertTriangle color={theme.colors.warning} size={15} />
-                  <Text style={styles.disclaimerText}>
-                    Extensões são fornecidas por terceiros. O Sonary não hospeda nem se
-                    responsabiliza pelas fontes de mídia conectadas por você.
-                  </Text>
-                </View>
+                <Text style={styles.calmDisclaimer}>
+                  Esta fonte é mantida por terceiros. O Sonary não se responsabiliza pelo conteúdo,
+                  licenciamento ou disponibilidade de fontes externas. Você pode removê-la a
+                  qualquer momento.
+                </Text>
 
                 <View style={styles.actionsRow}>
                   <TouchableOpacity
                     style={styles.secondaryBtn}
-                    onPress={() => setPendingReview(null)}
+                    onPress={() => {
+                      setPendingReview(null);
+                      setShowTechDetails(false);
+                    }}
                     disabled={isBusy}
                     accessibilityRole="button"
                     accessibilityLabel="Cancelar instalação"
@@ -385,21 +479,21 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     onPress={() => void handleConfirmInstall()}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel="Confirmar e instalar"
+                    accessibilityLabel="Instalar e ativar"
                     testID="extension-confirm-install-btn"
                   >
                     {isInstalling ? (
                       <ActivityIndicator color="#030303" size="small" />
                     ) : (
                       <Text style={styles.primaryBtnText}>
-                        {pendingReview.isUpdate ? 'Atualizar extensão' : 'Confirmar e instalar'}
+                        {pendingReview.isUpdate ? 'Atualizar fonte' : 'Instalar e ativar'}
                       </Text>
                     )}
                   </TouchableOpacity>
                 </View>
               </View>
             ) : installed && !showReplaceInput ? (
-              /* ESTADO INSTALADO: GERENCIAMENTO */
+              /* ESTADO INSTALADO: GERENCIAMENTO SIMPLES */
               <View style={styles.section} testID="extension-installed-view">
                 <View style={styles.installedCard}>
                   <View style={styles.reviewTopRow}>
@@ -410,42 +504,17 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                       </Text>
                     </View>
                   </View>
-                  <Text style={styles.reviewMeta}>
-                    {installed.manifest.id} • v{installed.manifest.version}
-                  </Text>
-                  <TouchableOpacity
-                    style={styles.repoLinkRow}
-                    onPress={() => void Linking.openURL(installed.manifest.repo)}
-                    activeOpacity={0.75}
-                    accessibilityRole="link"
-                    accessibilityLabel="Abrir repositório da extensão"
-                  >
-                    <ExternalLink color="#AAAAAA" size={14} />
-                    <Text style={styles.repoLinkText} numberOfLines={1}>
-                      {installed.manifest.repo}
-                    </Text>
-                  </TouchableOpacity>
-                  <View style={styles.hashRow}>
-                    <ShieldCheck color={theme.colors.success} size={15} />
-                    <Text style={styles.hashText}>
-                      SHA-256 verificado: {installed.manifest.sha256.slice(0, 16)}…
-                    </Text>
-                  </View>
+                  <Text style={styles.reviewMeta}>Versão {installed.manifest.version}</Text>
+                  {installed.manifest.description ? (
+                    <Text style={styles.reviewDesc}>{installed.manifest.description}</Text>
+                  ) : null}
                 </View>
 
-                <View style={styles.permissionsBox}>
-                  <Text style={styles.permissionsTitle}>
-                    Domínios autorizados ({installed.manifest.allowedHosts.length})
-                  </Text>
-                  <View style={styles.hostsWrap}>
-                    {installed.manifest.allowedHosts.map((host) => (
-                      <View key={host} style={styles.hostChip}>
-                        <Globe color="#AAAAAA" size={12} />
-                        <Text style={styles.hostChipText}>{host}</Text>
-                      </View>
-                    ))}
-                  </View>
-                </View>
+                {renderTechnicalAccordion(
+                  installed.manifest.repo,
+                  installed.manifest.sha256,
+                  installed.manifest.allowedHosts
+                )}
 
                 <View style={styles.manageList}>
                   <TouchableOpacity
@@ -453,7 +522,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     onPress={() => void handleToggleEnabled()}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel={installed.enabled ? 'Desativar extensão' : 'Ativar extensão'}
+                    accessibilityLabel={installed.enabled ? 'Pausar fonte' : 'Reativar fonte'}
                     testID="extension-toggle-enabled-btn"
                   >
                     <Power
@@ -461,7 +530,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                       size={18}
                     />
                     <Text style={styles.manageBtnText}>
-                      {installed.enabled ? 'Desativar temporariamente' : 'Ativar extensão'}
+                      {installed.enabled ? 'Pausar fonte' : 'Reativar fonte'}
                     </Text>
                   </TouchableOpacity>
 
@@ -470,7 +539,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     onPress={() => void handleCheckUpdate()}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel="Verificar atualização da extensão"
+                    accessibilityLabel="Procurar atualização"
                     testID="extension-check-update-btn"
                   >
                     {isCheckingUpdate ? (
@@ -478,18 +547,21 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     ) : (
                       <RefreshCw color="#FFFFFF" size={18} />
                     )}
-                    <Text style={styles.manageBtnText}>Verificar atualização</Text>
+                    <Text style={styles.manageBtnText}>Procurar atualização</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
                     style={styles.manageBtn}
-                    onPress={() => setShowReplaceInput(true)}
+                    onPress={() => {
+                      setShowReplaceInput(true);
+                      setShowTechDetails(false);
+                    }}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel="Trocar URL da extensão"
+                    accessibilityLabel="Trocar de fonte"
                   >
-                    <Puzzle color="#AAAAAA" size={18} />
-                    <Text style={styles.manageBtnText}>Instalar outra extensão</Text>
+                    <Plug color="#AAAAAA" size={18} />
+                    <Text style={styles.manageBtnText}>Trocar de fonte</Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
@@ -497,27 +569,39 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     onPress={() => void handleUninstall()}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel="Remover extensão"
+                    accessibilityLabel="Remover fonte"
                     testID="extension-uninstall-btn"
                   >
                     <Trash2 color={theme.colors.danger} size={18} />
                     <Text style={[styles.manageBtnText, styles.dangerBtnText]}>
-                      Remover extensão
+                      Remover fonte
                     </Text>
                   </TouchableOpacity>
                 </View>
               </View>
             ) : (
-              /* PASSO 1: INSERIR URL DO GITHUB */
+              /* PASSO 1: COLAR LINK DO GITHUB */
               <View style={styles.section} testID="extension-install-step">
                 <Text style={styles.introText}>
-                  O Sonary funciona sem provedores embutidos. Cole abaixo o link de um repositório
-                  público no GitHub contendo o manifest.json de uma extensão compatível.
+                  Para buscar e ouvir músicas online, cole abaixo o link do GitHub da fonte que
+                  você deseja conectar.
                 </Text>
 
+                <View style={styles.stepsStrip}>
+                  <View style={styles.stepPill}>
+                    <Text style={styles.stepNum}>1</Text>
+                    <Text style={styles.stepLabel}>Cole o link</Text>
+                  </View>
+                  <Text style={styles.stepArrow}>→</Text>
+                  <View style={styles.stepPill}>
+                    <Text style={styles.stepNum}>2</Text>
+                    <Text style={styles.stepLabel}>Confirme e ouça</Text>
+                  </View>
+                </View>
+
                 <MaterialTextInput
-                  label="URL do repositório ou manifest.json (GitHub)"
-                  placeholder="https://github.com/usuario/extensao"
+                  label="Link da fonte (GitHub)"
+                  placeholder="https://github.com/usuario/fonte"
                   value={urlInput}
                   onChangeText={(txt) => {
                     setUrlInput(txt);
@@ -529,32 +613,40 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                   testID="extension-url-input"
                 />
 
-                {canShowDevShortcut ? (
+                <View style={styles.quickHelpersRow}>
                   <TouchableOpacity
-                    style={styles.devShortcutCard}
-                    onPress={() => {
-                      setUrlInput(DEV_PROVISIONAL_MANIFEST_URL);
-                      setErrorMessage(null);
-                    }}
+                    style={styles.pasteBtn}
+                    onPress={() => void handlePasteFromClipboard()}
                     activeOpacity={0.75}
                     accessibilityRole="button"
-                    accessibilityLabel="Preencher extensão provisória da branch dev"
-                    testID="extension-dev-shortcut-btn"
+                    accessibilityLabel="Colar link"
+                    testID="extension-paste-btn"
                   >
-                    <Text style={styles.devShortcutTitle}>
-                      Atalho de teste (branch dev)
-                    </Text>
-                    <Text style={styles.devShortcutUrl} numberOfLines={2}>
-                      {DEV_PROVISIONAL_MANIFEST_URL}
-                    </Text>
+                    <ClipboardPaste color="#E4E4E7" size={15} />
+                    <Text style={styles.pasteBtnText}>Colar link</Text>
                   </TouchableOpacity>
-                ) : null}
+
+                  {canShowDevShortcut ? (
+                    <TouchableOpacity
+                      style={styles.devShortcutBtn}
+                      onPress={() => {
+                        setUrlInput(DEV_PROVISIONAL_MANIFEST_URL);
+                        setErrorMessage(null);
+                      }}
+                      activeOpacity={0.75}
+                      accessibilityRole="button"
+                      accessibilityLabel="Usar fonte oficial"
+                      testID="extension-dev-shortcut-btn"
+                    >
+                      <Text style={styles.devShortcutBtnText}>Usar fonte oficial</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
 
                 <View style={styles.securityNote}>
-                  <ShieldCheck color={theme.colors.success} size={15} />
+                  <ShieldCheck color="#4ADE80" size={15} />
                   <Text style={styles.securityNoteText}>
-                    Antes de instalar, você verá todos os domínios solicitados e o hash SHA-256
-                    verificado automaticamente.
+                    Verificação automática de segurança antes de instalar.
                   </Text>
                 </View>
 
@@ -573,13 +665,13 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     onPress={() => void handleInspect()}
                     disabled={isBusy}
                     accessibilityRole="button"
-                    accessibilityLabel="Verificar extensão"
+                    accessibilityLabel="Continuar"
                     testID="extension-inspect-btn"
                   >
                     {isInspecting ? (
                       <ActivityIndicator color="#030303" size="small" />
                     ) : (
-                      <Text style={styles.primaryBtnText}>Verificar extensão</Text>
+                      <Text style={styles.primaryBtnText}>Continuar</Text>
                     )}
                   </TouchableOpacity>
                 </View>
@@ -596,6 +688,7 @@ const styles = StyleSheet.create({
   overlay: {
     flex: 1,
     justifyContent: 'flex-end',
+    overflow: 'hidden',
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
@@ -611,7 +704,8 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
     maxHeight: '88%',
-    paddingBottom: 24,
+    marginBottom: -72,
+    paddingBottom: 92,
   },
   handleZone: {
     alignItems: 'center',
@@ -671,9 +765,82 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   introText: {
-    color: '#CCCCCC',
-    fontSize: 13.5,
+    color: '#D4D4D8',
+    fontSize: 14,
     lineHeight: 20,
+  },
+  stepsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  stepPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#1B1B1F',
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+  },
+  stepNum: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '700',
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    textAlign: 'center',
+    lineHeight: 18,
+    overflow: 'hidden',
+  },
+  stepLabel: {
+    color: '#CCCCCC',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  stepArrow: {
+    color: '#71717A',
+    fontSize: 13,
+  },
+  quickHelpersRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  pasteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#1E1E22',
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+  },
+  pasteBtnText: {
+    color: '#F4F4F5',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  devShortcutBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1A1A1F',
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+  },
+  devShortcutBtnText: {
+    color: '#AAAAAA',
+    fontSize: 12.5,
+    fontWeight: '500',
   },
   errorBanner: {
     flexDirection: 'row',
@@ -707,26 +874,9 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     flex: 1,
   },
-  devShortcutCard: {
-    backgroundColor: '#1B1B1F',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.1)',
-    borderRadius: 12,
-    padding: 12,
-    gap: 4,
-  },
-  devShortcutTitle: {
-    color: '#FFFFFF',
-    fontSize: 12.5,
-    fontWeight: '600',
-  },
-  devShortcutUrl: {
-    color: '#8E8E93',
-    fontSize: 11.5,
-  },
   securityNote: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     gap: 8,
     paddingHorizontal: 2,
   },
@@ -742,7 +892,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
     padding: 14,
-    gap: 8,
+    gap: 6,
   },
   installedCard: {
     backgroundColor: '#1B1B1F',
@@ -750,7 +900,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
     padding: 14,
-    gap: 8,
+    gap: 6,
   },
   reviewTopRow: {
     flexDirection: 'row',
@@ -760,7 +910,7 @@ const styles = StyleSheet.create({
   },
   reviewName: {
     color: '#FFFFFF',
-    fontSize: 15,
+    fontSize: 15.5,
     fontWeight: '700',
     flex: 1,
   },
@@ -770,17 +920,21 @@ const styles = StyleSheet.create({
   },
   reviewDesc: {
     color: '#CCCCCC',
-    fontSize: 12.5,
-    lineHeight: 18,
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: 2,
   },
-  versionPill: {
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+  verifiedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(43, 166, 64, 0.16)',
     borderRadius: 999,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
-  versionPillText: {
-    color: '#FFFFFF',
+  verifiedPillText: {
+    color: '#4ADE80',
     fontSize: 11.5,
     fontWeight: '600',
   },
@@ -793,11 +947,61 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '600',
   },
+  guaranteesBox: {
+    backgroundColor: '#17171A',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    padding: 13,
+    gap: 9,
+  },
+  guaranteesTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  guaranteeRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+  },
+  guaranteeText: {
+    color: '#D4D4D8',
+    fontSize: 12.5,
+    lineHeight: 18,
+    flex: 1,
+  },
+  accordionBox: {
+    backgroundColor: '#161619',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    overflow: 'hidden',
+  },
+  accordionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+  },
+  accordionTitle: {
+    color: '#AAAAAA',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  accordionBody: {
+    paddingHorizontal: 13,
+    paddingBottom: 13,
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.05)',
+    paddingTop: 10,
+  },
   repoLinkRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingTop: 2,
   },
   repoLinkText: {
     color: '#D4D4D8',
@@ -811,27 +1015,14 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   hashText: {
-    color: '#AAAAAA',
+    color: '#8E8E93',
     fontSize: 11.5,
     fontFamily: 'monospace',
   },
-  permissionsBox: {
-    backgroundColor: '#17171A',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.06)',
-    padding: 12,
-    gap: 8,
-  },
-  permissionsTitle: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  permissionsHint: {
-    color: '#AAAAAA',
-    fontSize: 12,
-    lineHeight: 17,
+  hostsCaption: {
+    color: '#8E8E93',
+    fontSize: 11.5,
+    marginTop: 2,
   },
   hostsWrap: {
     flexDirection: 'row',
@@ -845,30 +1036,23 @@ const styles = StyleSheet.create({
     backgroundColor: '#242429',
     borderRadius: 8,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    paddingVertical: 4,
   },
   hostChipText: {
     color: '#E4E4E7',
-    fontSize: 11.5,
+    fontSize: 11,
   },
-  disclaimerBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    backgroundColor: 'rgba(255, 193, 7, 0.1)',
-    borderRadius: 10,
-    padding: 10,
-  },
-  disclaimerText: {
-    color: '#FFE082',
+  calmDisclaimer: {
+    color: '#8E8E93',
     fontSize: 12,
     lineHeight: 17,
-    flex: 1,
+    textAlign: 'center',
+    paddingHorizontal: 4,
   },
   actionsRow: {
     flexDirection: 'row',
     gap: 10,
-    marginTop: 4,
+    marginTop: 2,
   },
   primaryBtn: {
     flex: 1,

@@ -37,7 +37,11 @@ import {
 } from '../services/api';
 import { DownloadQueueItem, subscribeDownloadQueue } from '../services/storage';
 import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 import { prefetchOnTouch, updatePrewarmPriorityQueue } from '../services/headCache';
 import { AlbumDetailView } from './AlbumDetailView';
 import { CircularDownloadProgress, TrackContextSheet } from './TrackCard';
@@ -114,14 +118,15 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
   }) => {
     const subtitleText = item.album || item.artist;
     const isOffline = useIsOffline();
-    const isUnavailableOffline = isOffline && !isDownloaded;
+    const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+    const isUnavailableOffline = isOnlinePlaybackUnavailable && !isDownloaded;
     const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
 
     return (
       <TouchableOpacity
         style={[styles.trackRow, isActive && styles.trackRowActive]}
         onPressIn={() => {
-          if (!isDownloaded && !isOffline) {
+          if (!isDownloaded && !isOnlinePlaybackUnavailable) {
             prefetchOnTouch(item.id);
           }
         }}
@@ -129,7 +134,11 @@ const PopularTrackRow = memo<PopularTrackRowProps>(
         activeOpacity={isUnavailableOffline ? 0.5 : 0.72}
         accessibilityRole="button"
         accessibilityLabel={
-          isUnavailableOffline ? `${item.title} (indisponível offline)` : `Tocar ${item.title}`
+          isUnavailableOffline
+            ? isOffline
+              ? `${item.title} (indisponível offline)`
+              : `${item.title} (conecte uma fonte para reproduzir)`
+            : `Tocar ${item.title}`
         }
         accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
       >

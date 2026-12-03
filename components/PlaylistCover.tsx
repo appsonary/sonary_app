@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   Image,
   StyleProp,
@@ -8,7 +8,11 @@ import {
 } from 'react-native';
 import { ListMusic } from 'lucide-react-native';
 import { theme } from '../theme';
-import { hasLetterboxArtwork } from '../services/api';
+import {
+  hasLetterboxArtwork,
+  isArtworkAspectRatioKnown,
+  recordArtworkDimensions,
+} from '../services/api';
 
 export { hasLetterboxArtwork };
 
@@ -37,6 +41,36 @@ export const PlaylistCover: React.FC<PlaylistCoverProps> = ({
   style,
   testID,
 }) => {
+  const [artworkLoadState, setArtworkLoadState] = useState<
+    Record<string, { loaded: boolean; letterbox: boolean }>
+  >({});
+
+  const handleArtworkLoad = useCallback(
+    (uri: string, e: { nativeEvent?: { source?: { width?: number; height?: number } } }) => {
+      const src = e?.nativeEvent?.source;
+      const wasKnown = isArtworkAspectRatioKnown(uri);
+      const wasAlreadyCropped = hasLetterboxArtwork(uri);
+      const detected =
+        src && src.width && src.height
+          ? recordArtworkDimensions(uri, src.width, src.height)
+          : false;
+      if (!wasKnown || (detected && !wasAlreadyCropped)) {
+        setArtworkLoadState((prev) => {
+          const current = prev[uri];
+          if (current && current.loaded && current.letterbox === detected) return prev;
+          return { ...prev, [uri]: { loaded: true, letterbox: detected } };
+        });
+      }
+    },
+    []
+  );
+
+  const shouldCropArtwork = (uri: string): boolean =>
+    hasLetterboxArtwork(uri) || Boolean(artworkLoadState[uri]?.letterbox);
+
+  const isArtworkPendingReveal = (uri: string): boolean =>
+    !isArtworkAspectRatioKnown(uri) && !artworkLoadState[uri]?.loaded;
+
   const sizeStyle: ViewStyle | undefined =
     typeof size === 'number'
       ? { width: size, height: size, aspectRatio: 1 }
@@ -75,9 +109,11 @@ export const PlaylistCover: React.FC<PlaylistCoverProps> = ({
                 source={{ uri }}
                 style={[
                   styles.fullImage,
-                  hasLetterboxArtwork(uri) && styles.letterboxCrop,
+                  shouldCropArtwork(uri) && styles.letterboxCrop,
+                  isArtworkPendingReveal(uri) && styles.pendingReveal,
                 ]}
                 resizeMode="cover"
+                onLoad={(e) => handleArtworkLoad(uri, e)}
               />
             </View>
           ))}
@@ -89,9 +125,11 @@ export const PlaylistCover: React.FC<PlaylistCoverProps> = ({
                 source={{ uri }}
                 style={[
                   styles.fullImage,
-                  hasLetterboxArtwork(uri) && styles.letterboxCrop,
+                  shouldCropArtwork(uri) && styles.letterboxCrop,
+                  isArtworkPendingReveal(uri) && styles.pendingReveal,
                 ]}
                 resizeMode="cover"
+                onLoad={(e) => handleArtworkLoad(uri, e)}
               />
             </View>
           ))}
@@ -109,9 +147,11 @@ export const PlaylistCover: React.FC<PlaylistCoverProps> = ({
           source={{ uri: singleUri }}
           style={[
             styles.fullImage,
-            hasLetterboxArtwork(singleUri) && styles.letterboxCrop,
+            shouldCropArtwork(singleUri) && styles.letterboxCrop,
+            isArtworkPendingReveal(singleUri) && styles.pendingReveal,
           ]}
           resizeMode="cover"
+          onLoad={(e) => handleArtworkLoad(singleUri, e)}
         />
       </View>
     );
@@ -143,6 +183,9 @@ const styles = StyleSheet.create({
   },
   letterboxCrop: {
     transform: [{ scale: 1.35 }],
+  },
+  pendingReveal: {
+    opacity: 0,
   },
   collageRow: {
     flex: 1,

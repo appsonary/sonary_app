@@ -175,6 +175,7 @@ let requestLogEnabled = false;
 
 let unsubNetwork: (() => void) | null = null;
 let unsubConnectionType: (() => void) | null = null;
+let unsubMediaProvider: (() => void) | null = null;
 let lastActiveConnectionType: string = 'unknown';
 
 function isRealConnectionType(connType: string): boolean {
@@ -322,6 +323,7 @@ function isRateLimitError(err: unknown): boolean {
 
 function canRunPrewarmerNow(now: number = Date.now()): boolean {
   if (!isProxyReady || !getNativeStreamProxy()) return false;
+  if (!api.isMediaProviderAvailable()) return false;
   if (!isAllowedPrewarmConnection()) return false;
   if (!isAppActive) return false;
   if (playbackStartWindow) return false;
@@ -398,6 +400,9 @@ function deferHeadIfStartWindowActive(stream: AudioStreamResult): boolean {
 export function getPrewarmerStateLabel(): string {
   if (!isProxyReady || !getNativeStreamProxy()) {
     return 'Inativo (Proxy indisponível)';
+  }
+  if (!api.isMediaProviderAvailable()) {
+    return 'Pausado (Sem fonte de músicas)';
   }
   const netStatus = getNetworkStatus();
   if (netStatus === 'offline') return 'Pausado (Offline)';
@@ -626,6 +631,16 @@ export async function initGenjutsuProxy(): Promise<{
         });
       }
 
+      if (!unsubMediaProvider) {
+        unsubMediaProvider = api.subscribeMediaProviderState(() => {
+          if (canRunPrewarmerNow()) {
+            schedulePrewarmTick();
+          } else {
+            clearPrewarmTimer();
+          }
+        });
+      }
+
       if (requestLogEnabled && nativeMod.setRequestLogEnabled) {
         void nativeMod.setRequestLogEnabled(true).catch(() => {});
       }
@@ -650,6 +665,7 @@ export async function initGenjutsuProxy(): Promise<{
  */
 export function tryBuildGenjutsuPlaybackUrl(trackId: string): GenjutsuPlaybackHandle | null {
   if (!trackId || isLocalDeviceTrackId(trackId)) return null;
+  if (!api.isMediaProviderAvailable()) return null;
   if (!isProxyReady || proxyPort <= 0 || !proxyToken) return null;
   const nativeMod = getNativeStreamProxy();
   if (!nativeMod) return null;
@@ -698,6 +714,7 @@ export function tryBuildGenjutsuPlaybackUrl(trackId: string): GenjutsuPlaybackHa
  */
 export function cacheHeadFromStream(stream: AudioStreamResult): void {
   if (!stream?.videoId || !stream.streamUrl) return;
+  if (!api.isMediaProviderAvailable()) return;
   if (!isProxyReady || !isAllowedPrewarmConnection() || isRateLimitCooldownActive()) return;
   if (knownDownloadedIds.has(stream.videoId) || isLocalDeviceTrackId(stream.videoId)) return;
   if (cachedHeadIds.has(stream.videoId)) return;
@@ -795,6 +812,7 @@ export function notifyTrackDownloaded(trackId: string): void {
 export function prefetchOnTouch(trackId: string): void {
   if (trackId) markPressIn(trackId);
   if (!trackId || isLocalDeviceTrackId(trackId)) return;
+  if (!api.isMediaProviderAvailable()) return;
   if (isCurrentlyOffline()) return;
   if (knownDownloadedIds.has(trackId)) return;
   if (isRateLimitCooldownActive()) return;
@@ -819,7 +837,7 @@ export function prefetchOnTouch(trackId: string): void {
 }
 
 export function hasCachedHead(trackId: string): boolean {
-  return isProxyReady && cachedHeadIds.has(trackId);
+  return isProxyReady && api.isMediaProviderAvailable() && cachedHeadIds.has(trackId);
 }
 
 export function recordStartMetric(metric: {
@@ -955,6 +973,12 @@ export function resetHeadCacheForTest(): void {
       unsubConnectionType();
     } catch {}
     unsubConnectionType = null;
+  }
+  if (unsubMediaProvider) {
+    try {
+      unsubMediaProvider();
+    } catch {}
+    unsubMediaProvider = null;
   }
   proxyPort = 0;
   proxyToken = '';

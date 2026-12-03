@@ -46,13 +46,16 @@ export function useDevMode(): boolean {
   return enabled;
 }
 
-export async function hydrateDevMode(): Promise<boolean> {
+export async function hydrateDevMode(rawValueOverride?: string | null): Promise<boolean> {
   if (isTestOverride) return devModeEnabled;
-  if (hydratePromise) return hydratePromise;
+  if (rawValueOverride === undefined && hydratePromise) return hydratePromise;
   const startedEpoch = stateEpoch;
   const pending = (async () => {
     try {
-      const raw = await getAppSetting(DEV_MODE_SETTING_KEY);
+      const raw =
+        rawValueOverride !== undefined
+          ? rawValueOverride
+          : await getAppSetting(DEV_MODE_SETTING_KEY);
       // Ignora leitura obsoleta caso o usuário tenha alternado a flag durante o boot
       if (isTestOverride || startedEpoch !== stateEpoch) {
         return devModeEnabled;

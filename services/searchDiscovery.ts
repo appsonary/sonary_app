@@ -496,9 +496,12 @@ export function shouldRefreshRecommendations(
   return changedSeeds >= threshold;
 }
 
-export async function getCachedRecommendations(): Promise<CachedRecommendations | null> {
+export async function getCachedRecommendations(
+  rawValueOverride?: string | null
+): Promise<CachedRecommendations | null> {
   try {
-    const raw = await getAppSetting(DISCOVERY_CACHE_KEY);
+    const raw =
+      rawValueOverride !== undefined ? rawValueOverride : await getAppSetting(DISCOVERY_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedRecommendations>;
     if (!parsed || !Array.isArray(parsed.tracks)) return null;
@@ -528,9 +531,14 @@ export async function saveCachedRecommendations(
   }
 }
 
-export async function getCachedArtistAvatars(): Promise<Record<string, ArtistAvatarCacheEntry>> {
+export async function getCachedArtistAvatars(
+  rawValueOverride?: string | null
+): Promise<Record<string, ArtistAvatarCacheEntry>> {
   try {
-    const raw = await getAppSetting(ARTIST_AVATARS_CACHE_KEY);
+    const raw =
+      rawValueOverride !== undefined
+        ? rawValueOverride
+        : await getAppSetting(ARTIST_AVATARS_CACHE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, ArtistAvatarCacheEntry>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};

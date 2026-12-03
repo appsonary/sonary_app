@@ -16,6 +16,7 @@ class InMemorySQLiteDatabase {
     this.lyricsCache = new Map();
     this.downloadQueue = new Map();
     this.localDeviceTracks = new Map();
+    this.userVersion = 0;
     const now = Date.now();
     this.playlists.set('__favorites__', {
       id: '__favorites__',
@@ -29,7 +30,10 @@ class InMemorySQLiteDatabase {
   }
 
   async execAsync(sql) {
-    // Schema creation scripts are no-ops since we manage maps/arrays
+    const match = typeof sql === 'string' && sql.match(/PRAGMA\s+user_version\s*=\s*(\d+)/i);
+    if (match) {
+      this.userVersion = Number(match[1]) || 0;
+    }
     return;
   }
 
@@ -721,11 +725,26 @@ class InMemorySQLiteDatabase {
       });
     }
 
+    // 9. App settings batch (WHERE key IN (...))
+    if (cleanSql.includes('FROM app_settings WHERE key IN')) {
+      const rows = [];
+      for (const key of params) {
+        if (this.appSettings.has(key)) {
+          rows.push({ key, value: this.appSettings.get(key) });
+        }
+      }
+      return rows;
+    }
+
     return [];
   }
 
   async getFirstAsync(sql, params = []) {
     const cleanSql = sql.replace(/\s+/g, ' ').trim();
+
+    if (/^PRAGMA\s+user_version\b/i.test(cleanSql)) {
+      return { user_version: this.userVersion };
+    }
 
     // 1. Downloaded track by id
     if (cleanSql.includes('FROM downloaded_tracks WHERE id = ?')) {

@@ -128,17 +128,22 @@ import {
   AllInstancesFailedError,
   NoMediaProviderInstalledError,
   hasRegisteredMediaProvider,
+  isMediaProviderAvailable,
   subscribeMediaProviderState,
   getRelatedTracks,
   getTrackRadio,
   getArtistRadio,
+  ARTWORK_LETTERBOX_CACHE_KEY,
+  hydrateArtworkLetterboxCache,
   reconcileStreamMetadata,
   reconcileStreamMetadataAsync,
 } from './services/api';
 import {
+  EXTENSION_SETTINGS_KEY,
   ExtensionRuntimeStatus,
   getExtensionManagerSnapshot,
-  hydrateInstalledExtension,
+  hydrateExtensionBundleAndVerify,
+  hydrateExtensionMetadataFast,
   subscribeExtensionManager,
 } from './services/mediaExtensionManager';
 import {
@@ -234,6 +239,10 @@ import {
   getPlaybackSession,
   PlaybackSessionState,
   getSearchHistory,
+  getAppSettingsBatch,
+  PLAYBACK_SESSION_KEY,
+  SEARCH_HISTORY_KEY,
+  primeSearchHistoryCache,
   recordSearchHistory,
   removeSearchHistoryItem,
   clearSearchHistory,
@@ -245,8 +254,10 @@ import {
   triggerSupportNotificationIfEligible,
 } from './services/supportNotifications';
 import {
+  ARTIST_AVATARS_CACHE_KEY,
   buildRecentTracks,
   computeFavoriteArtists,
+  DISCOVERY_CACHE_KEY,
   FavoriteArtistItem,
   fetchPersonalizedRecommendations,
   getCachedArtistAvatars,
@@ -274,8 +285,16 @@ import {
   setLocalMediaEnabled,
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
-import { hydrateDevMode, isDevModeEnabled, useDevMode } from './services/devMode';
-import { hydratePlayerButtonStyle } from './services/playerButtonStyle';
+import {
+  DEV_MODE_SETTING_KEY,
+  hydrateDevMode,
+  isDevModeEnabled,
+  useDevMode,
+} from './services/devMode';
+import {
+  hydratePlayerButtonStyle,
+  PLAYER_BUTTON_STYLE_SETTING_KEY,
+} from './services/playerButtonStyle';
 import {
   getNetworkSnapshot,
   isCurrentlyOffline,
@@ -334,6 +353,8 @@ type NavHistoryEntry = { tab: MainTab; playlistId: string | null; offlineOnly?: 
 const EXIT_PROMPT_MS = 2000;
 const EXIT_PROMPT_MESSAGE = 'Pressione voltar novamente para sair';
 const OFFLINE_TOAST_MESSAGE = 'Você está offline';
+const NO_PROVIDER_TOAST_MESSAGE = 'Sem fonte de músicas • Toque para conectar';
+const PAUSED_PROVIDER_TOAST_MESSAGE = 'Fonte de músicas pausada • Toque para ativar';
 const WEAK_CONNECTION_TOAST_MESSAGE = 'Conexão fraca — o áudio pode demorar para carregar';
 const RECONNECTED_TOAST_MESSAGE = 'Conexão restabelecida';
 const DEFAULT_POST_PLAY_QUEUE_DELAY_MS = 450;
@@ -394,6 +415,7 @@ export default function App() {
           getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
           getCachedArtistAvatars().catch(() => ({})),
           getCachedRecommendations().catch(() => null),
+          hydrateArtworkLetterboxCache().catch(() => {}),
         ]);
         if (localEpoch !== discoveryLocalEpochRef.current) return;
 
@@ -408,11 +430,13 @@ export default function App() {
           localTracks
         );
 
-        setRecentHistoryTracks(recent);
-        setFavoriteArtists(topArtists);
-        if (cachedReco && cachedReco.tracks.length > 0) {
-          setRecommendedTracks(cachedReco.tracks);
-        }
+        batchUiUpdates(() => {
+          setRecentHistoryTracks(recent);
+          setFavoriteArtists(topArtists);
+          if (cachedReco && cachedReco.tracks.length > 0) {
+            setRecommendedTracks(cachedReco.tracks);
+          }
+        });
 
         const seeds = selectRecommendationSeeds(
           history,
@@ -423,9 +447,11 @@ export default function App() {
         );
         if (seeds.length === 0) {
           discoveryNetworkEpochRef.current += 1;
-          setRecommendedTracks([]);
-          setIsLoadingRecommendations(false);
-          setIsRefreshingRecommendations(false);
+          batchUiUpdates(() => {
+            setRecommendedTracks([]);
+            setIsLoadingRecommendations(false);
+            setIsRefreshingRecommendations(false);
+          });
           return;
         }
 
@@ -509,6 +535,10 @@ export default function App() {
   const [editingLocalTrack, setEditingLocalTrack] = useState<LocalDeviceTrack | null>(null);
   const [isPlaylistDetailOfflineOnly, setIsPlaylistDetailOfflineOnly] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
+  const [isBootHydrated, setIsBootHydrated] = useState(false);
+  const [isExtensionHydrated, setIsExtensionHydrated] = useState<boolean>(
+    () => getExtensionManagerSnapshot().hydrated || hasRegisteredMediaProvider()
+  );
   const [isSearching, setIsSearching] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
@@ -519,13 +549,13 @@ export default function App() {
   const [isBackupModalVisible, setIsBackupModalVisible] = useState(false);
   const [isExtensionModalVisible, setIsExtensionModalVisible] = useState(false);
   const [hasMediaProvider, setHasMediaProvider] = useState<boolean>(() =>
-    hasRegisteredMediaProvider()
+    isMediaProviderAvailable()
   );
   const [extensionRuntimeStatus, setExtensionRuntimeStatus] = useState<ExtensionRuntimeStatus>(
     () => {
       const snap = getExtensionManagerSnapshot();
       if (snap.status !== 'not_installed') return snap.status;
-      return hasRegisteredMediaProvider() ? 'active' : 'not_installed';
+      return isMediaProviderAvailable() ? 'active' : 'not_installed';
     }
   );
   const [pickedPlaylistImport, setPickedPlaylistImport] =
@@ -762,11 +792,25 @@ export default function App() {
   const toastLiftY = useRef(new Animated.Value(0)).current;
   const toastLiftAnimRef = useRef<Animated.CompositeAnimation | null>(null);
   const isOfflineBannerVisible = isNetworkOffline && !isOfflineBannerDismissed;
+  const isNoProviderBannerVisible =
+    !isNetworkOffline &&
+    !hasMediaProvider &&
+    isExtensionHydrated &&
+    extensionRuntimeStatus !== 'loading';
+  const noProviderBannerMessage =
+    extensionRuntimeStatus === 'disabled'
+      ? PAUSED_PROVIDER_TOAST_MESSAGE
+      : NO_PROVIDER_TOAST_MESSAGE;
   const effectiveToastMessage =
-    toastMessage ?? (isOfflineBannerVisible ? OFFLINE_TOAST_MESSAGE : null);
+    toastMessage ??
+    (isOfflineBannerVisible
+      ? OFFLINE_TOAST_MESSAGE
+      : isNoProviderBannerVisible
+        ? noProviderBannerMessage
+        : null);
   const effectiveToastVariant: ToastVariant = toastMessage
     ? toastVariant
-    : isOfflineBannerVisible
+    : isOfflineBannerVisible || isNoProviderBannerVisible
       ? 'offline'
       : 'success';
   const isMainToastVisible = !isNowPlayingVisible && !isMiniDragging && Boolean(effectiveToastMessage);
@@ -777,8 +821,10 @@ export default function App() {
       setToastVariant('success');
     } else if (isOfflineBannerVisible) {
       setIsOfflineBannerDismissed(true);
+    } else if (isNoProviderBannerVisible) {
+      setIsExtensionModalVisible(true);
     }
-  }, [toastMessage, isOfflineBannerVisible]);
+  }, [toastMessage, isOfflineBannerVisible, isNoProviderBannerVisible]);
 
   const revealOfflineBanner = useCallback(() => {
     setToastMessage(null);
@@ -1574,14 +1620,6 @@ export default function App() {
       const hiddenCount = allLocalList.length - visibleLocal.length;
       const offlinePl = await getOfflinePlaylistsSummary(excludedFolders);
 
-      setDownloadedTracks(offlineList);
-      setLocalDeviceTracks(visibleLocal);
-      setHiddenLocalCount(hiddenCount);
-      setExcludedLocalFoldersState(excludedFolders);
-      setLocalMediaEnabledState(enabled);
-      setDownloadsSortModeState(sortPref);
-      setOfflinePlaylists(offlinePl);
-
       const excludedSet = new Set(excludedFolders.map((f) => f.toLowerCase()));
       const allOfflineIds = new Set<string>(offlineList.map((t) => t.id));
       for (const lt of visibleLocal) {
@@ -1589,7 +1627,16 @@ export default function App() {
           allOfflineIds.add(lt.id);
         }
       }
-      setDownloadedIds(allOfflineIds);
+      batchUiUpdates(() => {
+        setDownloadedTracks(offlineList);
+        setLocalDeviceTracks(visibleLocal);
+        setHiddenLocalCount(hiddenCount);
+        setExcludedLocalFoldersState(excludedFolders);
+        setLocalMediaEnabledState(enabled);
+        setDownloadsSortModeState(sortPref);
+        setOfflinePlaylists(offlinePl);
+        setDownloadedIds(allOfflineIds);
+      });
     } catch (err) {
       console.error('Falha ao carregar faixas offline do SQLite:', err);
     }
@@ -1601,10 +1648,12 @@ export default function App() {
   const loadPlaylists = async (): Promise<PlaylistSummary[]> => {
     try {
       const list = await getPlaylists();
-      setPlaylists(list);
       const excludedFolders = await getExcludedLocalFolders().catch(() => [] as string[]);
       const offlinePl = await getOfflinePlaylistsSummary(excludedFolders).catch(() => []);
-      setOfflinePlaylists(offlinePl);
+      batchUiUpdates(() => {
+        setPlaylists(list);
+        setOfflinePlaylists(offlinePl);
+      });
       return list;
     } catch (err) {
       console.error('Falha ao carregar playlists do SQLite:', err);
@@ -1613,119 +1662,67 @@ export default function App() {
   };
 
   useEffect(() => {
-    // Inicialização do Subsistema Nativo do Player, Micro-Proxy Genjutsu e banco SQLite
-    setupPlayer().catch((err) => {
-      console.error('Falha ao inicializar TrackPlayer nativo:', err);
-    });
-    void hydrateDevMode();
-    void hydratePlayerButtonStyle();
-    void hydrateInstalledExtension();
-    void initGenjutsuProxy();
-    const unsubProviderState = subscribeMediaProviderState((hasProvider) => {
-      setHasMediaProvider(hasProvider);
-      if (hasProvider) {
-        setExtensionRuntimeStatus('active');
-      } else {
-        const snap = getExtensionManagerSnapshot();
-        setExtensionRuntimeStatus(snap.status === 'active' ? 'not_installed' : snap.status);
+    let isMounted = true;
+    const isFastTestBoot = Boolean(
+      (globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
+    );
+    const bootTimers: Array<ReturnType<typeof setTimeout>> = [];
+    const scheduleBootTimer = (fn: () => void, delayMs: number) => {
+      if (delayMs <= 0) {
+        fn();
+        return;
       }
+      const t = setTimeout(() => {
+        if (isMounted) fn();
+      }, delayMs);
+      if (typeof (t as { unref?: () => void }).unref === 'function') {
+        (t as { unref: () => void }).unref();
+      }
+      bootTimers.push(t);
+    };
+
+    const unsubProviderState = subscribeMediaProviderState((hasProvider) => {
+      batchUiUpdates(() => {
+        setHasMediaProvider(hasProvider);
+        if (hasProvider) {
+          setIsExtensionHydrated(true);
+          setExtensionRuntimeStatus('active');
+        } else {
+          const snap = getExtensionManagerSnapshot();
+          setExtensionRuntimeStatus(snap.status === 'active' ? 'not_installed' : snap.status);
+        }
+      });
     });
     const unsubExtManager = subscribeExtensionManager((snap) => {
-      if (snap.status === 'active' || hasRegisteredMediaProvider()) {
-        setHasMediaProvider(true);
-        setExtensionRuntimeStatus('active');
-      } else {
-        setHasMediaProvider(false);
-        setExtensionRuntimeStatus(snap.status);
-      }
-    });
-    if (
-      !isCurrentlyOffline() &&
-      hasRegisteredMediaProvider() &&
-      !(globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
-    ) {
-      void warmUpMediaProvider();
-    }
-    void hydrateDownloadQueue()
-      .then((initialQueue) => {
-        for (const item of initialQueue) {
-          if (item.status === 'completed') {
-            syncedCompletedIdsRef.current.add(item.track.id);
-          } else if (item.status === 'error') {
-            reportedDownloadErrorMapRef.current.set(
-              item.track.id,
-              item.error || 'Erro desconhecido'
-            );
-          }
+      batchUiUpdates(() => {
+        if (snap.hydrated) {
+          setIsExtensionHydrated(true);
         }
-        hasHydratedQueueRef.current = true;
-        return loadOfflineTracks();
-      })
-      .then(() => loadOfflineTracks({ clean: true }))
-      .catch(() => {
-        hasHydratedQueueRef.current = true;
+        if (snap.status === 'active' || hasRegisteredMediaProvider()) {
+          setHasMediaProvider(true);
+          setExtensionRuntimeStatus('active');
+        } else {
+          setHasMediaProvider(false);
+          setExtensionRuntimeStatus(snap.status);
+        }
       });
-    void loadPlaylists().then((list) => {
-      const topIds = list.slice(0, 5).map((p) => p.id);
-      if (topIds.length > 0) {
-        void Promise.allSettled(topIds.map((id) => getPlaylistById(id)));
-      }
-    });
-    getSearchHistory()
-      .then(setRecentSearchQueries)
-      .catch(() => { });
-
-    // Restaura a última sessão salva em estado pausado se não houver faixa ativa (TASK-006)
-    getPlaybackSession()
-      .then(async (session) => {
-        if (session && session.track) {
-          const active = await getActiveTrack();
-          if (!active) {
-            const localUri = await getLocalTrackUri(session.track.id);
-            if (localUri) {
-              if (await getActiveTrack()) return;
-              await addTracksToQueue([
-                {
-                  id: session.track.id,
-                  url: localUri,
-                  title: session.track.title,
-                  artist: session.track.artist,
-                  artwork: session.track.thumbnailUrl,
-                  duration: session.track.duration,
-                },
-              ]);
-              if (session.positionSec > 0) {
-                await seekTo(session.positionSec);
-              }
-              await pausePlayer();
-              await syncPlayerQueue();
-            } else if (!(await getActiveTrack())) {
-              // Não envia URL fictícia ao ExoPlayer; mantém restaurado na UI e resolve o stream real ao dar Play
-              setRestoredSession(session);
-            }
-          }
-        }
-      })
-      .catch(() => { });
-
-    const appStateSub = AppState.addEventListener?.('change', (nextState) => {
-      setGenjutsuAppActive(nextState === 'active');
-      if (nextState === 'active') {
-        void hydrateDownloadQueue().then(() => loadOfflineTracks());
-      }
     });
 
-    void loadDiscoveryHome();
+    // =========================================================================
+    // TIER 0 (t = 0ms): Caminho crítico da tela inicial em 1 único batch SQLite
+    // + 1 único batchUiUpdates() — sem FileSystem, sem SHA-256, sem varredura de disco.
+    // =========================================================================
+    const bootSettingsKeys = [
+      EXTENSION_SETTINGS_KEY,
+      ARTWORK_LETTERBOX_CACHE_KEY,
+      DISCOVERY_CACHE_KEY,
+      ARTIST_AVATARS_CACHE_KEY,
+      DEV_MODE_SETTING_KEY,
+      PLAYER_BUTTON_STYLE_SETTING_KEY,
+      SEARCH_HISTORY_KEY,
+      PLAYBACK_SESSION_KEY,
+    ];
 
-    // Solicita permissão de notificação após o frame inicial estabilizar para evitar race condition na janela do Android 14+
-    const permTimer = setTimeout(() => {
-      requestNotificationPermission();
-    }, 1200);
-    if (typeof (permTimer as any).unref === 'function') {
-      (permTimer as any).unref();
-    }
-
-    let isMounted = true;
     let installedSnapshot: InstalledAppVersion | null = null;
     const applyUpdateDownloadState = (
       state: UpdateDownloadState,
@@ -1737,78 +1734,290 @@ export default function App() {
         const reconstructed = releaseFromDownloadState(state);
         if (reconstructed && installed && !isNewerRelease(installed, reconstructed)) {
           updateDownloadStatusRef.current = 'idle';
-          setUpdateDownloadState(IDLE_UPDATE_DOWNLOAD_STATE);
-          setAvailableUpdate((prev) =>
-            prev && isNewerRelease(installed, prev) ? prev : null
-          );
+          batchUiUpdates(() => {
+            setUpdateDownloadState(IDLE_UPDATE_DOWNLOAD_STATE);
+            setAvailableUpdate((prev) =>
+              prev && isNewerRelease(installed, prev) ? prev : null
+            );
+          });
           void clearUpdateDownloadState().catch(() => {});
           return;
         }
         updateDownloadStatusRef.current = state.status;
-        setUpdateDownloadState(state);
-        if (reconstructed) {
-          setAvailableUpdate((prev) => prev ?? reconstructed);
-        }
+        batchUiUpdates(() => {
+          setUpdateDownloadState(state);
+          if (reconstructed) {
+            setAvailableUpdate((prev) => prev ?? reconstructed);
+          }
+        });
         return;
       }
 
       updateDownloadStatusRef.current = state.status;
-      setUpdateDownloadState(state);
-      if (state.status === 'idle' && installed) {
-        setAvailableUpdate((prev) =>
-          prev && !isNewerRelease(installed, prev) ? null : prev
-        );
+      batchUiUpdates(() => {
+        setUpdateDownloadState(state);
+        if (state.status === 'idle' && installed) {
+          setAvailableUpdate((prev) =>
+            prev && !isNewerRelease(installed, prev) ? null : prev
+          );
+        }
+      });
+    };
+
+    const runUpdaterBootCheck = () => {
+      void Promise.all([
+        getInstalledAppVersion().catch(() => null),
+        getUpdateDownloadState().catch(() => IDLE_UPDATE_DOWNLOAD_STATE),
+      ])
+        .then(async ([info, state]) => {
+          if (!isMounted) return;
+          if (info) {
+            installedSnapshot = info;
+            setInstalledAppVersion(info);
+          }
+          applyUpdateDownloadState(state, info);
+
+          const cachedRelease = await getCachedAvailableUpdate(info).catch(() => null);
+          if (!isMounted) return;
+
+          const reconstructed =
+            state.status === 'downloading' || state.status === 'ready'
+              ? releaseFromDownloadState(state)
+              : null;
+          const validReconstructed =
+            reconstructed && (!info || isNewerRelease(info, reconstructed))
+              ? reconstructed
+              : null;
+          const startupRelease =
+            cachedRelease && validReconstructed
+              ? isNewerRelease(
+                  {
+                    versionName: cachedRelease.versionName,
+                    versionCode: cachedRelease.versionCode ?? 0,
+                  },
+                  validReconstructed
+                )
+                ? validReconstructed
+                : cachedRelease
+              : cachedRelease ?? validReconstructed;
+
+          if (startupRelease) {
+            batchUiUpdates(() => {
+              setAvailableUpdate(startupRelease);
+              if (
+                updateDownloadStatusRef.current !== 'downloading' &&
+                !hasAutoPromptedUpdateRef.current
+              ) {
+                hasAutoPromptedUpdateRef.current = true;
+                setIsUpdateModalVisible(true);
+              }
+            });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const restoreSavedSession = async (rawSessionJson?: string | null) => {
+      let session: PlaybackSessionState | null = null;
+      if (rawSessionJson) {
+        try {
+          session = JSON.parse(rawSessionJson) as PlaybackSessionState;
+        } catch {
+          session = null;
+        }
+      } else if (rawSessionJson === undefined) {
+        session = await getPlaybackSession().catch(() => null);
+      }
+      if (!isMounted || !session || !session.track) return;
+      const active = await getActiveTrack();
+      if (!active) {
+        const localUri = await getLocalTrackUri(session.track.id);
+        if (localUri) {
+          if (await getActiveTrack()) return;
+          await addTracksToQueue([
+            {
+              id: session.track.id,
+              url: localUri,
+              title: session.track.title,
+              artist: session.track.artist,
+              artwork: session.track.thumbnailUrl,
+              duration: session.track.duration,
+            },
+          ]);
+          if (session.positionSec > 0) {
+            await seekTo(session.positionSec);
+          }
+          await pausePlayer();
+          await syncPlayerQueue();
+        } else if (!(await getActiveTrack())) {
+          // Não envia URL fictícia ao ExoPlayer; mantém restaurado na UI e resolve o stream real ao dar Play
+          setRestoredSession(session);
+        }
       }
     };
 
-    void Promise.all([
-      getInstalledAppVersion().catch(() => null),
-      getUpdateDownloadState().catch(() => IDLE_UPDATE_DOWNLOAD_STATE),
-    ])
-      .then(async ([info, state]) => {
-        if (!isMounted) return;
-        if (info) {
-          installedSnapshot = info;
-          setInstalledAppVersion(info);
-        }
-        applyUpdateDownloadState(state, info);
+    const runTier1AndTier2 = (
+      bootPlaylists: PlaylistSummary[],
+      rawSessionJson: string | null,
+      hasDiscoverySeeds: boolean
+    ) => {
+      if (!isMounted) return;
 
-        const cachedRelease = await getCachedAvailableUpdate(info).catch(() => null);
-        if (!isMounted) return;
+      // TIER 1: Player, sessão salva, verificação SHA-256 do bundle da extensão e fila offline
+      setupPlayer().catch((err) => {
+        console.error('Falha ao inicializar TrackPlayer nativo:', err);
+      });
+      void restoreSavedSession(rawSessionJson).catch(() => {});
+      void hydrateExtensionBundleAndVerify().catch(() => {});
 
-        const reconstructed =
-          state.status === 'downloading' || state.status === 'ready'
-            ? releaseFromDownloadState(state)
-            : null;
-        const validReconstructed =
-          reconstructed && (!info || isNewerRelease(info, reconstructed))
-            ? reconstructed
-            : null;
-        const startupRelease =
-          cachedRelease && validReconstructed
-            ? isNewerRelease(
-                {
-                  versionName: cachedRelease.versionName,
-                  versionCode: cachedRelease.versionCode ?? 0,
-                },
-                validReconstructed
-              )
-              ? validReconstructed
-              : cachedRelease
-            : cachedRelease ?? validReconstructed;
+      if (
+        !isCurrentlyOffline() &&
+        hasRegisteredMediaProvider() &&
+        !isFastTestBoot
+      ) {
+        void warmUpMediaProvider();
+      }
 
-        if (startupRelease) {
-          setAvailableUpdate(startupRelease);
-          if (
-            updateDownloadStatusRef.current !== 'downloading' &&
-            !hasAutoPromptedUpdateRef.current
-          ) {
-            hasAutoPromptedUpdateRef.current = true;
-            setIsUpdateModalVisible(true);
+      void hydrateDownloadQueue()
+        .then((initialQueue) => {
+          for (const item of initialQueue) {
+            if (item.status === 'completed') {
+              syncedCompletedIdsRef.current.add(item.track.id);
+            } else if (item.status === 'error') {
+              reportedDownloadErrorMapRef.current.set(
+                item.track.id,
+                item.error || 'Erro desconhecido'
+              );
+            }
           }
+          hasHydratedQueueRef.current = true;
+          return loadOfflineTracks();
+        })
+        .catch(() => {
+          hasHydratedQueueRef.current = true;
+        });
+
+      if (hasDiscoverySeeds && !isCurrentlyOffline()) {
+        void loadDiscoveryHome();
+      }
+
+      // TIER 2: Serviços em segundo plano escalonados para manter 60fps no cold start
+      scheduleBootTimer(() => {
+        void initGenjutsuProxy();
+      }, isFastTestBoot ? 0 : 300);
+
+      scheduleBootTimer(() => {
+        const topIds = bootPlaylists.slice(0, 5).map((p) => p.id);
+        if (topIds.length > 0) {
+          void Promise.allSettled(topIds.map((id) => getPlaylistById(id)));
         }
-      })
-      .catch(() => {});
+        runUpdaterBootCheck();
+      }, isFastTestBoot ? 0 : 800);
+
+      scheduleBootTimer(() => {
+        void syncAndCleanStorage()
+          .then((changed) => {
+            if (changed && isMounted) {
+              return loadOfflineTracks();
+            }
+          })
+          .catch(() => {});
+      }, 2500);
+    };
+
+    void (async () => {
+      const localEpoch = ++discoveryLocalEpochRef.current;
+      try {
+        const [settingsBatch, initialPlaylists, history, favDetail, localTracks] =
+          await Promise.all([
+            getAppSettingsBatch(bootSettingsKeys).catch(
+              () => ({} as Record<string, string | null>)
+            ),
+            getPlaylists().catch(() => [] as PlaylistSummary[]),
+            getPlaybackHistory(500).catch(() => []),
+            getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
+            getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
+          ]);
+        if (!isMounted) return;
+
+        // Hidratação rápida (0 ms I/O de disco, 0 ms SHA-256) a partir do batch único
+        await Promise.all([
+          hydrateArtworkLetterboxCache(settingsBatch[ARTWORK_LETTERBOX_CACHE_KEY] ?? null),
+          hydrateExtensionMetadataFast(settingsBatch[EXTENSION_SETTINGS_KEY] ?? null),
+          hydrateDevMode(settingsBatch[DEV_MODE_SETTING_KEY] ?? null),
+          hydratePlayerButtonStyle(settingsBatch[PLAYER_BUTTON_STYLE_SETTING_KEY] ?? null),
+        ]);
+        if (!isMounted) return;
+
+        const [avatarCache, cachedReco] = await Promise.all([
+          getCachedArtistAvatars(settingsBatch[ARTIST_AVATARS_CACHE_KEY] ?? null),
+          getCachedRecommendations(settingsBatch[DISCOVERY_CACHE_KEY] ?? null),
+        ]);
+        if (!isMounted) return;
+
+        const recentSearches = primeSearchHistoryCache(settingsBatch[SEARCH_HISTORY_KEY] ?? null);
+        const favTracks = favDetail?.tracks || [];
+        const recent = buildRecentTracks(history, localTracks);
+        const topArtists = computeFavoriteArtists(
+          history,
+          favTracks,
+          avatarCache,
+          Date.now(),
+          undefined,
+          localTracks
+        );
+        const seeds = selectRecommendationSeeds(history, favTracks, Date.now(), 3, localTracks);
+        const extSnap = getExtensionManagerSnapshot();
+        const providerActiveNow = isMediaProviderAvailable() || extSnap.status === 'active';
+
+        // 1 ÚNICO render agrupado para toda a tela inicial (Home)
+        batchUiUpdates(() => {
+          setPlaylists(initialPlaylists);
+          setRecentSearchQueries(recentSearches);
+          setHasMediaProvider(providerActiveNow);
+          setExtensionRuntimeStatus(providerActiveNow ? 'active' : extSnap.status);
+          setIsExtensionHydrated(true);
+          if (localEpoch === discoveryLocalEpochRef.current) {
+            setRecentHistoryTracks(recent);
+            setFavoriteArtists(topArtists);
+            if (cachedReco && cachedReco.tracks.length > 0) {
+              setRecommendedTracks(cachedReco.tracks);
+            } else if (seeds.length === 0) {
+              setRecommendedTracks([]);
+            }
+          }
+          setIsBootHydrated(true);
+        });
+
+        const rawSession = settingsBatch[PLAYBACK_SESSION_KEY] ?? null;
+        if (isFastTestBoot) {
+          runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0);
+        } else {
+          scheduleAfterNativeDispatch(() => {
+            runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0);
+          });
+        }
+      } catch {
+        if (!isMounted) return;
+        batchUiUpdates(() => {
+          setIsExtensionHydrated(true);
+          setIsBootHydrated(true);
+        });
+        runTier1AndTier2([], null, false);
+      }
+    })();
+
+    const appStateSub = AppState.addEventListener?.('change', (nextState) => {
+      setGenjutsuAppActive(nextState === 'active');
+      if (nextState === 'active') {
+        void hydrateDownloadQueue().then(() => loadOfflineTracks());
+      }
+    });
+
+    // Solicita permissão de notificação após o frame inicial estabilizar para evitar race condition na janela do Android 14+
+    scheduleBootTimer(() => {
+      requestNotificationPermission();
+    }, 1200);
 
     const unsubscribeUpdateDownload = subscribeUpdateDownload((state) => {
       applyUpdateDownloadState(state);
@@ -1857,8 +2066,7 @@ export default function App() {
       updateLinkSub = null;
     }
 
-    const updateTimer = setTimeout(() => {
-      if (!isMounted) return;
+    scheduleBootTimer(() => {
       void cleanupCachedUpdateApks();
       void checkForAppUpdate()
         .then((res) => {
@@ -1879,14 +2087,12 @@ export default function App() {
         })
         .catch(() => {});
     }, 3500);
-    if (typeof (updateTimer as any).unref === 'function') {
-      (updateTimer as any).unref();
-    }
 
     return () => {
       isMounted = false;
-      clearTimeout(permTimer);
-      clearTimeout(updateTimer);
+      for (const t of bootTimers) {
+        clearTimeout(t);
+      }
       clearPostPlayQueueTimer();
       unsubscribeUpdateDownload();
       unsubProviderState();
@@ -2806,7 +3012,7 @@ export default function App() {
     } catch (err: unknown) {
       if (err instanceof NoMediaProviderInstalledError) {
         setErrorMessage(
-          'Nenhum provedor de mídia instalado. Instale uma extensão no menu "Provedor de mídia" para buscar músicas online.'
+          'Nenhuma fonte de músicas conectada. Abra o menu e toque em "Fonte de músicas" para ativar a busca online.'
         );
       } else if (err instanceof AllInstancesFailedError) {
         setErrorMessage(
@@ -2900,6 +3106,8 @@ export default function App() {
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
     const isLocalTrack = isLocalDeviceTrackId(track.id);
     const offlineNow = isCurrentlyOffline();
+    const providerAvailableNow = isMediaProviderAvailable();
+    const onlineUnavailableNow = offlineNow || !providerAvailableNow;
     // Só conta como "faixa com arquivo local" se a URI estiver preenchida: itens de playlist
     // sempre trazem a chave `localUri` (null quando não baixados) e não podem cair no ramo offline.
     const claimsLocalFile =
@@ -2909,7 +3117,7 @@ export default function App() {
     startInFlightEpochRef.current = selectionEpoch;
     beginStartTimeline({ trackId: track.id, trackTitle: track.title, tapAt: tapStartedAt });
     const isOnlineStreamCandidate =
-      !isLocalTrack && !downloadedIds.has(track.id) && !claimsLocalFile && !offlineNow;
+      !isLocalTrack && !downloadedIds.has(track.id) && !claimsLocalFile && !onlineUnavailableNow;
     if (isOnlineStreamCandidate) {
       beginPlaybackStartWindow(track.id);
     }
@@ -2921,7 +3129,7 @@ export default function App() {
       !isLocalTrack &&
       !downloadedIds.has(track.id) &&
       !claimsLocalFile &&
-      !offlineNow &&
+      !onlineUnavailableNow &&
       hasCachedHead(track.id);
 
     // A fila vem do espelho JS quando consistente (0 round-trips no bridge/main thread)
@@ -2934,10 +3142,10 @@ export default function App() {
     // (~120-150 ms), mas o render síncrono do App (~500-700 ms medidos) continua fora do caminho.
     const deferPrePlayUi = isKnownOnlineGenjutsuHit;
 
-    // Atualiza o player visualmente sem quebrar o invariante offline: no mesmo frame do toque,
+    // Atualiza o player visualmente sem quebrar o invariante offline/sem-fonte: no mesmo frame do toque,
     // ou (HIT) no frame seguinte, depois que o bridge já despachou o play.
     const canShowOptimisticNow =
-      (!isLocalTrack && (!offlineNow || downloadedIds.has(track.id))) ||
+      (!isLocalTrack && (!onlineUnavailableNow || downloadedIds.has(track.id))) ||
       (isLocalTrack && !(track as { isCorrupted?: boolean }).isCorrupted);
     const optimisticValue: Track | null = canShowOptimisticNow
       ? {
@@ -2969,7 +3177,7 @@ export default function App() {
       !isLocalTrack &&
       !downloadedIds.has(track.id) &&
       !claimsLocalFile &&
-      !offlineNow &&
+      !onlineUnavailableNow &&
       !isKnownOnlineGenjutsuHit;
     const eagerStreamPromise: Promise<EagerStreamOutcome> | null = shouldEagerFetchStream
       ? getAudioStream(track.id).then(
@@ -3162,6 +3370,14 @@ export default function App() {
             setOptimisticTrack(null);
           }
           revealOfflineBanner();
+          return;
+        }
+
+        if (!isMediaProviderAvailable()) {
+          if (queueGenerationRef.current === selectionEpoch) {
+            setOptimisticTrack(null);
+          }
+          showToast('Conecte uma fonte de músicas para reproduzir faixas online', 'warning');
           return;
         }
 
@@ -3458,6 +3674,10 @@ export default function App() {
         }
         if (isCurrentlyOffline()) {
           revealOfflineBanner();
+          return false;
+        }
+        if (!isMediaProviderAvailable()) {
+          showToast('Conecte uma fonte de músicas para reproduzir faixas online', 'warning');
           return false;
         }
         const streamInfo = await getAudioStream(session.track.id);
@@ -4484,6 +4704,12 @@ export default function App() {
                                 onPlayNext={(track) => handlePlayNext(track)}
                                 onAddToQueue={(track) => handleAddToQueue(track)}
                                 hasMediaProvider={hasMediaProvider}
+                                isHydratingHome={!isBootHydrated}
+                                showProviderMissingCard={
+                                  !hasMediaProvider &&
+                                  isExtensionHydrated &&
+                                  extensionRuntimeStatus !== 'loading'
+                                }
                                 onOpenMediaProvider={() => setIsExtensionModalVisible(true)}
                               />
                             )
@@ -4872,10 +5098,18 @@ export default function App() {
                 typeof qTrack.url === 'string' &&
                 qTrack.url.length > 0 &&
                 !/^https?:\/\//i.test(qTrack.url);
-              if (isCurrentlyOffline() && !isLocalUrl && !isLocalDeviceTrackId(qId)) {
+              if (
+                (isCurrentlyOffline() || !isMediaProviderAvailable()) &&
+                !isLocalUrl &&
+                !isLocalDeviceTrackId(qId)
+              ) {
                 const localUri = await getLocalTrackUri(qId);
                 if (!localUri) {
-                  revealOfflineBanner();
+                  if (isCurrentlyOffline()) {
+                    revealOfflineBanner();
+                  } else {
+                    showToast('Conecte uma fonte de músicas para reproduzir faixas online', 'warning');
+                  }
                   return;
                 }
                 await handleSelectTrack({

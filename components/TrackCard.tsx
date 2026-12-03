@@ -38,8 +38,16 @@ import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { useBottomSheetController } from './sheetMotion';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { useBackModalLock } from '../services/backNavigation';
-import { hasLetterboxArtwork } from '../services/api';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  hasLetterboxArtwork,
+  isArtworkAspectRatioKnown,
+  recordArtworkDimensions,
+} from '../services/api';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 import { prefetchOnTouch } from '../services/headCache';
 
 export interface CircularDownloadProgressProps {
@@ -542,18 +550,24 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   onAddToQueue,
 }) => {
   const [imageError, setImageError] = useState(false);
-  const [isDetectedLetterbox, setIsDetectedLetterbox] = useState(false);
+  const [artworkLoadState, setArtworkLoadState] = useState<{
+    loaded: boolean;
+    letterbox: boolean;
+  }>({ loaded: false, letterbox: false });
   const [isHovered, setIsHovered] = useState(false);
   const [showContextMenu, setShowContextMenu] = useState(false);
 
-  const isSonaryDownload = isOfflineList && !isLocalDevice;
   const shouldCropLetterbox =
     !isLocalDevice &&
-    (hasLetterboxArtwork(thumbnailUrl) || (isSonaryDownload && isDetectedLetterbox));
+    (hasLetterboxArtwork(thumbnailUrl) || artworkLoadState.letterbox);
+  const isArtworkPendingReveal =
+    !isLocalDevice &&
+    !isArtworkAspectRatioKnown(thumbnailUrl) &&
+    !artworkLoadState.loaded;
 
   useEffect(() => {
     setImageError(false);
-    setIsDetectedLetterbox(false);
+    setArtworkLoadState({ loaded: false, letterbox: false });
   }, [thumbnailUrl]);
 
   const hasMenu = Boolean(
@@ -576,7 +590,9 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   const showActions = !isWeb || isHovered || isActive;
 
   const isOffline = useIsOffline();
-  const isUnavailableOffline = isOffline && !isDownloaded && !isLocalDevice && !isOfflineList;
+  const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+  const isUnavailableOffline =
+    isOnlinePlaybackUnavailable && !isDownloaded && !isLocalDevice && !isOfflineList;
   const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
 
   const artistMetaText = album ? `${artist} • ${album}` : artist;
@@ -589,7 +605,7 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
         isHovered && !isActive && styles.trackCardHover,
       ]}
       onPressIn={() => {
-        if (!isDownloaded && !isLocalDevice && !isOffline && !isOfflineList) {
+        if (!isDownloaded && !isLocalDevice && !isOnlinePlaybackUnavailable && !isOfflineList) {
           prefetchOnTouch(id);
         }
       }}
@@ -603,7 +619,9 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
       accessibilityRole="button"
       accessibilityLabel={
         isUnavailableOffline
-          ? `${title} de ${artist} (indisponível offline)`
+          ? isOffline
+            ? `${title} de ${artist} (indisponível offline)`
+            : `${title} de ${artist} (conecte uma fonte para reproduzir)`
           : `Tocar ${title} de ${artist}`
       }
       accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}
@@ -638,15 +656,21 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
             style={[
               styles.trackThumbnail,
               shouldCropLetterbox && styles.trackThumbnailLetterboxCrop,
+              isArtworkPendingReveal && styles.trackThumbnailPendingReveal,
             ]}
             resizeMode="cover"
             onLoad={
-              isSonaryDownload
+              !isLocalDevice
                 ? (e) => {
                     const src = e?.nativeEvent?.source;
-                    if (src && src.width > 0 && src.height > 0) {
-                      const ratio = src.width / src.height;
-                      setIsDetectedLetterbox(ratio >= 1.2 && ratio <= 1.5);
+                    const wasKnown = isArtworkAspectRatioKnown(thumbnailUrl);
+                    const wasAlreadyCropped = hasLetterboxArtwork(thumbnailUrl);
+                    const detected =
+                      src && src.width > 0 && src.height > 0
+                        ? recordArtworkDimensions(thumbnailUrl, src.width, src.height)
+                        : false;
+                    if (!wasKnown || (detected && !wasAlreadyCropped)) {
+                      setArtworkLoadState({ loaded: true, letterbox: detected });
                     }
                   }
                 : undefined
@@ -893,6 +917,9 @@ const styles = StyleSheet.create({
   },
   trackThumbnailLetterboxCrop: {
     transform: [{ scale: 1.35 }],
+  },
+  trackThumbnailPendingReveal: {
+    opacity: 0,
   },
   thumbnailFallback: {
     width: 48,

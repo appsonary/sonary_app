@@ -550,8 +550,9 @@ export async function registerLocalTrackIfMissing(track: TrackSummary): Promise<
  * Higieniza o banco de dados e o disco, removendo registros de arquivos inexistentes
  * e eliminando arquivos órfãos (.part residuais ou .m4a não registrados no banco).
  */
-export async function syncAndCleanStorage(): Promise<void> {
+export async function syncAndCleanStorage(): Promise<boolean> {
   await ensureStorageDirectories();
+  let removedAnything = false;
 
   // 1. Limpa registros no SQLite cujos arquivos não existem ou estão corrompidos
   const allTracks = await getDownloadedTracks();
@@ -562,6 +563,7 @@ export async function syncAndCleanStorage(): Promise<void> {
     const info = await FileSystem.getInfoAsync(localAudioUri);
     if (!info.exists || info.size <= 10240) {
       await deleteDownloadedTrack(track.id);
+      removedAnything = true;
     } else {
       validDbIds.add(track.id);
     }
@@ -599,6 +601,7 @@ export async function syncAndCleanStorage(): Promise<void> {
         const videoId = filename.replace('.part', '');
         if (!protectedQueueIds.has(videoId)) {
           await FileSystem.deleteAsync(`${AUDIO_DIRECTORY}${filename}`, { idempotent: true });
+          removedAnything = true;
         }
       } else if (filename.endsWith('.m4a')) {
         const videoId = filename.replace('.m4a', '');
@@ -608,6 +611,7 @@ export async function syncAndCleanStorage(): Promise<void> {
           !(await isDownloadedInDb(videoId))
         ) {
           await FileSystem.deleteAsync(`${AUDIO_DIRECTORY}${filename}`, { idempotent: true });
+          removedAnything = true;
         }
       }
     }
@@ -618,11 +622,13 @@ export async function syncAndCleanStorage(): Promise<void> {
         const videoId = filename.replace('.part.jpg', '').replace('.part', '');
         if (!protectedQueueIds.has(videoId)) {
           await FileSystem.deleteAsync(`${THUMBNAIL_DIRECTORY}${filename}`, { idempotent: true });
+          removedAnything = true;
         }
       } else if (filename.endsWith('.jpg')) {
         const videoId = filename.replace('.jpg', '');
         if (!validDbIds.has(videoId) && !protectedQueueIds.has(videoId)) {
           await FileSystem.deleteAsync(`${THUMBNAIL_DIRECTORY}${filename}`, { idempotent: true });
+          removedAnything = true;
         }
       }
     }
@@ -631,6 +637,7 @@ export async function syncAndCleanStorage(): Promise<void> {
   } finally {
     localUriCache.clear();
   }
+  return removedAnything;
 }
 
 /**

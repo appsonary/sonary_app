@@ -16,7 +16,7 @@ import {
   Guitar,
   Headphones,
   Moon,
-  Puzzle,
+  Plug,
   RefreshCw,
   Sun,
   User,
@@ -33,6 +33,7 @@ import {
 import { TrackSummary } from '../services/api';
 import { FavoritesRubyBadge } from './LibrarySection';
 import { PlaylistCover } from './PlaylistCover';
+import { Skeleton } from './Skeleton';
 import { TrackCard } from './TrackCard';
 import { TrackRowSkeleton } from './TrackRowSkeleton';
 import { theme } from '../theme';
@@ -73,6 +74,8 @@ export interface SearchDiscoveryHomeProps {
   onPlayNext: (track: TrackSummary) => void;
   onAddToQueue: (track: TrackSummary) => void;
   hasMediaProvider?: boolean;
+  isHydratingHome?: boolean;
+  showProviderMissingCard?: boolean;
   onOpenMediaProvider?: () => void;
 }
 
@@ -101,6 +104,8 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
   onPlayNext,
   onAddToQueue,
   hasMediaProvider = true,
+  isHydratingHome = false,
+  showProviderMissingCard,
   onOpenMediaProvider,
 }) => {
   const { width } = useWindowDimensions();
@@ -112,34 +117,41 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
 
   const showRecommendationsSection =
     recommendedTracks.length > 0 || isLoadingRecommendations;
+  const shouldShowProviderMissingCard =
+    (showProviderMissingCard !== undefined ? showProviderMissingCard : !hasMediaProvider) &&
+    typeof onOpenMediaProvider === 'function';
 
   return (
     <View style={styles.container} testID="search-discovery-home">
-      {!hasMediaProvider && typeof onOpenMediaProvider === 'function' ? (
-        <View style={styles.providerMissingCard} testID="search-no-provider-card">
-          <View style={styles.providerMissingHeader}>
-            <View style={styles.providerMissingIconWrap}>
-              <Puzzle color="#FFFFFF" size={18} />
-            </View>
-            <View style={styles.providerMissingTextCol}>
-              <Text style={styles.providerMissingTitle}>Conecte um provedor de mídia</Text>
-              <Text style={styles.providerMissingSubtitle}>
-                Suas músicas baixadas e arquivos locais já funcionam. Para buscar e ouvir online,
-                instale uma extensão de provedor.
-              </Text>
-            </View>
+      {shouldShowProviderMissingCard ? (
+        <TouchableOpacity
+          style={styles.providerMissingCard}
+          onPress={onOpenMediaProvider}
+          activeOpacity={0.82}
+          accessibilityRole="button"
+          accessibilityLabel="Conectar fonte de músicas"
+          testID="search-no-provider-card"
+        >
+          <Plug color="#FF3B30" size={18} strokeWidth={2} />
+          <View style={styles.providerMissingTextCol}>
+            <Text style={styles.providerMissingTitle} numberOfLines={1}>
+              Nenhuma fonte conectada
+            </Text>
+            <Text style={styles.providerMissingSubtitle} numberOfLines={1}>
+              Conecte para buscar e ouvir novas músicas
+            </Text>
           </View>
           <TouchableOpacity
             style={styles.providerMissingCta}
             onPress={onOpenMediaProvider}
             activeOpacity={0.8}
             accessibilityRole="button"
-            accessibilityLabel="Instalar provedor de mídia"
+            accessibilityLabel="Conectar fonte de músicas"
             testID="search-install-provider-btn"
           >
-            <Text style={styles.providerMissingCtaText}>Instalar provedor</Text>
+            <Text style={styles.providerMissingCtaText}>Conectar</Text>
           </TouchableOpacity>
-        </View>
+        </TouchableOpacity>
       ) : null}
 
       {/* 1. Chips de gênero fixos (Descoberta Rápida) */}
@@ -227,6 +239,37 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
               );
             })}
           </ScrollView>
+        ) : isHydratingHome ? (
+          <View
+            style={styles.playlistSkeletonRow}
+            testID="search-playlists-skeleton"
+            accessibilityLabel="Carregando playlists"
+          >
+            {[0, 1, 2].map((idx) => (
+              <View
+                key={`pl-skel-${idx}`}
+                style={[styles.playlistCard, { width: playlistCardWidth }]}
+              >
+                <Skeleton
+                  width={playlistCardWidth}
+                  height={playlistCardWidth}
+                  borderRadius={10}
+                  style={styles.playlistArtworkBox}
+                />
+                <Skeleton
+                  width={Math.round(playlistCardWidth * 0.78)}
+                  height={13}
+                  borderRadius={4}
+                  style={styles.playlistSkeletonTitle}
+                />
+                <Skeleton
+                  width={Math.round(playlistCardWidth * 0.5)}
+                  height={11}
+                  borderRadius={4}
+                />
+              </View>
+            ))}
+          </View>
         ) : (
           <View style={styles.sectionHeaderPad}>
             <Text style={styles.emptyPlaylistsText}>
@@ -383,52 +426,42 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   providerMissingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
     marginHorizontal: 16,
-    marginBottom: 18,
-    backgroundColor: '#151518',
-    borderRadius: 14,
+    marginBottom: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.08)',
-    padding: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     gap: 12,
-  },
-  providerMissingHeader: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 12,
-  },
-  providerMissingIconWrap: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: '#232328',
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   providerMissingTextCol: {
     flex: 1,
-    gap: 4,
+    gap: 2,
   },
   providerMissingTitle: {
     color: '#FFFFFF',
-    fontSize: 15,
-    fontWeight: '700',
+    fontSize: 13.5,
+    fontWeight: '600',
+    letterSpacing: -0.2,
   },
   providerMissingSubtitle: {
-    color: '#AAAAAA',
-    fontSize: 12.5,
-    lineHeight: 18,
+    color: '#9A9AA0',
+    fontSize: 12,
+    lineHeight: 16,
   },
   providerMissingCta: {
-    alignSelf: 'flex-start',
     backgroundColor: '#FFFFFF',
     borderRadius: 999,
-    paddingHorizontal: 16,
-    paddingVertical: 9,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
   },
   providerMissingCtaText: {
     color: '#030303',
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '700',
   },
   exploreSection: {
@@ -495,6 +528,14 @@ const styles = StyleSheet.create({
   playlistCarouselContent: {
     paddingHorizontal: 16,
     gap: 10,
+  },
+  playlistSkeletonRow: {
+    flexDirection: 'row',
+    paddingHorizontal: 16,
+    gap: 10,
+  },
+  playlistSkeletonTitle: {
+    marginBottom: 5,
   },
   playlistCard: {
     flexShrink: 0,

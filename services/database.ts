@@ -256,10 +256,115 @@ async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   return dbInstance;
 }
 
+const DB_SCHEMA_VERSION = 1;
+
+const FULL_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS downloaded_tracks (
+    id TEXT PRIMARY KEY,
+    title TEXT,
+    artist TEXT,
+    duration INTEGER,
+    thumbnailUrl TEXT,
+    localUri TEXT,
+    downloadedAt INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    thumbnailUrl TEXT,
+    isSystem INTEGER DEFAULT 0,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS playlist_tracks (
+    playlistId TEXT NOT NULL,
+    trackId TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    thumbnailUrl TEXT,
+    position INTEGER NOT NULL,
+    addedAt INTEGER NOT NULL,
+    PRIMARY KEY (playlistId, trackId)
+  );
+  CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlistId, position);
+  CREATE INDEX IF NOT EXISTS idx_playlist_tracks_trackId ON playlist_tracks(trackId);
+  CREATE TABLE IF NOT EXISTS playback_history (
+    id TEXT PRIMARY KEY,
+    trackId TEXT NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    thumbnailUrl TEXT,
+    playedAt INTEGER NOT NULL,
+    playCount INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE INDEX IF NOT EXISTS idx_playback_history_playedAt ON playback_history(playedAt DESC);
+  CREATE INDEX IF NOT EXISTS idx_playback_history_trackId ON playback_history(trackId);
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS lyrics_cache (
+    trackId TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updatedAt INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS download_queue (
+    trackId TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    duration INTEGER NOT NULL,
+    thumbnailUrl TEXT,
+    status TEXT NOT NULL,
+    progress REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    streamUrl TEXT,
+    headersJson TEXT,
+    position INTEGER NOT NULL,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_download_queue_pos ON download_queue(position ASC, createdAt ASC);
+  CREATE TABLE IF NOT EXISTS local_device_tracks (
+    id TEXT PRIMARY KEY,
+    mediaStoreId TEXT NOT NULL,
+    contentUri TEXT NOT NULL,
+    fileName TEXT NOT NULL,
+    folderName TEXT NOT NULL,
+    relativePath TEXT NOT NULL,
+    mimeType TEXT,
+    fileSize INTEGER NOT NULL DEFAULT 0,
+    dateModified INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT,
+    duration INTEGER NOT NULL DEFAULT 0,
+    artworkUri TEXT,
+    customTitle TEXT,
+    customArtist TEXT,
+    customArtworkUri TEXT,
+    isCorrupted INTEGER NOT NULL DEFAULT 0,
+    corruptionReason TEXT,
+    isHidden INTEGER NOT NULL DEFAULT 0,
+    scannedAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_local_device_tracks_folder ON local_device_tracks(folderName);
+  CREATE INDEX IF NOT EXISTS idx_local_device_tracks_corrupted ON local_device_tracks(isCorrupted, isHidden);
+`;
+
+const PERFORMANCE_PRAGMAS_SQL = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -8000;
+`;
+
 /**
- * Inicializa o banco de dados e cria as tabelas de faixas offline,
- * playlists e faixas de playlists, garantindo a existência da playlist
- * de sistema para Músicas Curtidas.
+ * Inicializa o banco de dados em caminho rápido (PRAGMA user_version):
+ * em cold starts subsequentes pula todos os DDLs e migrações, rodando apenas os PRAGMAs de performance.
  */
 export async function initDatabase(): Promise<void> {
   syncMockGeneration();
@@ -268,175 +373,66 @@ export async function initDatabase(): Promise<void> {
   }
 
   initPromise = (async () => {
-    const db = await getDatabase();
-
-    // 1. Tabela de downloads offline físicos
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS downloaded_tracks (
-        id TEXT PRIMARY KEY,
-        title TEXT,
-        artist TEXT,
-        duration INTEGER,
-        thumbnailUrl TEXT,
-        localUri TEXT,
-        downloadedAt INTEGER
-      );
-    `);
-
-    // 2. Tabela de playlists / coleções
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS playlists (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT,
-        thumbnailUrl TEXT,
-        isSystem INTEGER DEFAULT 0,
-        createdAt INTEGER NOT NULL,
-        updatedAt INTEGER NOT NULL
-      );
-    `);
-
-    // 3. Tabela associativa de faixas nas playlists
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS playlist_tracks (
-        playlistId TEXT NOT NULL,
-        trackId TEXT NOT NULL,
-        title TEXT NOT NULL,
-        artist TEXT NOT NULL,
-        duration INTEGER NOT NULL,
-        thumbnailUrl TEXT,
-        position INTEGER NOT NULL,
-        addedAt INTEGER NOT NULL,
-        PRIMARY KEY (playlistId, trackId)
-      );
-      CREATE INDEX IF NOT EXISTS idx_playlist_tracks_pos ON playlist_tracks(playlistId, position);
-      CREATE INDEX IF NOT EXISTS idx_playlist_tracks_trackId ON playlist_tracks(trackId);
-    `);
-
-    // 4. Tabela de histórico de reprodução local
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS playback_history (
-        id TEXT PRIMARY KEY,
-        trackId TEXT NOT NULL,
-        title TEXT NOT NULL,
-        artist TEXT NOT NULL,
-        duration INTEGER NOT NULL,
-        thumbnailUrl TEXT,
-        playedAt INTEGER NOT NULL,
-        playCount INTEGER NOT NULL DEFAULT 1
-      );
-      CREATE INDEX IF NOT EXISTS idx_playback_history_playedAt ON playback_history(playedAt DESC);
-      CREATE INDEX IF NOT EXISTS idx_playback_history_trackId ON playback_history(trackId);
-    `);
-
-    // Migração aditiva segura para bancos antigos que ainda não possuem playCount
     try {
-      const histCols = await db.getAllAsync<{ name?: string }>(
-        `PRAGMA table_info(playback_history);`
-      );
-      if (
-        Array.isArray(histCols) &&
-        histCols.length > 0 &&
-        !histCols.some((c) => c.name === 'playCount')
-      ) {
-        await db.execAsync(
-          `ALTER TABLE playback_history ADD COLUMN playCount INTEGER NOT NULL DEFAULT 1;`
+      const db = await getDatabase();
+
+      // Pragmas de performance para leituras concorrentes sem bloqueio (WAL + cache em memória)
+      await db.execAsync(PERFORMANCE_PRAGMAS_SQL);
+
+      let currentVersion = 0;
+      try {
+        const versionRow = await db.getFirstAsync<{ user_version?: number }>(
+          `PRAGMA user_version;`
         );
+        currentVersion = Number(versionRow?.user_version ?? 0);
+      } catch {
+        currentVersion = 0;
       }
-    } catch {
-      // Ignora em ambientes de mock ou se a coluna já existir
+
+      if (currentVersion < DB_SCHEMA_VERSION) {
+        // Todos os CREATE TABLE / CREATE INDEX em um único batch nativo
+        await db.execAsync(FULL_SCHEMA_SQL);
+
+        // Migração aditiva segura para bancos antigos que ainda não possuem playCount
+        try {
+          const histCols = await db.getAllAsync<{ name?: string }>(
+            `PRAGMA table_info(playback_history);`
+          );
+          if (
+            Array.isArray(histCols) &&
+            histCols.length > 0 &&
+            !histCols.some((c) => c.name === 'playCount')
+          ) {
+            await db.execAsync(
+              `ALTER TABLE playback_history ADD COLUMN playCount INTEGER NOT NULL DEFAULT 1;`
+            );
+          }
+        } catch {
+          // Ignora em ambientes de mock ou se a coluna já existir
+        }
+
+        // Criação idempotente da playlist reservada de sistema para Favoritos
+        const now = Date.now();
+        await db.runAsync(
+          `INSERT OR IGNORE INTO playlists (
+            id, name, description, thumbnailUrl, isSystem, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, 1, ?, ?);`,
+          [
+            FAVORITES_PLAYLIST_ID,
+            'Músicas Curtidas',
+            'Suas faixas favoritas salvas com ❤️',
+            null,
+            now,
+            now,
+          ]
+        );
+
+        await db.execAsync(`PRAGMA user_version = ${DB_SCHEMA_VERSION};`);
+      }
+    } catch (err) {
+      initPromise = null;
+      throw err;
     }
-
-    // 5. Tabela de configurações e retomada de sessão
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS app_settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-    `);
-
-    // 6. Tabela de cache persistente de letras (L2 Cache)
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS lyrics_cache (
-        trackId TEXT PRIMARY KEY,
-        type TEXT NOT NULL,
-        payload TEXT NOT NULL,
-        updatedAt INTEGER NOT NULL
-      );
-    `);
-
-    // 7. Tabela persistente da fila de downloads (compartilhada via WAL com WorkManager nativo)
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS download_queue (
-        trackId TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        artist TEXT NOT NULL,
-        duration INTEGER NOT NULL,
-        thumbnailUrl TEXT,
-        status TEXT NOT NULL,
-        progress REAL NOT NULL DEFAULT 0,
-        error TEXT,
-        streamUrl TEXT,
-        headersJson TEXT,
-        position INTEGER NOT NULL,
-        createdAt INTEGER NOT NULL,
-        updatedAt INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_download_queue_pos ON download_queue(position ASC, createdAt ASC);
-    `);
-
-    // 8. Tabela de músicas locais descobertas no dispositivo (MediaStore)
-    await db.execAsync(`
-      CREATE TABLE IF NOT EXISTS local_device_tracks (
-        id TEXT PRIMARY KEY,
-        mediaStoreId TEXT NOT NULL,
-        contentUri TEXT NOT NULL,
-        fileName TEXT NOT NULL,
-        folderName TEXT NOT NULL,
-        relativePath TEXT NOT NULL,
-        mimeType TEXT,
-        fileSize INTEGER NOT NULL DEFAULT 0,
-        dateModified INTEGER NOT NULL DEFAULT 0,
-        title TEXT NOT NULL,
-        artist TEXT NOT NULL,
-        album TEXT,
-        duration INTEGER NOT NULL DEFAULT 0,
-        artworkUri TEXT,
-        customTitle TEXT,
-        customArtist TEXT,
-        customArtworkUri TEXT,
-        isCorrupted INTEGER NOT NULL DEFAULT 0,
-        corruptionReason TEXT,
-        isHidden INTEGER NOT NULL DEFAULT 0,
-        scannedAt INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_local_device_tracks_folder ON local_device_tracks(folderName);
-      CREATE INDEX IF NOT EXISTS idx_local_device_tracks_corrupted ON local_device_tracks(isCorrupted, isHidden);
-    `);
-
-    // Pragmas de performance para leituras concorrentes sem bloqueio (WAL + cache em memória)
-    await db.execAsync(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -8000;
-    `);
-
-    // 7. Criação idempotente da playlist reservada de sistema para Favoritos
-    const now = Date.now();
-    await db.runAsync(
-      `INSERT OR IGNORE INTO playlists (
-        id, name, description, thumbnailUrl, isSystem, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, 1, ?, ?);`,
-      [
-        FAVORITES_PLAYLIST_ID,
-        'Músicas Curtidas',
-        'Suas faixas favoritas salvas com ❤️',
-        null,
-        now,
-        now,
-      ]
-    );
   })();
 
   return initPromise;
@@ -1383,8 +1379,33 @@ export async function getPlaybackSession(): Promise<PlaybackSessionState | null>
   }
 }
 
-const SEARCH_HISTORY_KEY = 'search_history';
+export const PLAYBACK_SESSION_KEY = 'playback_session';
+export const SEARCH_HISTORY_KEY = 'search_history';
 const MAX_SEARCH_HISTORY = 12;
+
+export function parseSearchHistoryJson(raw: string | null | undefined, limit: number = MAX_SEARCH_HISTORY): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, limit);
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return [];
+}
+
+/**
+ * Popula o cache L1 de histórico de buscas a partir de uma leitura em lote já feita no boot.
+ */
+export function primeSearchHistoryCache(raw: string | null | undefined): string[] {
+  const list = parseSearchHistoryJson(raw, MAX_SEARCH_HISTORY);
+  searchHistoryCache = [...list];
+  return list;
+}
 
 /**
  * Retorna os termos de busca recentes salvos localmente no SQLite.
@@ -1875,6 +1896,35 @@ export async function getAppSetting(key: string): Promise<string | null> {
     [key]
   );
   return row?.value ?? null;
+}
+
+/**
+ * Lê múltiplas chaves de `app_settings` em uma única consulta SQLite (`WHERE key IN (...)`),
+ * evitando múltiplos round-trips na ponte nativa durante o cold start.
+ */
+export async function getAppSettingsBatch(
+  keys: readonly string[]
+): Promise<Record<string, string | null>> {
+  const result: Record<string, string | null> = {};
+  const uniqueKeys = Array.from(new Set(keys.filter((k) => typeof k === 'string' && k.length > 0)));
+  for (const k of uniqueKeys) {
+    result[k] = null;
+  }
+  if (uniqueKeys.length === 0) return result;
+
+  await initDatabase();
+  const db = await getDatabase();
+  const placeholders = uniqueKeys.map(() => '?').join(', ');
+  const rows = await db.getAllAsync<{ key: string; value: string }>(
+    `SELECT key, value FROM app_settings WHERE key IN (${placeholders});`,
+    uniqueKeys
+  );
+  for (const row of rows) {
+    if (row && typeof row.key === 'string') {
+      result[row.key] = row.value ?? null;
+    }
+  }
+  return result;
 }
 
 export async function setAppSetting(key: string, value: string): Promise<void> {

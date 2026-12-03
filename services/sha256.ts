@@ -15,10 +15,24 @@ const K = new Uint32Array([
 ]);
 
 function utf8ToBytes(str: string): Uint8Array {
-  const bytes: number[] = [];
-  for (let i = 0; i < str.length; i++) {
+  const len = str.length;
+  // Caminho rápido ASCII (cobre >99% de bundle.js transpilado sem realocação dinâmica)
+  const asciiOut = new Uint8Array(len);
+  let i = 0;
+  for (; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x80) break;
+    asciiOut[i] = code;
+  }
+  if (i === len) return asciiOut;
+
+  // Fallback UTF-8 multibyte com buffer pré-alocado (máximo 3 bytes por code unit UTF-16)
+  const out = new Uint8Array(i + (len - i) * 3);
+  out.set(asciiOut.subarray(0, i), 0);
+  let pos = i;
+  for (; i < len; i++) {
     let code = str.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
       const next = str.charCodeAt(i + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
@@ -26,40 +40,43 @@ function utf8ToBytes(str: string): Uint8Array {
       }
     }
     if (code < 0x80) {
-      bytes.push(code);
+      out[pos++] = code;
     } else if (code < 0x800) {
-      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      out[pos++] = 0xc0 | (code >> 6);
+      out[pos++] = 0x80 | (code & 0x3f);
     } else if (code < 0x10000) {
-      bytes.push(
-        0xe0 | (code >> 12),
-        0x80 | ((code >> 6) & 0x3f),
-        0x80 | (code & 0x3f)
-      );
+      out[pos++] = 0xe0 | (code >> 12);
+      out[pos++] = 0x80 | ((code >> 6) & 0x3f);
+      out[pos++] = 0x80 | (code & 0x3f);
     } else {
-      bytes.push(
-        0xf0 | (code >> 18),
-        0x80 | ((code >> 12) & 0x3f),
-        0x80 | ((code >> 6) & 0x3f),
-        0x80 | (code & 0x3f)
-      );
+      out[pos++] = 0xf0 | (code >> 18);
+      out[pos++] = 0x80 | ((code >> 12) & 0x3f);
+      out[pos++] = 0x80 | ((code >> 6) & 0x3f);
+      out[pos++] = 0x80 | (code & 0x3f);
     }
   }
-  return new Uint8Array(bytes);
+  return out.subarray(0, pos);
 }
 
 export function sha256Hex(input: string): string {
   const msg = utf8ToBytes(input);
-  const bitLen = msg.length * 8;
-  const paddedLen = Math.ceil((msg.length + 9) / 64) * 64;
+  const msgLen = msg.length;
+  const bitLen = msgLen * 8;
+  const paddedLen = Math.ceil((msgLen + 9) / 64) * 64;
   const padded = new Uint8Array(paddedLen);
   padded.set(msg);
-  padded[msg.length] = 0x80;
+  padded[msgLen] = 0x80;
 
-  const view = new DataView(padded.buffer);
   const hiBits = Math.floor(bitLen / 0x100000000);
   const loBits = bitLen >>> 0;
-  view.setUint32(paddedLen - 8, hiBits, false);
-  view.setUint32(paddedLen - 4, loBits, false);
+  padded[paddedLen - 8] = (hiBits >>> 24) & 0xff;
+  padded[paddedLen - 7] = (hiBits >>> 16) & 0xff;
+  padded[paddedLen - 6] = (hiBits >>> 8) & 0xff;
+  padded[paddedLen - 5] = hiBits & 0xff;
+  padded[paddedLen - 4] = (loBits >>> 24) & 0xff;
+  padded[paddedLen - 3] = (loBits >>> 16) & 0xff;
+  padded[paddedLen - 2] = (loBits >>> 8) & 0xff;
+  padded[paddedLen - 1] = loBits & 0xff;
 
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
@@ -74,7 +91,13 @@ export function sha256Hex(input: string): string {
 
   for (let offset = 0; offset < paddedLen; offset += 64) {
     for (let i = 0; i < 16; i++) {
-      w[i] = view.getUint32(offset + i * 4, false);
+      const idx = offset + (i << 2);
+      w[i] =
+        ((padded[idx] << 24) |
+          (padded[idx + 1] << 16) |
+          (padded[idx + 2] << 8) |
+          padded[idx + 3]) >>>
+        0;
     }
     for (let i = 16; i < 64; i++) {
       const s0 =

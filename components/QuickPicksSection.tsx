@@ -17,7 +17,11 @@ import { theme } from '../theme';
 import { DownloadedTrackBadge, MarqueeText, TrackMetaRow } from './MarqueeText';
 import { PlayingEqualizer } from './PlayingEqualizer';
 import { TrackContextSheet } from './TrackCard';
-import { OFFLINE_UNAVAILABLE_OPACITY, useIsOffline } from '../services/networkStatus';
+import {
+  OFFLINE_UNAVAILABLE_OPACITY,
+  useIsOffline,
+  useIsOnlinePlaybackUnavailable,
+} from '../services/networkStatus';
 import { prefetchOnTouch } from '../services/headCache';
 
 export interface QuickPickItem {
@@ -64,7 +68,8 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
 }) => {
   const [isHovered, setIsHovered] = useState(false);
   const isOffline = useIsOffline();
-  const isUnavailableOffline = isOffline && !isDownloaded;
+  const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+  const isUnavailableOffline = isOnlinePlaybackUnavailable && !isDownloaded;
   const offlineDimStyle = isUnavailableOffline ? { opacity: OFFLINE_UNAVAILABLE_OPACITY } : undefined;
   const isWeb = Platform.OS === 'web';
   const showAction = !isWeb || isHovered || isActive;
@@ -77,7 +82,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         isHovered && !isActive && styles.trackRowHover,
       ]}
       onPressIn={() => {
-        if (!isDownloaded && !isOffline) {
+        if (!isDownloaded && !isOnlinePlaybackUnavailable) {
           prefetchOnTouch(track.id);
         }
       }}
@@ -90,7 +95,9 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
       accessibilityRole="button"
       accessibilityLabel={
         isUnavailableOffline
-          ? `${track.title} de ${track.artist} (indisponível offline)`
+          ? isOffline
+            ? `${track.title} de ${track.artist} (indisponível offline)`
+            : `${track.title} de ${track.artist} (conecte uma fonte para reproduzir)`
           : `Tocar ${track.title} de ${track.artist}`
       }
       accessibilityState={isUnavailableOffline ? { disabled: true } : undefined}

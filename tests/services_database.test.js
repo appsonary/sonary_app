@@ -1287,3 +1287,27 @@ test('Storage Native Bridge: pre-resolves initial batch via updateTrackStream an
     registerMediaProvider(prevProvider);
   }
 });
+
+test('Database cold-start optimizations: getAppSettingsBatch fetches multiple keys in 1 query and syncAndCleanStorage reports changes', async () => {
+  const { getAppSettingsBatch, setAppSetting } = require('../services/database');
+  await initDatabase();
+  await setAppSetting('boot_key_a', 'val_a');
+  await setAppSetting('boot_key_b', '{"ok":true}');
+
+  const batch = await getAppSettingsBatch(['boot_key_a', 'boot_key_b', 'missing_key', 'boot_key_a']);
+  assert.deepStrictEqual(batch, {
+    boot_key_a: 'val_a',
+    boot_key_b: '{"ok":true}',
+    missing_key: null,
+  });
+
+  // syncAndCleanStorage returns false when nothing was removed, true when an orphan is cleaned
+  fileSystemMock.resetFileSystem();
+  const changedClean = await syncAndCleanStorage();
+  assert.strictEqual(changedClean, false);
+
+  const orphanPart = `${fileSystemMock.documentDirectory}tracks/stale_orphan.part`;
+  fileSystemMock.files.set(orphanPart, { isDirectory: false, size: 1024 });
+  const changedAfterOrphan = await syncAndCleanStorage();
+  assert.strictEqual(changedAfterOrphan, true);
+});
