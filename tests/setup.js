@@ -335,7 +335,7 @@ global.fetch = function blockedTestFetch(url) {
   return Promise.reject(new Error(`[test] Unmocked fetch blocked: ${String(url)}`));
 };
 
-// Harness somente para testes legados (o app real em services/providerBootstrap.ts NÃO importa media-provider)
+// Harness somente para testes do core (o app real em services/providerBootstrap.ts NÃO importa nenhum provedor)
 // Carrega providerBootstrap antes para que o bootstrap de teste não seja sobrescrito por setMediaProviderBootstrap(null)
 require('../services/providerBootstrap');
 const {
@@ -344,16 +344,10 @@ const {
   registerMediaProvider,
   setMediaProviderBootstrap,
 } = require('../services/mediaProvider');
-const { createDefaultMediaProvider } = require('../media-provider');
-const { setHttpNetworkSampleReporter } = require('../media-provider/infra/httpClient');
-const { reportNetworkSample } = require('../services/networkStatus');
-
-setHttpNetworkSampleReporter((sample) => {
-  reportNetworkSample(sample);
-});
+const { createMockMediaProvider } = require('./mocks/mockMediaProvider');
 
 setMediaProviderBootstrap(() => {
   if (!hasRegisteredMediaProvider()) {
-    registerMediaProvider(createDefaultMediaProvider(getMediaProviderHooks()));
+    registerMediaProvider(createMockMediaProvider(getMediaProviderHooks()));
   }
 });

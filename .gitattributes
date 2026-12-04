@@ -1,2 +1,0 @@
-# Mantém LF fixo nos artefatos da extensão para preservar integridade SHA-256 no Windows
-media-provider/dist/* text eol=lf

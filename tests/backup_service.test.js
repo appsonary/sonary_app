@@ -1205,8 +1205,7 @@ test('Backup preview: verifies downloaded files in bounded chunks across >32 off
 });
 
 test('Backup export & restore: includes configured media provider URL, validates origin, and auto-activates on restore (with offline fallback)', async () => {
-  const fs = require('fs');
-  const path = require('path');
+  const { getTestExtensionFixture } = require('./helpers/extensionFixture');
   const {
     DEV_PROVISIONAL_MANIFEST_URL,
     getExtensionManagerSnapshot,
@@ -1216,14 +1215,7 @@ test('Backup export & restore: includes configured media provider URL, validates
     uninstallExtension,
   } = require('../services/mediaExtensionManager');
 
-  const projectRoot = path.resolve(__dirname, '..');
-  const realManifest = JSON.parse(
-    fs.readFileSync(path.join(projectRoot, 'media-provider', 'dist', 'manifest.json'), 'utf8')
-  );
-  const realBundle = fs.readFileSync(
-    path.join(projectRoot, 'media-provider', 'dist', 'bundle.js'),
-    'utf8'
-  );
+  const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
 
   const originalFetch = global.fetch;
   global.fetch = async (url) => {

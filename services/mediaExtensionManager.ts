@@ -15,7 +15,7 @@ import { sha256Hex } from './sha256';
 
 export const EXTENSION_SETTINGS_KEY = 'media_provider_extension_v1';
 export const DEV_PROVISIONAL_MANIFEST_URL =
-  'https://raw.githubusercontent.com/appsonary/sonary_app/main/media-provider/dist/manifest.json';
+  'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/manifest.json';
 
 const EXTENSIONS_DIR = `${FileSystem.documentDirectory}extensions/active/`;
 const BUNDLE_FILE_URI = `${EXTENSIONS_DIR}bundle.js`;

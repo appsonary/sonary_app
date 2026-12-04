@@ -4,9 +4,8 @@
   "license": "GPL-3.0",
   "main": "index.ts",
   "scripts": {
-    "test": "node --test --test-concurrency=1 --require ./tests/setup.js \"tests/*.test.js\" \"media-provider/tests/*.test.js\"",
+    "test": "node --test --test-concurrency=1 --require ./tests/setup.js \"tests/*.test.js\"",
     "test:core": "node --test --test-concurrency=1 --require ./tests/setup.js \"tests/*.test.js\"",
-    "test:provider": "node --test --test-concurrency=1 --require ./tests/setup.js \"media-provider/tests/*.test.js\"",
     "clean": "node scripts/clean.js",
     "clean:all": "node scripts/clean.js",
     "setup": "node scripts/setup.js",
@@ -19,8 +18,7 @@
     "prebuild:clean": "expo prebuild --clean && node scripts/patch-android.js",
     "init:keystore": "node scripts/init-keystore.js",
     "release": "node scripts/release.js",
-    "build:apk": "node scripts/build-apk.js",
-    "build:provider": "node scripts/build-media-provider.js"
+    "build:apk": "node scripts/build-apk.js"
   },
   "dependencies": {
     "@expo/vector-icons": "^14.1.0",

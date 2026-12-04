@@ -51,10 +51,9 @@ const {
   getAllText,
   resetAllMocks,
 } = require('./helpers/testUtils');
+const { getTestExtensionFixture } = require('./helpers/extensionFixture');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
-const DIST_MANIFEST_PATH = path.join(PROJECT_ROOT, 'media-provider', 'dist', 'manifest.json');
-const DIST_BUNDLE_PATH = path.join(PROJECT_ROOT, 'media-provider', 'dist', 'bundle.js');
 
 const originalFetch = global.fetch;
 
@@ -73,8 +72,7 @@ test('SHA-256 pure TS matches Node crypto.createHash for ASCII, UTF-8 and real b
     const expected = crypto.createHash('sha256').update(sample, 'utf8').digest('hex');
     assert.strictEqual(sha256Hex(sample), expected);
   }
-  const bundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
-  const manifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
+  const { manifest, bundle } = getTestExtensionFixture();
   assert.strictEqual(sha256Hex(bundle), manifest.sha256);
 });
 
@@ -108,12 +106,12 @@ test('GitHub URL normalization & origin security rejects non-GitHub and HTTP URL
     DEV_PROVISIONAL_MANIFEST_URL
   );
   assert.strictEqual(
-    normalizeGitHubManifestUrl('https://github.com/appsonary/sonary_app/blob/dev/media-provider/dist/manifest.json'),
-    'https://raw.githubusercontent.com/appsonary/sonary_app/dev/media-provider/dist/manifest.json'
+    normalizeGitHubManifestUrl('https://github.com/appsonary/media_provider/blob/main/dist/manifest.json'),
+    'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/manifest.json'
   );
   assert.strictEqual(
-    normalizeGitHubManifestUrl('https://github.com/appsonary/sonary_app'),
-    'https://github.com/appsonary/sonary_app/releases/latest/download/manifest.json'
+    normalizeGitHubManifestUrl('https://github.com/appsonary/media_provider'),
+    'https://github.com/appsonary/media_provider/releases/latest/download/manifest.json'
   );
 
   assert.throws(() => normalizeGitHubManifestUrl('http://github.com/appsonary/sonary_app'), /HTTPS/i);
@@ -168,8 +166,7 @@ test('Firewall anti-SSRF & allowedHosts blocks Genjutsu 127.0.0.1, LAN IPs and u
 });
 
 test('2-step install verifies SHA-256, persists atomically, detects on-disk tampering on boot, and supports disable/uninstall', async () => {
-  const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
-  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+  const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
 
   global.fetch = async (url) => {
     if (String(url).endsWith('manifest.json')) {
@@ -220,10 +217,8 @@ test('2-step install verifies SHA-256, persists atomically, detects on-disk tamp
 });
 
 test('E2E Sandbox VM: real media-provider/dist/bundle.js boots inside CSP HTML and handles RPC + host.fetch', async () => {
-  const realManifest = validateExtensionManifest(
-    JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'))
-  );
-  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+  const { manifest: rawFixtureManifest, bundle: realBundle } = getTestExtensionFixture();
+  const realManifest = validateExtensionManifest(rawFixtureManifest);
   const html = buildSandboxHtml(realBundle);
 
   assert.ok(html.includes("default-src 'none'"), 'HTML da sandbox deve conter CSP restritiva');
@@ -341,8 +336,7 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
     );
 
     // 3. Modal de extensão executa fluxo em 2 passos com atalho dev
-    const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
-    const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+    const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
     global.fetch = async (url) => {
       if (String(url).endsWith('manifest.json')) {
         return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
@@ -505,8 +499,7 @@ test('Letterbox artwork crop works without any MediaProvider connected (or pause
     assert.strictEqual(isHiddenPendingReveal(findImg(coldStartTree, uri4x3A)), false, 'Frame 0 pós-cold start já nasce visível');
 
     // 3. Extensão instalada e PAUSADA em cold start: regras declarativas syncRules garantem frame 0 recortado sem WebView
-    const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
-    const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+    const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
     global.fetch = async (url) => {
       if (String(url).endsWith('manifest.json')) {
         return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };
@@ -587,8 +580,7 @@ test('Letterbox artwork crop works without any MediaProvider connected (or pause
 });
 
 test('Cold-start fast boot: 2-phase extension hydration defers FileSystem/SHA-256 while preserving integrity, and SearchDiscoveryHome avoids false empty/banner flashes', async () => {
-  const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
-  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+  const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
 
   global.fetch = async (url) => {
     if (String(url).endsWith('manifest.json')) {
@@ -825,8 +817,7 @@ test('No MediaProvider connected: Genjutsu head-cache is disabled and online tra
 });
 
 test('Removing MediaProvider requires 2-step warning + typing "remover fonte" confirmation', async () => {
-  const realManifest = JSON.parse(fs.readFileSync(DIST_MANIFEST_PATH, 'utf8'));
-  const realBundle = fs.readFileSync(DIST_BUNDLE_PATH, 'utf8');
+  const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
   global.fetch = async (url) => {
     if (String(url).endsWith('manifest.json')) {
       return { ok: true, status: 200, text: async () => JSON.stringify(realManifest) };

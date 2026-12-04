@@ -44,11 +44,6 @@ const {
   getPrewarmQueueForTest,
   resetHeadCacheForTest,
 } = require('../services/headCache');
-const {
-  createExtractAudioStreamUseCase,
-  createInnerTubeAudioStrategy,
-} = require('../media-provider/use-cases/extractAudioStream');
-const { createTtlCache } = require('../media-provider/infra/ttlCache');
 const withStreamHeadCacheProxy = require('../plugins/withStreamHeadCacheProxy');
 const { DevMenuModal } = require('../components/DevMenuModal');
 const { ArtistProfileModal } = require('../components/ArtistProfileModal');
@@ -175,56 +170,6 @@ test.afterEach(() => {
   api.getTrackRadio = originalGetTrackRadio;
   api.getRelatedTracks = originalGetRelatedTracks;
   resetHeadCacheForTest();
-});
-
-test('extractAudioStream: extrai contentLength e deduplica chamadas simultâneas via inFlightPromises', async () => {
-  let postPlayerCalls = 0;
-  let resolvePlayer;
-  const playerPromise = new Promise((res) => {
-    resolvePlayer = res;
-  });
-
-  const innerTubeStrategy = createInnerTubeAudioStrategy({
-    postPlayer: async (videoId) => {
-      postPlayerCalls += 1;
-      await playerPromise;
-      return {
-        playabilityStatus: { status: 'OK' },
-        videoDetails: {
-          title: 'Bohemian Rhapsody',
-          author: 'Queen - Topic',
-          lengthSeconds: '354',
-          shortDescription: 'Provided to YouTube by Universal Music Group',
-        },
-        streamingData: {
-          adaptiveFormats: [
-            {
-              itag: 140,
-              url: `https://rr1---sn.googlevideo.com/videoplayback?id=${videoId}`,
-              mimeType: 'audio/mp4; codecs="mp4a.40.2"',
-              bitrate: 130980,
-              contentLength: '5741234',
-            },
-          ],
-        },
-      };
-    },
-  });
-
-  const useCase = createExtractAudioStreamUseCase({
-    strategies: [innerTubeStrategy],
-    cache: createTtlCache(60_000),
-  });
-
-  const p1 = useCase.execute('dQw4w9WgXcQ');
-  const p2 = useCase.execute('dQw4w9WgXcQ');
-  assert.strictEqual(postPlayerCalls, 1, 'Duas chamadas simultâneas devem fazer apenas 1 postPlayer');
-
-  resolvePlayer();
-  const [r1, r2] = await Promise.all([p1, p2]);
-  assert.strictEqual(r1.streamUrl, r2.streamUrl);
-  assert.strictEqual(r1.contentLength, 5741234);
-  assert.strictEqual(postPlayerCalls, 1);
 });
 
 test('Pre-warmer Genjutsu: funciona em Wi-Fi e Dados Móveis (4G/5G), respeita prioridade/filtros e pausa em 2G/buffering/downloads/background', async () => {

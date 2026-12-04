@@ -19,7 +19,7 @@ const {
   startNetworkMonitor,
   subscribeNetworkStatus,
 } = require('../services/networkStatus');
-const { createHttpClient } = require('../media-provider/infra/httpClient');
+const { executeExtensionFetch } = require('../services/mediaExtensionManager');
 const { TOAST_VARIANT_COLORS, ToastBanner } = require('../components/ToastBanner');
 const { TrackCard } = require('../components/TrackCard');
 const { QuickPicksSection } = require('../components/QuickPicksSection');
@@ -506,9 +506,8 @@ test('NetworkStatus: reportRemoteBuffering marca weak após 7s contínuos e canc
   }
 });
 
-test('HttpClient + ProviderBootstrap: timeout via AbortController reporta conexão fraca automaticamente', async (t) => {
+test('ExtensionFetch: timeout via AbortController reporta conexão fraca automaticamente', async (t) => {
   const originalFetch = global.fetch;
-  // Fake timers evitam que o timeoutId.unref() do HttpClient encerre o event loop no Node 22 antes do abort
   t.mock.timers.enable({ apis: ['setTimeout'] });
   global.fetch = (_url, init) =>
     new Promise((_resolve, reject) => {
@@ -520,11 +519,11 @@ test('HttpClient + ProviderBootstrap: timeout via AbortController reporta conex�
     });
 
   try {
-    const client = createHttpClient(25);
-    const rejectionCheck = assert.rejects(() => client.fetch('https://example.test/timeout'), {
-      name: 'AbortError',
-    });
-    t.mock.timers.tick(25);
+    const rejectionCheck = assert.rejects(
+      () => executeExtensionFetch('https://music.youtube.com/timeout', {}, 1000, ['music.youtube.com']),
+      { name: 'AbortError' }
+    );
+    t.mock.timers.tick(1000);
     await rejectionCheck;
     assert.strictEqual(getNetworkStatus(), 'weak');
     assert.strictEqual(getNetworkSnapshot().weakAlertId, 1);
