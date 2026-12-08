@@ -12,7 +12,7 @@ O Sonary reproduz **músicas locais do aparelho** e **faixas offline baixadas** 
 | :--- | :--- | :--- |
 | **`npm run setup`** | **Configurar do zero** | Executa `npm install`, gera a pasta `android/` limpa (`expo prebuild --clean`) e aplica os patches nativos. |
 | **`npm run android`** | **Rodar no Android** | Aplica [`scripts/patch-android.js`](./scripts/patch-android.js), configura `adb reverse tcp:8081`, compila/instala o APK debug e mantém o Metro Bundler ativo. |
-| **`npm test`** | **Suíte automatizada** | Executa os **340 testes** do core (UI, SQLite, player, backup, rede, sandbox de extensões e plugins CNG) de forma 100% offline. |
+| **`npm test`** | **Suíte automatizada** | Executa os **356 testes** do core (UI, SQLite, player, auth/DAU, backup, rede, sandbox de extensões e plugins CNG) de forma 100% offline. |
 | **`npm run clean`** | **Limpeza profunda** | Encerra daemons do Gradle (`gradlew.bat --stop`, evitando travas `EPERM`/`EBUSY` no Windows) e remove `node_modules/`, `android/` e `.expo/`. |
 | **`npm run build:apk`** | **APK Release local** | Gera o APK standalone de produção assinado (requer keystore configurada via `npm run init:keystore`). |
 | **`npm run release`** | **Publicar versão** | Automatiza bump de versão e fluxo de release (integrado ao CI em [`.github/workflows/release.yml`](./.github/workflows/release.yml)). |
@@ -133,7 +133,9 @@ A pasta `android/` é propositalmente ignorada no [`.gitignore`](./.gitignore) e
 | [`services/database.ts`](./services/database.ts) | Persistência SQLite (`playlists`, `downloaded_tracks`, histórico, `app_settings`, cache de letras). |
 | [`services/storage.ts`](./services/storage.ts) | Scoped Storage, fila de downloads em background, validação atômica e mídia local do aparelho. |
 | [`services/backup.ts`](./services/backup.ts) | Exportação, validação estrita e restauração de backup JSON (incluindo fonte de músicas) e playlists individuais. |
+| [`services/auth.ts`](./services/auth.ts) & [`services/authApi.ts`](./services/authApi.ts) | Login com Google (opcional por env), tokens em `expo-secure-store`, refresh *single-flight* e check-in diário (DAU). |
 | [`services/networkStatus.ts`](./services/networkStatus.ts) | Monitoramento de conectividade (`online` / `weak` / `offline`) com debounce e detecção de buffering/timeout. |
+| [`components/LoginScreen.tsx`](./components/LoginScreen.tsx) | Tela de entrada Dark OLED com Login com Google (exibida apenas quando `EXPO_PUBLIC_AUTH_ENABLED=true`). |
 | [`components/MediaProviderWebViewHost.tsx`](./components/MediaProviderWebViewHost.tsx) | Host WebView isolado com CSP e ponte RPC bidirecional para a extensão ativa. |
 | [`components/MediaProviderExtensionModal.tsx`](./components/MediaProviderExtensionModal.tsx) | Bottom sheet para instalar, gerenciar, atualizar, trocar e remover fontes de músicas. |
 | [`components/BackupModal.tsx`](./components/BackupModal.tsx) | Interface de exportação, preview e restauração de backups JSON. |
@@ -141,7 +143,7 @@ A pasta `android/` é propositalmente ignorada no [`.gitignore`](./.gitignore) e
 | [`components/SideDrawerMenu.tsx`](./components/SideDrawerMenu.tsx) | Menu lateral com fila de downloads, status da fonte de músicas, backup, configurações e atualizações. |
 | [`theme.ts`](./theme.ts) & [`DESIGN.md`](./DESIGN.md) | Tokens de design Dark OLED (`#030303`, `#181818`, `#FF0000`) e especificação visual. |
 | [`plugins/`](./plugins) & [`scripts/`](./scripts) | Plugins Expo CNG e scripts de automação (`setup`, `clean`, `patch-android`, `run-android`, `build-apk`, `init-keystore`, `release`). |
-| [`tests/`](./tests) | **340 testes automatizados** (`npm test`) executando totalmente offline e independentes de fontes externas. |
+| [`tests/`](./tests) | **356 testes automatizados** (`npm test`) executando totalmente offline e independentes de fontes externas. |
 
 ---
 
@@ -168,6 +170,24 @@ npm test
 # 3. Se o APK debug já está instalado e só precisa do Metro
 npm start
 ```
+
+### Variáveis de Ambiente (Login com Google & DAU)
+
+Por padrão (sem arquivo `.env`), o Sonary executa em **modo standalone/open-source**: **não exige login** e **não realiza chamadas** para a API de autenticação ou check-in diário (DAU).
+
+Para ativar ou apontar para sua API local/produção, copie [`.env.example`](./.env.example) para `.env` (arquivo ignorado no Git):
+
+| Variável | Padrão | Descrição |
+| :--- | :--- | :--- |
+| `EXPO_PUBLIC_AUTH_ENABLED` | `false` | `true` ativa o gate de Login com Google, seção de Conta em Configurações e check-in diário (DAU); `false` desativa completamente. |
+| `EXPO_PUBLIC_API_URL` | `http://10.0.2.2:3000` (dev) / `https://appsonary.com` (prod) | URL base da API (`/api/v1/*`) quando `EXPO_PUBLIC_AUTH_ENABLED=true`. Aceita dev (ex.: `http://10.0.2.2:3000`) ou produção (`https://appsonary.com`). Em builds release (`__DEV__ === false`), URLs `http://` locais são bloqueadas por segurança. |
+
+Após criar ou alterar o `.env`, reinicie o Metro limpando o cache:
+```bash
+npx expo start --dev-client -c
+```
+
+> Nos builds oficiais de produção via [`.github/workflows/release.yml`](./.github/workflows/release.yml), o CI injeta automaticamente `EXPO_PUBLIC_AUTH_ENABLED=true` e `EXPO_PUBLIC_API_URL=https://appsonary.com`.
 
 ### Diagnóstico rápido
 

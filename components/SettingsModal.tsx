@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Animated,
+  Image,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -13,16 +15,27 @@ import {
   View,
 } from 'react-native';
 import {
+  AlertTriangle,
   Check,
   ChevronRight,
   Code2,
   KeyRound,
+  LogOut,
   Play,
   Settings,
   SkipBack,
   SkipForward,
+  Trash2,
   X,
 } from 'lucide-react-native';
+import {
+  AuthApiError,
+  deleteCurrentAccount,
+  signOutAccount,
+  useAuthState,
+  UserPlan,
+} from '../services/auth';
+import { useIsOffline } from '../services/networkStatus';
 import {
   disableDevMode,
   enableDevModeWithPasskey,
@@ -46,6 +59,21 @@ export interface SettingsModalProps {
   onShowToast?: (message: string, variant?: ToastVariant) => void;
 }
 
+function getUserInitials(name: string | null | undefined, email: string): string {
+  const source = (name || '').trim() || email.split('@')[0] || 'S';
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+function getPlanLabel(plan: UserPlan): string {
+  if (plan === 'pro') return 'Pro';
+  if (plan === 'beta') return 'Beta';
+  return 'Free';
+}
+
 /**
  * Bottom sheet de Configurações do aplicativo.
  * Gerencia a feature flag em runtime do Modo Desenvolvedor protegida por chave inline.
@@ -57,6 +85,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onShowToast,
 }) => {
   useBackModalLock(visible);
+  const authState = useAuthState();
+  const isOffline = useIsOffline();
   const isDevMode = useDevMode();
   const playerButtonStyle = usePlayerButtonStyle();
   const { height: windowHeight } = useWindowDimensions();
@@ -65,6 +95,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [passkey, setPasskey] = useState('');
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isAccountActionBusy, setIsAccountActionBusy] = useState(false);
+  const [isConfirmingLogout, setIsConfirmingLogout] = useState(false);
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
   const {
@@ -86,6 +120,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setPasskey('');
       setPasskeyError(null);
       setIsSubmitting(false);
+      setIsAccountActionBusy(false);
+      setIsConfirmingLogout(false);
+      setIsConfirmingDelete(false);
+      setAccountError(null);
       setKeyboardHeight(0);
       return;
     }
@@ -178,14 +216,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, [isSubmitting, onShowToast, passkey]);
 
+  const handleConfirmLogout = useCallback(async () => {
+    if (isAccountActionBusy) return;
+    setAccountError(null);
+    setIsAccountActionBusy(true);
+    try {
+      await signOutAccount();
+      setIsConfirmingLogout(false);
+      handleDismiss();
+      onShowToast?.('Você saiu da sua conta.', 'info');
+    } catch {
+      setAccountError('Não foi possível sair da conta agora. Tente novamente.');
+    } finally {
+      setIsAccountActionBusy(false);
+    }
+  }, [handleDismiss, isAccountActionBusy, onShowToast]);
+
+  const handleConfirmDeleteAccount = useCallback(async () => {
+    if (isAccountActionBusy) return;
+    setAccountError(null);
+    setIsAccountActionBusy(true);
+    try {
+      await deleteCurrentAccount();
+      setIsConfirmingDelete(false);
+      handleDismiss();
+      onShowToast?.('Sua conta foi excluída.', 'info');
+    } catch (err) {
+      const message =
+        err instanceof AuthApiError
+          ? err.message
+          : 'Não foi possível excluir sua conta. Verifique sua conexão e tente novamente.';
+      setAccountError(message);
+    } finally {
+      setIsAccountActionBusy(false);
+    }
+  }, [handleDismiss, isAccountActionBusy, onShowToast]);
+
   const handleRequestClose = useCallback(() => {
-    if (isSubmitting) return;
+    if (isSubmitting || isAccountActionBusy) return;
+    if (isConfirmingLogout) {
+      setIsConfirmingLogout(false);
+      setAccountError(null);
+      return;
+    }
+    if (isConfirmingDelete) {
+      setIsConfirmingDelete(false);
+      setAccountError(null);
+      return;
+    }
     if (!isDevMode && isPromptingPasskey) {
       handleCancelPasskey();
       return;
     }
     handleDismiss();
-  }, [handleCancelPasskey, handleDismiss, isDevMode, isPromptingPasskey, isSubmitting]);
+  }, [
+    handleCancelPasskey,
+    handleDismiss,
+    isAccountActionBusy,
+    isConfirmingDelete,
+    isConfirmingLogout,
+    isDevMode,
+    isPromptingPasskey,
+    isSubmitting,
+  ]);
 
   if (!visible) return null;
 
@@ -268,7 +361,211 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 showsVerticalScrollIndicator={false}
                 keyboardShouldPersistTaps="handled"
               >
-                <Text style={styles.sectionLabel}>APARÊNCIA</Text>
+                {authState.status === 'authenticated' ? (
+                  <>
+                    <Text style={styles.sectionLabel}>CONTA</Text>
+
+                    <View style={styles.settingCard} testID="settings-account-card">
+                      <View style={styles.accountHeaderRow}>
+                        {authState.user?.avatarUrl ? (
+                          <Image
+                            source={{ uri: authState.user.avatarUrl }}
+                            style={styles.accountAvatar}
+                            testID="settings-account-avatar"
+                          />
+                        ) : (
+                          <View
+                            style={styles.accountAvatarFallback}
+                            testID="settings-account-initials"
+                          >
+                            <Text style={styles.accountAvatarInitials}>
+                              {getUserInitials(
+                                authState.user?.name,
+                                authState.user?.email || 'Sonary'
+                              )}
+                            </Text>
+                          </View>
+                        )}
+
+                        <View style={styles.accountMeta}>
+                          <View style={styles.accountNameRow}>
+                            <Text style={styles.accountName} numberOfLines={1}>
+                              {authState.user?.name ||
+                                authState.user?.email?.split('@')[0] ||
+                                'Conta conectada'}
+                            </Text>
+                            {authState.user ? (
+                              <View
+                                style={[
+                                  styles.planBadge,
+                                  authState.user.plan === 'pro' && styles.planBadgePro,
+                                  authState.user.plan === 'beta' && styles.planBadgeBeta,
+                                ]}
+                                testID="settings-account-plan-badge"
+                              >
+                                <Text
+                                  style={[
+                                    styles.planBadgeText,
+                                    authState.user.plan === 'pro' && styles.planBadgeTextPro,
+                                    authState.user.plan === 'beta' && styles.planBadgeTextBeta,
+                                  ]}
+                                >
+                                  {getPlanLabel(authState.user.plan)}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={styles.accountEmail} numberOfLines={1}>
+                            {authState.user?.email || 'Sincronizará quando houver internet'}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {accountError ? (
+                        <Text style={styles.accountErrorText} testID="settings-account-error">
+                          {accountError}
+                        </Text>
+                      ) : null}
+
+                      {isConfirmingLogout ? (
+                        <View
+                          style={styles.deleteConfirmBox}
+                          testID="settings-logout-confirm-box"
+                        >
+                          <View style={styles.deleteConfirmHeader}>
+                            <AlertTriangle color={isOffline ? '#FFC107' : '#FF4E45'} size={16} />
+                            <Text style={styles.deleteConfirmTitle}>Sair da conta?</Text>
+                          </View>
+                          <Text style={styles.deleteConfirmBody}>
+                            {isOffline
+                              ? 'Você está sem internet. Se sair agora, precisará de conexão para entrar novamente. Suas músicas baixadas e playlists continuam salvas neste aparelho.'
+                              : 'Deseja sair da sua conta? Suas músicas baixadas e playlists continuam salvas neste aparelho.'}
+                          </Text>
+                          <View style={styles.passkeyActions}>
+                            <TouchableOpacity
+                              style={styles.cancelBtn}
+                              onPress={() => {
+                                setIsConfirmingLogout(false);
+                                setAccountError(null);
+                              }}
+                              disabled={isAccountActionBusy}
+                              activeOpacity={0.75}
+                              accessibilityRole="button"
+                              accessibilityLabel="Cancelar saída da conta"
+                              testID="settings-logout-cancel-btn"
+                            >
+                              <Text style={styles.cancelBtnText}>Cancelar</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={styles.deleteConfirmBtn}
+                              onPress={() => void handleConfirmLogout()}
+                              disabled={isAccountActionBusy}
+                              activeOpacity={0.85}
+                              accessibilityRole="button"
+                              accessibilityLabel="Confirmar saída da conta"
+                              testID="settings-logout-confirm-btn"
+                            >
+                              {isAccountActionBusy ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : (
+                                <Text style={styles.deleteConfirmBtnText}>Sair da conta</Text>
+                              )}
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      ) : isConfirmingDelete ? (
+                        <View
+                          style={styles.deleteConfirmBox}
+                          testID="settings-delete-confirm-box"
+                        >
+                          <View style={styles.deleteConfirmHeader}>
+                            <AlertTriangle color="#FF4E45" size={16} />
+                            <Text style={styles.deleteConfirmTitle}>Excluir conta permanentemente?</Text>
+                          </View>
+                          <Text style={styles.deleteConfirmBody}>
+                            Sua conta e seu histórico de acesso serão apagados permanentemente dos
+                            nossos servidores. Suas músicas baixadas e playlists continuam salvas
+                            neste aparelho.
+                          </Text>
+                          <View style={styles.passkeyActions}>
+                            <TouchableOpacity
+                              style={styles.cancelBtn}
+                              onPress={() => {
+                                setIsConfirmingDelete(false);
+                                setAccountError(null);
+                              }}
+                              disabled={isAccountActionBusy}
+                              activeOpacity={0.75}
+                              accessibilityRole="button"
+                              accessibilityLabel="Cancelar exclusão da conta"
+                              testID="settings-delete-cancel-btn"
+                            >
+                              <Text style={styles.cancelBtnText}>Cancelar</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={styles.deleteConfirmBtn}
+                              onPress={() => void handleConfirmDeleteAccount()}
+                              disabled={isAccountActionBusy}
+                              activeOpacity={0.85}
+                              accessibilityRole="button"
+                              accessibilityLabel="Confirmar exclusão permanente da conta"
+                              testID="settings-delete-confirm-btn"
+                            >
+                              {isAccountActionBusy ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : (
+                                <Text style={styles.deleteConfirmBtnText}>Excluir conta</Text>
+                              )}
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      ) : (
+                        <View style={styles.accountActionsRow}>
+                          <TouchableOpacity
+                            style={styles.accountLogoutBtn}
+                            onPress={() => {
+                              setAccountError(null);
+                              setIsConfirmingLogout(true);
+                            }}
+                            disabled={isAccountActionBusy}
+                            activeOpacity={0.75}
+                            accessibilityRole="button"
+                            accessibilityLabel="Sair da conta"
+                            testID="settings-logout-btn"
+                          >
+                            <LogOut color="#D4D4D8" size={15} />
+                            <Text style={styles.accountLogoutText}>Sair da conta</Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={styles.accountDeleteBtn}
+                            onPress={() => {
+                              setAccountError(null);
+                              setIsConfirmingDelete(true);
+                            }}
+                            disabled={isAccountActionBusy}
+                            activeOpacity={0.75}
+                            accessibilityRole="button"
+                            accessibilityLabel="Excluir conta"
+                            testID="settings-delete-account-btn"
+                          >
+                            <Trash2 color="#FF4E45" size={15} />
+                            <Text style={styles.accountDeleteText}>Excluir conta</Text>
+                          </TouchableOpacity>
+                        </View>
+                      )}
+                    </View>
+                  </>
+                ) : null}
+
+                <Text
+                  style={[
+                    styles.sectionLabel,
+                    authState.status === 'authenticated' && styles.sectionLabelSpaced,
+                  ]}
+                >
+                  APARÊNCIA
+                </Text>
 
                 <View style={[styles.settingCard, styles.appearanceCard]}>
                   <Text style={styles.settingTitle}>Botões do player</Text>
@@ -776,6 +1073,166 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '600',
+  },
+  accountHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  accountAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#222226',
+  },
+  accountAvatarFallback: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#222226',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accountAvatarInitials: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  accountMeta: {
+    flex: 1,
+    minWidth: 0,
+  },
+  accountNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  accountName: {
+    color: theme.colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  accountEmail: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  planBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+  },
+  planBadgeBeta: {
+    backgroundColor: 'rgba(255, 193, 7, 0.14)',
+    borderColor: 'rgba(255, 193, 7, 0.42)',
+  },
+  planBadgePro: {
+    backgroundColor: 'rgba(255, 0, 0, 0.16)',
+    borderColor: 'rgba(255, 78, 69, 0.48)',
+  },
+  planBadgeText: {
+    color: theme.colors.textSecondary,
+    fontSize: 10,
+    fontWeight: '700',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  planBadgeTextBeta: {
+    color: '#FFD54F',
+  },
+  planBadgeTextPro: {
+    color: '#FF6B6B',
+  },
+  accountErrorText: {
+    color: theme.colors.danger,
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 10,
+  },
+  accountActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  accountLogoutBtn: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 10,
+    backgroundColor: '#222226',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+  },
+  accountLogoutText: {
+    color: '#E4E4E7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  accountDeleteBtn: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255, 78, 69, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 78, 69, 0.28)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+  },
+  accountDeleteText: {
+    color: '#FF4E45',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  deleteConfirmBox: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderColor: 'rgba(255, 78, 69, 0.25)',
+    gap: 10,
+  },
+  deleteConfirmHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  deleteConfirmTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  deleteConfirmBody: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  deleteConfirmBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    backgroundColor: '#D91B2C',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deleteConfirmBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
   },
 });
 

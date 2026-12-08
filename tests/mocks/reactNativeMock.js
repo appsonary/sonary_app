@@ -361,6 +361,11 @@ const Linking = {
       },
     };
   },
+  openedUrls: [],
+  openURL: async (url) => {
+    Linking.openedUrls.push(String(url));
+    return true;
+  },
   __setInitialUrl: (url) => {
     _initialUrl = url;
   },
@@ -372,6 +377,7 @@ const Linking = {
   __reset: () => {
     _initialUrl = null;
     _linkingListeners.clear();
+    Linking.openedUrls.length = 0;
   },
 };
 

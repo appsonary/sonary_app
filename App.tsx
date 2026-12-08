@@ -59,6 +59,7 @@ import { PlaylistDetailModal } from './components/PlaylistDetailModal';
 import { BrandHeader } from './components/BrandHeader';
 import { DevMenuModal } from './components/DevMenuModal';
 import { SettingsModal } from './components/SettingsModal';
+import { LoginScreen } from './components/LoginScreen';
 import { BackupModal } from './components/BackupModal';
 import { MediaProviderExtensionModal } from './components/MediaProviderExtensionModal';
 import { MediaProviderWebViewHost } from './components/MediaProviderWebViewHost';
@@ -295,6 +296,14 @@ import {
   hydratePlayerButtonStyle,
   PLAYER_BUTTON_STYLE_SETTING_KEY,
 } from './services/playerButtonStyle';
+import {
+  AUTH_CACHED_USER_KEY,
+  AUTH_LAST_CHECKIN_DATE_KEY,
+  hydrateAuthSession,
+  performDailyCheckinIfNeeded,
+  syncAuthenticatedProfile,
+  useAuthState,
+} from './services/auth';
 import {
   getNetworkSnapshot,
   isCurrentlyOffline,
@@ -658,6 +667,27 @@ export default function App() {
   const [isDevMenuVisible, setIsDevMenuVisible] = useState(false);
   const [isSettingsModalVisible, setIsSettingsModalVisible] = useState(false);
   const isDevMode = useDevMode();
+  const authState = useAuthState();
+  const prevAuthStatusRef = useRef(authState.status);
+
+  useEffect(() => {
+    const prev = prevAuthStatusRef.current;
+    prevAuthStatusRef.current = authState.status;
+    if (prev === 'authenticated' && authState.status === 'unauthenticated') {
+      batchUiUpdates(() => {
+        setIsSettingsModalVisible(false);
+        setIsDrawerVisible(false);
+        setIsNowPlayingVisible(false);
+        setIsDevMenuVisible(false);
+        setOptimisticTrack(null);
+        setRestoredSession(null);
+        setPlayerQueue([]);
+        setActiveQueueIndex(0);
+      });
+      // Encerra reprodução e remove a notificação de mídia do Android preservando biblioteca local
+      void resetPlayer().catch(() => {});
+    }
+  }, [authState.status]);
 
   useEffect(() => {
     if (!isDevMode && isDevMenuVisible) {
@@ -1315,6 +1345,8 @@ export default function App() {
       if (!offlineNow && snap.reconnected) {
         setIsOfflineBannerDismissed(false);
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
+        void syncAuthenticatedProfile();
+        void performDailyCheckinIfNeeded();
       }
 
       if (snap.status === 'weak' && snap.weakAlertId > lastWeakAlertRef.current) {
@@ -1721,6 +1753,8 @@ export default function App() {
       PLAYER_BUTTON_STYLE_SETTING_KEY,
       SEARCH_HISTORY_KEY,
       PLAYBACK_SESSION_KEY,
+      AUTH_CACHED_USER_KEY,
+      AUTH_LAST_CHECKIN_DATE_KEY,
     ];
 
     let installedSnapshot: InstalledAppVersion | null = null;
@@ -1878,6 +1912,11 @@ export default function App() {
         void warmUpMediaProvider();
       }
 
+      if (!isFastTestBoot && !isCurrentlyOffline()) {
+        void syncAuthenticatedProfile();
+        void performDailyCheckinIfNeeded();
+      }
+
       void hydrateDownloadQueue()
         .then((initialQueue) => {
           for (const item of initialQueue) {
@@ -1942,6 +1981,10 @@ export default function App() {
 
         // Hidratação rápida (0 ms I/O de disco, 0 ms SHA-256) a partir do batch único
         await Promise.all([
+          hydrateAuthSession({
+            rawCachedUser: settingsBatch[AUTH_CACHED_USER_KEY] ?? null,
+            rawLastCheckinDate: settingsBatch[AUTH_LAST_CHECKIN_DATE_KEY] ?? null,
+          }),
           hydrateArtworkLetterboxCache(settingsBatch[ARTWORK_LETTERBOX_CACHE_KEY] ?? null),
           hydrateExtensionMetadataFast(settingsBatch[EXTENSION_SETTINGS_KEY] ?? null),
           hydrateDevMode(settingsBatch[DEV_MODE_SETTING_KEY] ?? null),
@@ -1999,6 +2042,7 @@ export default function App() {
         }
       } catch {
         if (!isMounted) return;
+        await hydrateAuthSession().catch(() => {});
         batchUiUpdates(() => {
           setIsExtensionHydrated(true);
           setIsBootHydrated(true);
@@ -2011,6 +2055,10 @@ export default function App() {
       setGenjutsuAppActive(nextState === 'active');
       if (nextState === 'active') {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
+        if (!isFastTestBoot) {
+          void syncAuthenticatedProfile();
+          void performDailyCheckinIfNeeded();
+        }
       }
     });
 
@@ -4384,6 +4432,30 @@ export default function App() {
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
+  if (authState.status !== 'disabled') {
+    if (!authState.hydrated) {
+      return (
+        <GestureHandlerRootView style={styles.root}>
+          <SafeAreaView style={styles.container} testID="auth-hydrating-screen">
+            <StatusBar
+              barStyle="light-content"
+              backgroundColor="transparent"
+              translucent={true}
+            />
+          </SafeAreaView>
+        </GestureHandlerRootView>
+      );
+    }
+
+    if (authState.status !== 'authenticated') {
+      return (
+        <GestureHandlerRootView style={styles.root}>
+          <LoginScreen notice={authState.notice} />
+        </GestureHandlerRootView>
+      );
+    }
+  }
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaView
@@ -5206,6 +5278,7 @@ export default function App() {
           onOpenSettings={() => setIsSettingsModalVisible(true)}
           onOpenDevMenu={isDevMode ? () => setIsDevMenuVisible(true) : undefined}
           onOpenSupport={() => handleTabChange('support')}
+          onShowToast={showToast}
         />
 
         {/* Modal de Edição de Música Local do Dispositivo */}

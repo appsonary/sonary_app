@@ -107,23 +107,18 @@ test('SideDrawerMenu: hidden when closed, renders editorial layout, badges, and 
     const menuLabels = panel
       .findAll((n) => n.type === 'TouchableOpacity')
       .map((btn) => btn.props && btn.props.accessibilityLabel)
-      .filter(
-        (label) =>
-          label &&
-          label !== 'Atualizar' &&
-          label !== 'Atualizações do aplicativo' &&
-          label !== 'Voltar'
-      );
+      .filter((label) => label && label !== 'Voltar');
     assert.deepStrictEqual(
       menuLabels,
       [
         'Apoiar o Sonary',
         'Fila de downloads',
         'Estatísticas',
+        'Atualizações do aplicativo',
         'Configurações',
         'Modo Desenvolvedor',
       ],
-      'Apoiar o Sonary must be the first option followed by grouped items without Novidades or Histórico recente'
+      'Apoiar o Sonary must be first, followed by grouped items including Atualizações'
     );
     assert.ok(text.includes('Ajude a manter o projeto vivo'));
     assert.ok(
@@ -452,4 +447,129 @@ test('App integration: BrandHeader opens SideDrawerMenu with 3D perspective shel
   await actAsync(async () => {
     tree.unmount();
   });
+});
+
+test('SideDrawerMenu: Vercel-style account footer when authenticated, profile opens Settings, and logout confirmation handles Back + offline warning', async () => {
+  const { setAuthEnabledForTest } = require('../services/authApi');
+  const { getAuthState, resetAuthForTest } = require('../services/auth');
+  const { resetNetworkStatusForTest, startNetworkMonitor } = require('../services/networkStatus');
+  const netInfoMock = require('./mocks/netInfoMock');
+
+  setAuthEnabledForTest(true);
+  resetAuthForTest({
+    authenticated: true,
+    user: {
+      id: 'usr-drawer-1',
+      email: 'victor@gmail.com',
+      name: 'Victor Costa',
+      avatarUrl: 'https://example.com/victor.jpg',
+      plan: 'pro',
+      createdAt: '2026-12-05T18:00:00.000Z',
+    },
+    accessToken: 'at-drawer',
+    refreshToken: 'rt-drawer',
+  });
+
+  const calls = [];
+  const toasts = [];
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(SideDrawerMenu, {
+          visible: true,
+          installedVersion: { versionName: '1.0.27', versionCode: 29 },
+          onClose: () => calls.push('close'),
+          onOpenDownloadQueue: () => {},
+          onOpenStats: () => {},
+          onOpenUpdates: () => {},
+          onOpenSettings: () => calls.push('settings'),
+          onOpenSupport: () => {},
+          onShowToast: (msg, variant) => toasts.push({ msg, variant }),
+        })
+      );
+    });
+
+    const root = tree.root;
+    assert.ok(root.findByProps({ testID: 'drawer-account-footer' }));
+    assert.ok(root.findByProps({ testID: 'drawer-account-avatar' }));
+    const text = getAllText(root);
+    assert.ok(text.includes('Victor Costa'));
+    assert.ok(text.includes('victor@gmail.com'));
+    assert.ok(text.includes('Pro'));
+
+    // Tapping profile opens Settings
+    const profileBtn = root.findByProps({ testID: 'drawer-account-profile-btn' });
+    await actAsync(async () => {
+      profileBtn.props.onPress();
+    });
+    assert.deepStrictEqual(calls, ['close', 'settings']);
+    await actAsync(async () => {
+      tree.unmount();
+    });
+
+    // Re-open drawer to test logout confirmation + Back + offline warning
+    calls.length = 0;
+    resetNetworkStatusForTest();
+    netInfoMock.__resetState();
+    netInfoMock.__emitNetInfoState({
+      type: 'none',
+      isConnected: false,
+      isInternetReachable: false,
+    });
+    startNetworkMonitor();
+    await new Promise((r) => setTimeout(r, 5));
+
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(SideDrawerMenu, {
+          visible: true,
+          installedVersion: { versionName: '1.0.27', versionCode: 29 },
+          onClose: () => calls.push('close'),
+          onOpenDownloadQueue: () => {},
+          onOpenStats: () => {},
+          onOpenUpdates: () => {},
+          onOpenSettings: () => calls.push('settings'),
+          onOpenSupport: () => {},
+          onShowToast: (msg, variant) => toasts.push({ msg, variant }),
+        })
+      );
+    });
+
+    const logoutBtn = tree.root.findByProps({ testID: 'drawer-logout-btn' });
+    await actAsync(async () => {
+      logoutBtn.props.onPress();
+    });
+    assert.strictEqual(getAuthState().status, 'authenticated', 'Must not log out before confirmation');
+    const confirmBox = tree.root.findByProps({ testID: 'drawer-logout-confirm-box' });
+    assert.ok(getAllText(confirmBox).includes('sem internet'), 'Offline warning must appear');
+
+    // Hardware Back cancels confirmation first without closing the drawer
+    await actAsync(async () => {
+      assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
+    });
+    assert.strictEqual(calls.length, 0, 'Drawer must remain open when Back cancels logout confirmation');
+    assert.strictEqual(
+      tree.root.findAll((n) => n.props?.testID === 'drawer-logout-confirm-box').length,
+      0
+    );
+
+    // Tap logout again and confirm -> signs out cleanly
+    await actAsync(async () => {
+      tree.root.findByProps({ testID: 'drawer-logout-btn' }).props.onPress();
+    });
+    await actAsync(async () => {
+      await tree.root.findByProps({ testID: 'drawer-logout-confirm-btn' }).props.onPress();
+    });
+    assert.strictEqual(getAuthState().status, 'unauthenticated');
+    assert.ok(calls.includes('close'));
+    assert.ok(toasts.some((t) => t.msg.includes('saiu da sua conta')));
+  } finally {
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
+    setAuthEnabledForTest(null);
+  }
 });

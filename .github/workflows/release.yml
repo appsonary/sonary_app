@@ -109,6 +109,8 @@ jobs:
 
       - name: Build signed Release APK
         env:
+          EXPO_PUBLIC_AUTH_ENABLED: 'true'
+          EXPO_PUBLIC_API_URL: 'https://appsonary.com'
           SONARY_REQUIRE_RELEASE_SIGNING: '1'
           SONARY_UPLOAD_STORE_FILE: 'sonary-release.keystore'
           SONARY_UPLOAD_STORE_PASSWORD: ${{ secrets.SONARY_STORE_PASSWORD }}

@@ -33,6 +33,8 @@ const tpMock = require('./mocks/trackPlayerMock');
 const sqliteMock = require('./mocks/sqliteMock');
 const fileSystemMock = require('./mocks/fileSystemMock');
 const netInfoMock = require('./mocks/netInfoMock');
+const secureStoreMock = require('./mocks/secureStoreMock');
+const googleSignInMock = require('./mocks/googleSignInMock');
 
 const LucideProxy = new Proxy(
   {},
@@ -80,6 +82,12 @@ Module._load = function (request, parent, isMain) {
   }
   if (request === '@react-native-community/netinfo') {
     return netInfoMock;
+  }
+  if (request === 'expo-secure-store') {
+    return secureStoreMock;
+  }
+  if (request === '@react-native-google-signin/google-signin') {
+    return googleSignInMock;
   }
   if (request === 'lucide-react-native') {
     return LucideProxy;

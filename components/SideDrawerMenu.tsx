@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Animated,
   Easing,
   Image,
@@ -14,18 +15,21 @@ import {
   View,
 } from 'react-native';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowLeft,
-  ArrowRight,
   ArrowUpRight,
   BarChart2,
   Code2,
   HardDriveDownload,
   Heart,
+  LogOut,
   Plug,
   RefreshCw,
   Settings,
 } from 'lucide-react-native';
+import { signOutAccount, useAuthState, UserPlan } from '../services/auth';
+import { useIsOffline } from '../services/networkStatus';
 import type { ExtensionRuntimeStatus } from '../services/mediaExtensionManager';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import type {
@@ -35,6 +39,7 @@ import type {
 } from '../services/updater';
 import { getEaseOutCubic } from '../theme';
 import { useDevMode } from '../services/devMode';
+import type { ToastVariant } from './ToastBanner';
 
 const HEADER_LOGO = require('../assets/brand-logo-header.png');
 const ANDROID_STATUS_BAR_HEIGHT =
@@ -73,6 +78,22 @@ export interface SideDrawerMenuProps {
   onOpenSettings: () => void;
   onOpenDevMenu?: () => void;
   onOpenSupport: () => void;
+  onShowToast?: (message: string, variant?: ToastVariant) => void;
+}
+
+function getAccountInitials(name: string | null | undefined, email: string): string {
+  const source = (name || '').trim() || email.split('@')[0] || 'S';
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+function getDrawerPlanLabel(plan: UserPlan): string | null {
+  if (plan === 'pro') return 'Pro';
+  if (plan === 'beta') return 'Beta';
+  return null;
 }
 
 export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
@@ -94,6 +115,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   onOpenSettings,
   onOpenDevMenu,
   onOpenSupport,
+  onShowToast,
 }) => {
   const { width } = useWindowDimensions();
   const drawerWidth = width * DRAWER_WIDTH_RATIO;
@@ -104,7 +126,12 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   const progress = externalProgress ?? internalProgress;
 
   const [shouldRender, setShouldRender] = useState(visible);
+  const [isConfirmingLogout, setIsConfirmingLogout] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const runtimeDevMode = useDevMode();
+  const authState = useAuthState();
+  const isOffline = useIsOffline();
   const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
   const isClosingRef = useRef(false);
   const onCloseRef = useRef(onClose);
@@ -190,6 +217,14 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   }, [visible, progress, shouldRender]);
 
   useEffect(() => {
+    if (!visible) {
+      setIsConfirmingLogout(false);
+      setIsLoggingOut(false);
+      setLogoutError(null);
+    }
+  }, [visible]);
+
+  useEffect(() => {
     return () => {
       activeAnimRef.current?.stop();
     };
@@ -199,11 +234,33 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   useBackHandler(
     shouldRender,
     () => {
+      if (isLoggingOut) return true;
+      if (isConfirmingLogout) {
+        setIsConfirmingLogout(false);
+        setLogoutError(null);
+        return true;
+      }
       dismissDrawer();
       return true;
     },
     BACK_PRIORITY.INLINE_OVERLAY
   );
+
+  const handleConfirmLogout = useCallback(async () => {
+    if (isLoggingOut) return;
+    setLogoutError(null);
+    setIsLoggingOut(true);
+    try {
+      await signOutAccount();
+      setIsConfirmingLogout(false);
+      dismissDrawer();
+      onShowToast?.('Você saiu da sua conta.', 'info');
+    } catch {
+      setLogoutError('Não foi possível sair da conta agora. Tente novamente.');
+    } finally {
+      setIsLoggingOut(false);
+    }
+  }, [dismissDrawer, isLoggingOut, onShowToast]);
 
   const panResponder = useMemo(
     () =>
@@ -290,9 +347,19 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
     runtimeDevMode &&
     typeof onOpenDevMenu === 'function';
 
+  const updateSubtitle = isDownloadingUpdate
+    ? `Baixando${updateTargetVersion ? ` v${updateTargetVersion}` : ''}... ${updateProgressPct}%`
+    : isUpdateReady
+      ? `${updateTargetVersion ? `v${updateTargetVersion} pronta` : 'Atualização pronta'} para instalar`
+      : hasUpdate && availableUpdate
+        ? `Nova versão v${availableUpdate.versionName} disponível`
+        : undefined;
+
   const groupedItems: Array<{
     id: string;
     label: string;
+    accessibilityLabel?: string;
+    subtitle?: string;
     icon: React.ReactNode;
     onPress: () => void;
     rightAccessory?: React.ReactNode;
@@ -357,6 +424,29 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
           },
         ]
       : []),
+    {
+      id: 'updates',
+      label: 'Atualizações',
+      accessibilityLabel: 'Atualizações do aplicativo',
+      subtitle: updateSubtitle,
+      icon: <RefreshCw color={hasUpdate ? '#EF233C' : '#D4D4D8'} size={20} strokeWidth={1.6} />,
+      onPress: () => dismissDrawer(onOpenUpdates),
+      rightAccessory: hasUpdate ? (
+        <View style={styles.updatePillBadge} testID="drawer-updates-pill">
+          <Text style={styles.updateRightActionText}>
+            {isDownloadingUpdate
+              ? `${updateProgressPct}%`
+              : isUpdateReady
+                ? 'Instalar'
+                : 'Atualizar'}
+          </Text>
+        </View>
+      ) : (
+        <Text style={styles.emptyStatusText} testID="drawer-updates-status">
+          Atualizado
+        </Text>
+      ),
+    },
     {
       id: 'settings',
       label: 'Configurações',
@@ -448,17 +538,24 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
               {groupedItems.map((item) => (
                 <TouchableOpacity
                   key={item.id}
-                  style={styles.menuItem}
+                  style={[styles.menuItem, Boolean(item.subtitle) && styles.menuItemWithSubtitle]}
                   onPress={item.onPress}
                   activeOpacity={0.7}
                   accessibilityRole="button"
-                  accessibilityLabel={item.label}
+                  accessibilityLabel={item.accessibilityLabel || item.label}
                 >
                   <View style={styles.menuItemLeft}>
                     {item.icon}
-                    <Text style={styles.menuItemLabel} numberOfLines={1}>
-                      {item.label}
-                    </Text>
+                    <View style={styles.menuItemTextCol}>
+                      <Text style={styles.menuItemLabel} numberOfLines={1}>
+                        {item.label}
+                      </Text>
+                      {item.subtitle ? (
+                        <Text style={styles.menuItemSubtitle} numberOfLines={1}>
+                          {item.subtitle}
+                        </Text>
+                      ) : null}
+                    </View>
                   </View>
                   {item.rightAccessory ? (
                     <View style={styles.menuItemRight}>{item.rightAccessory}</View>
@@ -487,69 +584,146 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
             ) : null}
           </ScrollView>
 
-          {/* Rodapé minimalista com versão e status de atualização */}
+          {/* Rodapé: card de conta estilo Vercel quando autenticado, ou versão minimalista no modo open-source */}
           <View style={styles.footer} testID="drawer-footer-card">
-            <View style={styles.versionBlock}>
-              <View style={styles.versionTitleRow}>
-                <Text style={styles.versionBrand}>Sonary</Text>
-                <Text style={styles.versionText} testID="drawer-version-pill">
-                  {`v${versionName}`}
-                </Text>
-              </View>
-              <View style={styles.versionStatusRow}>
-                <View
-                  style={[
-                    styles.statusDot,
-                    hasUpdate && !isUpdateReady && styles.statusDotUpdate,
-                  ]}
-                />
-                <Text
-                  style={[
-                    styles.versionStatusText,
-                    hasUpdate && !isUpdateReady && styles.versionStatusTextUpdate,
-                  ]}
-                  numberOfLines={1}
-                >
-                  {isDownloadingUpdate
-                    ? `Baixando${updateTargetVersion ? ` v${updateTargetVersion}` : ''}... ${updateProgressPct}%`
-                    : isUpdateReady
-                      ? `${updateTargetVersion ? `v${updateTargetVersion} pronta` : 'Atualização pronta'} para instalar`
-                      : hasUpdate && availableUpdate
-                        ? `Nova versão v${availableUpdate.versionName} disponível`
-                        : 'Atualizado'}
-                </Text>
-              </View>
-            </View>
+            {authState.status === 'authenticated' ? (
+              isConfirmingLogout ? (
+                <View style={styles.logoutConfirmBox} testID="drawer-logout-confirm-box">
+                  <View style={styles.logoutConfirmHeader}>
+                    <AlertTriangle color={isOffline ? '#FFC107' : '#FF4E45'} size={15} />
+                    <Text style={styles.logoutConfirmTitle}>Sair da conta?</Text>
+                  </View>
+                  <Text style={styles.logoutConfirmBody}>
+                    {isOffline
+                      ? 'Você está sem internet. Se sair agora, precisará de conexão para entrar novamente. Suas músicas baixadas e playlists continuam salvas neste aparelho.'
+                      : 'Deseja sair da sua conta? Suas músicas baixadas e playlists continuam salvas neste aparelho.'}
+                  </Text>
+                  {logoutError ? (
+                    <Text style={styles.logoutErrorText} testID="drawer-logout-error">
+                      {logoutError}
+                    </Text>
+                  ) : null}
+                  <View style={styles.logoutConfirmActions}>
+                    <TouchableOpacity
+                      style={styles.logoutCancelBtn}
+                      onPress={() => {
+                        setIsConfirmingLogout(false);
+                        setLogoutError(null);
+                      }}
+                      disabled={isLoggingOut}
+                      activeOpacity={0.75}
+                      accessibilityRole="button"
+                      accessibilityLabel="Cancelar saída da conta"
+                      testID="drawer-logout-cancel-btn"
+                    >
+                      <Text style={styles.logoutCancelBtnText}>Cancelar</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.logoutConfirmBtn}
+                      onPress={() => void handleConfirmLogout()}
+                      disabled={isLoggingOut}
+                      activeOpacity={0.85}
+                      accessibilityRole="button"
+                      accessibilityLabel="Confirmar saída da conta"
+                      testID="drawer-logout-confirm-btn"
+                    >
+                      {isLoggingOut ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <Text style={styles.logoutConfirmBtnText}>Sair da conta</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.accountFooterRow} testID="drawer-account-footer">
+                  <TouchableOpacity
+                    style={styles.accountProfileTouch}
+                    onPress={() => dismissDrawer(onOpenSettings)}
+                    activeOpacity={0.75}
+                    accessibilityRole="button"
+                    accessibilityLabel="Gerenciar conta"
+                    testID="drawer-account-profile-btn"
+                  >
+                    {authState.user?.avatarUrl ? (
+                      <Image
+                        source={{ uri: authState.user.avatarUrl }}
+                        style={styles.accountAvatar}
+                        testID="drawer-account-avatar"
+                      />
+                    ) : (
+                      <View
+                        style={styles.accountAvatarFallback}
+                        testID="drawer-account-initials"
+                      >
+                        <Text style={styles.accountAvatarInitials}>
+                          {getAccountInitials(
+                            authState.user?.name,
+                            authState.user?.email || 'Sonary'
+                          )}
+                        </Text>
+                      </View>
+                    )}
 
-            {hasUpdate ? (
-              <TouchableOpacity
-                style={styles.updatePillButton}
-                onPress={() => dismissDrawer(onOpenUpdates)}
-                activeOpacity={0.8}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                accessibilityRole="button"
-                accessibilityLabel={isUpdateReady ? 'Instalar atualização' : 'Atualizar'}
-              >
-                <Text style={styles.updateRightActionText}>
-                  {isDownloadingUpdate
-                    ? `${updateProgressPct}%`
-                    : isUpdateReady
-                      ? 'Instalar'
-                      : 'Atualizar'}
-                </Text>
-                <ArrowRight color="#FFFFFF" size={14} strokeWidth={2} />
-              </TouchableOpacity>
+                    <View style={styles.accountInfoCol}>
+                      <View style={styles.accountNameRow}>
+                        <Text style={styles.accountName} numberOfLines={1}>
+                          {authState.user?.name ||
+                            authState.user?.email?.split('@')[0] ||
+                            'Conta conectada'}
+                        </Text>
+                        {authState.user && getDrawerPlanLabel(authState.user.plan) ? (
+                          <View
+                            style={[
+                              styles.accountPlanBadge,
+                              authState.user.plan === 'pro' && styles.accountPlanBadgePro,
+                              authState.user.plan === 'beta' && styles.accountPlanBadgeBeta,
+                            ]}
+                            testID="drawer-account-plan-badge"
+                          >
+                            <Text
+                              style={[
+                                styles.accountPlanText,
+                                authState.user.plan === 'pro' && styles.accountPlanTextPro,
+                                authState.user.plan === 'beta' && styles.accountPlanTextBeta,
+                              ]}
+                            >
+                              {getDrawerPlanLabel(authState.user.plan)}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <Text style={styles.accountEmail} numberOfLines={1}>
+                        {authState.user?.email || 'Sincronizará quando houver internet'}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.accountLogoutButton}
+                    onPress={() => {
+                      setLogoutError(null);
+                      setIsConfirmingLogout(true);
+                    }}
+                    activeOpacity={0.75}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Sair da conta"
+                    testID="drawer-logout-btn"
+                  >
+                    <LogOut color="#A1A1AA" size={18} strokeWidth={1.8} />
+                  </TouchableOpacity>
+                </View>
+              )
             ) : (
-              <TouchableOpacity
-                style={styles.footerRefreshButton}
-                onPress={() => dismissDrawer(onOpenUpdates)}
-                activeOpacity={0.75}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Atualizações do aplicativo"
-              >
-                <RefreshCw color="#8E8E93" size={19} strokeWidth={1.7} />
-              </TouchableOpacity>
+              <View style={styles.versionBlock}>
+                <View style={styles.versionTitleRow}>
+                  <Text style={styles.versionBrand}>Sonary</Text>
+                  <Text style={styles.versionText} testID="drawer-version-pill">
+                    {`v${versionName}`}
+                  </Text>
+                </View>
+              </View>
             )}
           </View>
         </View>
@@ -666,17 +840,24 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   menuItem: {
-    height: 50,
+    minHeight: 50,
     paddingHorizontal: 4,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  menuItemWithSubtitle: {
+    paddingVertical: 8,
   },
   menuItemLeft: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 16,
+  },
+  menuItemTextCol: {
+    flex: 1,
+    minWidth: 0,
   },
   menuItemRight: {
     flexDirection: 'row',
@@ -688,6 +869,11 @@ const styles = StyleSheet.create({
     fontWeight: '400',
     color: '#F4F4F5',
     letterSpacing: -0.15,
+  },
+  menuItemSubtitle: {
+    fontSize: 12,
+    color: '#8E8E93',
+    marginTop: 2,
   },
   countPill: {
     minWidth: 24,
@@ -779,48 +965,167 @@ const styles = StyleSheet.create({
     fontWeight: '400',
     color: '#71717A',
   },
-  versionStatusRow: {
+  updatePillBadge: {
+    backgroundColor: '#C81428',
+    borderRadius: 999,
+    height: 24,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  updateRightActionText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#FFFFFF',
+  },
+  accountFooterRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  accountProfileTouch: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  accountAvatar: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#222226',
+  },
+  accountAvatarFallback: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#1E1E22',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accountAvatarInitials: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  accountInfoCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  accountNameRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: '#2BA640',
-  },
-  statusDotUpdate: {
-    backgroundColor: '#EF233C',
-  },
-  versionStatusText: {
-    fontSize: 12.5,
-    fontWeight: '400',
-    color: '#8E8E93',
+  accountName: {
+    color: '#F4F4F5',
+    fontSize: 13.5,
+    fontWeight: '600',
     flexShrink: 1,
   },
-  versionStatusTextUpdate: {
-    color: '#D4D4D8',
+  accountEmail: {
+    color: '#8E8E93',
+    fontSize: 11.5,
+    marginTop: 1,
   },
-  updatePillButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#C81428',
-    borderRadius: 15,
-    height: 30,
-    paddingHorizontal: 12,
+  accountPlanBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
-  updateRightActionText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#FFFFFF',
+  accountPlanBadgeBeta: {
+    backgroundColor: 'rgba(255, 193, 7, 0.14)',
+    borderColor: 'rgba(255, 193, 7, 0.42)',
   },
-  footerRefreshButton: {
-    width: 32,
-    height: 32,
+  accountPlanBadgePro: {
+    backgroundColor: 'rgba(255, 0, 0, 0.16)',
+    borderColor: 'rgba(255, 78, 69, 0.48)',
+  },
+  accountPlanText: {
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: '#AAAAAA',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  accountPlanTextBeta: {
+    color: '#FFD54F',
+  },
+  accountPlanTextPro: {
+    color: '#FF6B6B',
+  },
+  accountLogoutButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#171719',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  logoutConfirmBox: {
+    flex: 1,
+    gap: 10,
+  },
+  logoutConfirmHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  logoutConfirmTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  logoutConfirmBody: {
+    color: '#A1A1AA',
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  logoutErrorText: {
+    color: '#FF4E45',
+    fontSize: 11.5,
+  },
+  logoutConfirmActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  logoutCancelBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#1E1E22',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoutCancelBtnText: {
+    color: '#E4E4E7',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  logoutConfirmBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#D91B2C',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoutConfirmBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
 });
 

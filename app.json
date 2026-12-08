@@ -64,6 +64,7 @@
       "./plugins/withAppUpdater",
       "./plugins/withLocalMediaLibrary",
       "./plugins/withStreamHeadCacheProxy",
+      "expo-secure-store",
       "expo-notifications",
       [
         "expo-image-picker",

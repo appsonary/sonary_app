@@ -7,6 +7,8 @@ const { resetFileSystem } = require('../mocks/fileSystemMock');
 const { BackHandler, Clipboard, Keyboard, Linking } = require('../mocks/reactNativeMock');
 const notificationsMock = require('../mocks/notificationsMock');
 const netInfoMock = require('../mocks/netInfoMock');
+const secureStoreMock = require('../mocks/secureStoreMock');
+const googleSignInMock = require('../mocks/googleSignInMock');
 const { invalidateDatabaseCaches } = require('../../services/database');
 const { clearStorageCache } = require('../../services/storage');
 const { resetBackHandlersForTest } = require('../../services/backNavigation');
@@ -18,6 +20,8 @@ const { resetQueueMirrorForTest } = require('../../services/player');
 const { resetPlaybackTimelineForTest } = require('../../services/playbackTimeline');
 const { resetExtensionManagerForTest } = require('../../services/mediaExtensionManager');
 const { resetDetectedLetterboxCacheForTest } = require('../../services/mediaProvider');
+const { resetAuthForTest } = require('../../services/auth');
+const { setAuthApiBaseUrlForTest, setAuthEnabledForTest } = require('../../services/authApi');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -183,6 +187,11 @@ function resetAllMocks() {
   resetPlaybackTimelineForTest();
   resetExtensionManagerForTest();
   resetDetectedLetterboxCacheForTest();
+  secureStoreMock.__reset();
+  googleSignInMock.__reset();
+  setAuthApiBaseUrlForTest(null);
+  setAuthEnabledForTest(null);
+  resetAuthForTest();
 }
 
 module.exports = {
