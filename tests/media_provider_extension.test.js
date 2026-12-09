@@ -9,7 +9,9 @@ const React = require('react');
 const renderer = require('react-test-renderer');
 const FileSystem = require('expo-file-system');
 const App = require('../App').default;
-const { initDatabase } = require('../services/database');
+const { initDatabase, getAppSetting } = require('../services/database');
+const netInfoMock = require('./mocks/netInfoMock');
+const { startNetworkMonitor } = require('../services/networkStatus');
 const { sha256Hex } = require('../services/sha256');
 const {
   hasRegisteredMediaProvider,
@@ -21,7 +23,11 @@ const {
   NoMediaProviderInstalledError,
 } = require('../services/mediaProvider');
 const {
+  DEFAULT_PROVIDER_SEEDED_KEY,
   DEV_PROVISIONAL_MANIFEST_URL,
+  ensureDefaultExtensionInstalledIfNeeded,
+  getDefaultProviderManifestUrl,
+  setDefaultProviderManifestUrlForTest,
   normalizeGitHubManifestUrl,
   validateExtensionManifest,
   isPrivateOrLocalHost,
@@ -930,4 +936,106 @@ test('Removing MediaProvider requires 2-step warning + typing "remover fonte" co
     0
   );
   assert.ok(modalTree.root.findByProps({ testID: 'extension-install-step' }));
+});
+
+test('Default provider bootstrap: no-op when env unset, auto-installs once on 1st online boot, respects uninstall and retries after offline', async () => {
+  const { manifest, bundle } = getTestExtensionFixture();
+  const manifestUrl = DEV_PROVISIONAL_MANIFEST_URL;
+  const bundleUrl = 'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/bundle.js';
+
+  // 1. Sem EXPO_PUBLIC_DEFAULT_PROVIDER_URL -> no-op sem chamadas de rede
+  assert.strictEqual(getDefaultProviderManifestUrl(), null);
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+
+  // 2. Com URL configurada, porém offline no boot -> não chama fetch nem grava flag seeded
+  setDefaultProviderManifestUrlForTest(manifestUrl);
+  netInfoMock.__emitNetInfoState({ isConnected: false, isInternetReachable: false, type: 'none' });
+  startNetworkMonitor();
+  await new Promise((r) => setTimeout(r, 15));
+
+  let fetchCalls = 0;
+  const okFetch = async (url) => {
+    fetchCalls += 1;
+    const s = String(url);
+    if (s === manifestUrl) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(manifest) };
+    }
+    if (s === bundleUrl) {
+      return { ok: true, status: 200, text: async () => bundle };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+  global.fetch = okFetch;
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(fetchCalls, 0, 'Offline não deve tentar baixar manifest/bundle');
+  assert.notStrictEqual(await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY), '1');
+
+  // 3. Volta online, mas servidor falha (503) -> não marca seeded e restaura estado limpo not_installed
+  netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'wifi' });
+  global.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+  assert.notStrictEqual(await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY), '1');
+
+  // 4. Online saudável: chamadas concorrentes compartilham lock single-flight e instalam 1x
+  global.fetch = okFetch;
+  fetchCalls = 0;
+  const [r1, r2] = await Promise.all([
+    ensureDefaultExtensionInstalledIfNeeded(),
+    ensureDefaultExtensionInstalledIfNeeded(),
+  ]);
+  assert.strictEqual(r1, true);
+  assert.strictEqual(r2, true);
+  assert.strictEqual(fetchCalls, 2, 'Deve baixar manifest + bundle uma única vez (single-flight)');
+  assert.strictEqual(getExtensionManagerSnapshot().installed?.manifest.id, manifest.id);
+  assert.strictEqual(getExtensionManagerSnapshot().bundleCode, bundle);
+  assert.strictEqual(await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY), '1');
+
+  // 5. Usuário desinstala manualmente -> próximo boot NÃO reinstala a fonte padrão
+  await uninstallExtension();
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+  assert.strictEqual(await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY), '1');
+  fetchCalls = 0;
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(fetchCalls, 0);
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+});
+
+test('Default provider bootstrap: rejects non-GitHub URL / tampered SHA-256 and release.yml wires secret', async () => {
+  const { manifest } = getTestExtensionFixture();
+  const manifestUrl = DEV_PROVISIONAL_MANIFEST_URL;
+  const bundleUrl = 'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/bundle.js';
+
+  // URL fora do GitHub é rejeitada silenciosamente sem instalar
+  setDefaultProviderManifestUrlForTest('https://evil.example.com/manifest.json');
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(getExtensionManagerSnapshot().installed, null);
+
+  // Bundle adulterado (SHA-256 inválido) é bloqueado sem gravar seeded
+  setDefaultProviderManifestUrlForTest(manifestUrl);
+  global.fetch = async (url) => {
+    const s = String(url);
+    if (s === manifestUrl) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(manifest) };
+    }
+    if (s === bundleUrl) {
+      return { ok: true, status: 200, text: async () => 'console.log("tampered");' };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+  assert.strictEqual(await ensureDefaultExtensionInstalledIfNeeded(), false);
+  assert.strictEqual(getExtensionManagerSnapshot().installed, null);
+  assert.strictEqual(getExtensionManagerSnapshot().status, 'not_installed');
+  assert.notStrictEqual(await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY), '1');
+
+  // Workflow oficial injeta o Secret no build de release
+  const releaseYml = fs.readFileSync(
+    path.join(PROJECT_ROOT, '.github', 'workflows', 'release.yml'),
+    'utf8'
+  );
+  assert.ok(
+    releaseYml.includes('EXPO_PUBLIC_DEFAULT_PROVIDER_URL: ${{ secrets.SONARY_DEFAULT_PROVIDER_URL }}'),
+    'release.yml deve injetar EXPO_PUBLIC_DEFAULT_PROVIDER_URL via Secret SONARY_DEFAULT_PROVIDER_URL'
+  );
 });

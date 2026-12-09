@@ -10,10 +10,11 @@ import {
   setInstalledExtensionLetterboxSubstrings,
   setMediaProviderBooting,
 } from './mediaProvider';
-import { reportNetworkSample } from './networkStatus';
+import { isCurrentlyOffline, reportNetworkSample } from './networkStatus';
 import { sha256Hex } from './sha256';
 
 export const EXTENSION_SETTINGS_KEY = 'media_provider_extension_v1';
+export const DEFAULT_PROVIDER_SEEDED_KEY = 'media_provider_default_seeded_v1';
 export const DEV_PROVISIONAL_MANIFEST_URL =
   'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/manifest.json';
 
@@ -122,6 +123,29 @@ let currentState: ExtensionManagerSnapshot = {
 };
 
 const listeners = new Set<ExtensionSnapshotListener>();
+let defaultProviderUrlOverrideForTest: string | null = null;
+let defaultProviderBootstrapPromise: Promise<boolean> | null = null;
+let defaultProviderBootstrapEpoch = 0;
+
+/**
+ * Lê a URL de fonte padrão injetada em tempo de build (`EXPO_PUBLIC_DEFAULT_PROVIDER_URL`).
+ * Vazia por padrão para manter builds locais/open-source 100% sem fonte embutida.
+ */
+export function getDefaultProviderManifestUrl(): string | null {
+  if (defaultProviderUrlOverrideForTest !== null) {
+    const trimmed = defaultProviderUrlOverrideForTest.trim();
+    return trimmed || null;
+  }
+  // Acesso direto sem `?.` é obrigatório para o babel-preset-expo inlinear EXPO_PUBLIC_* no bundle Hermes
+  const raw = process.env.EXPO_PUBLIC_DEFAULT_PROVIDER_URL;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
+export function setDefaultProviderManifestUrlForTest(url: string | null | undefined): void {
+  defaultProviderUrlOverrideForTest = typeof url === 'string' ? url : null;
+}
 
 function emitSnapshot(): void {
   const snap = getExtensionManagerSnapshot();
@@ -159,6 +183,9 @@ export function subscribeExtensionManager(
 }
 
 export function resetExtensionManagerForTest(): void {
+  defaultProviderBootstrapEpoch += 1;
+  defaultProviderBootstrapPromise = null;
+  defaultProviderUrlOverrideForTest = null;
   setInstalledExtensionLetterboxSubstrings(null);
   setMediaProviderBooting(false);
   currentState = {
@@ -575,6 +602,7 @@ export async function installReviewedExtension(
   };
 
   await setAppSetting(EXTENSION_SETTINGS_KEY, JSON.stringify(record));
+  await setAppSetting(DEFAULT_PROVIDER_SEEDED_KEY, '1').catch(() => {});
 
   resetMediaProvider();
   setInstalledExtensionLetterboxSubstrings(record.manifest.syncRules?.letterboxThumbSubstrings);
@@ -793,12 +821,15 @@ export async function checkForExtensionUpdate(): Promise<{
 }
 
 export async function uninstallExtension(): Promise<void> {
+  defaultProviderBootstrapEpoch += 1;
+  defaultProviderBootstrapPromise = null;
   resetMediaProvider();
   setInstalledExtensionLetterboxSubstrings(null);
   setMediaProviderBooting(false);
   await FileSystem.deleteAsync(BUNDLE_FILE_URI, { idempotent: true }).catch(() => {});
   await FileSystem.deleteAsync(BUNDLE_PART_URI, { idempotent: true }).catch(() => {});
   await setAppSetting(EXTENSION_SETTINGS_KEY, '');
+  await setAppSetting(DEFAULT_PROVIDER_SEEDED_KEY, '1').catch(() => {});
   currentState = {
     status: 'not_installed',
     installed: null,
@@ -807,6 +838,85 @@ export async function uninstallExtension(): Promise<void> {
     hydrated: true,
   };
   emitSnapshot();
+}
+
+/**
+ * Auto-instala a fonte padrão configurada em `EXPO_PUBLIC_DEFAULT_PROVIDER_URL` apenas no 1º boot
+ * limpo (quando nenhuma fonte foi instalada nem removida manualmente antes) com lock single-flight.
+ * Em falha transitória de rede/GitHub não marca `seeded`, permitindo retentativa ao reconectar.
+ */
+export async function ensureDefaultExtensionInstalledIfNeeded(
+  rawSeededOverride?: string | null
+): Promise<boolean> {
+  const defaultUrl = getDefaultProviderManifestUrl();
+  if (!defaultUrl || isCurrentlyOffline()) {
+    return false;
+  }
+  if (defaultProviderBootstrapPromise) {
+    return defaultProviderBootstrapPromise;
+  }
+
+  const startedEpoch = defaultProviderBootstrapEpoch;
+  const run = (async (): Promise<boolean> => {
+    try {
+      if (!currentState.hydrated) {
+        await hydrateExtensionMetadataFast();
+      }
+      if (
+        startedEpoch !== defaultProviderBootstrapEpoch ||
+        currentState.installed ||
+        currentState.status !== 'not_installed'
+      ) {
+        return false;
+      }
+
+      const rawSeeded =
+        rawSeededOverride !== undefined
+          ? rawSeededOverride
+          : await getAppSetting(DEFAULT_PROVIDER_SEEDED_KEY).catch(() => null);
+      if (rawSeeded === '1') {
+        return false;
+      }
+
+      setMediaProviderBooting(true);
+      currentState = {
+        ...currentState,
+        status: 'loading',
+        error: null,
+      };
+      emitSnapshot();
+
+      const review = await inspectExtensionFromUrl(defaultUrl);
+      if (startedEpoch !== defaultProviderBootstrapEpoch || currentState.installed) {
+        return false;
+      }
+
+      await installReviewedExtension(review);
+      return true;
+    } catch {
+      if (startedEpoch === defaultProviderBootstrapEpoch && !currentState.installed) {
+        setMediaProviderBooting(false);
+        currentState = {
+          status: 'not_installed',
+          installed: null,
+          bundleCode: null,
+          error: null,
+          hydrated: true,
+        };
+        emitSnapshot();
+      }
+      return false;
+    }
+  })();
+
+  defaultProviderBootstrapPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (defaultProviderBootstrapPromise === run) {
+      defaultProviderBootstrapPromise = null;
+    }
+  }
 }
 
 export function reportExtensionRuntimeReady(): void {

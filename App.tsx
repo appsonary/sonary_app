@@ -140,6 +140,8 @@ import {
   reconcileStreamMetadataAsync,
 } from './services/api';
 import {
+  DEFAULT_PROVIDER_SEEDED_KEY,
+  ensureDefaultExtensionInstalledIfNeeded,
   EXTENSION_SETTINGS_KEY,
   ExtensionRuntimeStatus,
   getExtensionManagerSnapshot,
@@ -1347,6 +1349,7 @@ export default function App() {
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
         void syncAuthenticatedProfile();
         void performDailyCheckinIfNeeded();
+        void ensureDefaultExtensionInstalledIfNeeded();
       }
 
       if (snap.status === 'weak' && snap.weakAlertId > lastWeakAlertRef.current) {
@@ -1746,6 +1749,7 @@ export default function App() {
     // =========================================================================
     const bootSettingsKeys = [
       EXTENSION_SETTINGS_KEY,
+      DEFAULT_PROVIDER_SEEDED_KEY,
       ARTWORK_LETTERBOX_CACHE_KEY,
       DISCOVERY_CACHE_KEY,
       ARTIST_AVATARS_CACHE_KEY,
@@ -1893,7 +1897,8 @@ export default function App() {
     const runTier1AndTier2 = (
       bootPlaylists: PlaylistSummary[],
       rawSessionJson: string | null,
-      hasDiscoverySeeds: boolean
+      hasDiscoverySeeds: boolean,
+      rawDefaultProviderSeeded?: string | null
     ) => {
       if (!isMounted) return;
 
@@ -1902,7 +1907,14 @@ export default function App() {
         console.error('Falha ao inicializar TrackPlayer nativo:', err);
       });
       void restoreSavedSession(rawSessionJson).catch(() => {});
-      void hydrateExtensionBundleAndVerify().catch(() => {});
+      void hydrateExtensionBundleAndVerify()
+        .then((snap) => {
+          if (isMounted && snap.status === 'not_installed') {
+            return ensureDefaultExtensionInstalledIfNeeded(rawDefaultProviderSeeded);
+          }
+          return false;
+        })
+        .catch(() => {});
 
       if (
         !isCurrentlyOffline() &&
@@ -2033,11 +2045,12 @@ export default function App() {
         });
 
         const rawSession = settingsBatch[PLAYBACK_SESSION_KEY] ?? null;
+        const rawDefaultProviderSeeded = settingsBatch[DEFAULT_PROVIDER_SEEDED_KEY] ?? null;
         if (isFastTestBoot) {
-          runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0);
+          runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0, rawDefaultProviderSeeded);
         } else {
           scheduleAfterNativeDispatch(() => {
-            runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0);
+            runTier1AndTier2(initialPlaylists, rawSession, seeds.length > 0, rawDefaultProviderSeeded);
           });
         }
       } catch {

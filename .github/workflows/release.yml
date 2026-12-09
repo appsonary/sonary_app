@@ -111,6 +111,7 @@ jobs:
         env:
           EXPO_PUBLIC_AUTH_ENABLED: 'true'
           EXPO_PUBLIC_API_URL: 'https://appsonary.com'
+          EXPO_PUBLIC_DEFAULT_PROVIDER_URL: ${{ secrets.SONARY_DEFAULT_PROVIDER_URL }}
           SONARY_REQUIRE_RELEASE_SIGNING: '1'
           SONARY_UPLOAD_STORE_FILE: 'sonary-release.keystore'
           SONARY_UPLOAD_STORE_PASSWORD: ${{ secrets.SONARY_STORE_PASSWORD }}
