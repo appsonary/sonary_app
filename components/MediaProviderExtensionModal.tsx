@@ -36,7 +36,6 @@ import {
 } from 'lucide-react-native';
 import {
   checkForExtensionUpdate,
-  DEV_PROVISIONAL_MANIFEST_URL,
   ExtensionManagerSnapshot,
   getExtensionManagerSnapshot,
   inspectExtensionFromUrl,
@@ -89,7 +88,6 @@ export interface MediaProviderExtensionModalProps {
   onClose: () => void;
   onInstalled?: () => void;
   onShowToast?: (message: string, variant?: 'success' | 'info' | 'warning' | 'error') => void;
-  showDevShortcut?: boolean;
 }
 
 export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalProps> = ({
@@ -97,10 +95,8 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
   onClose,
   onInstalled,
   onShowToast,
-  showDevShortcut,
 }) => {
   useBackModalLock(visible);
-  const canShowDevShortcut = typeof showDevShortcut === 'boolean' ? showDevShortcut : true;
 
   const {
     translateY,
@@ -694,22 +690,6 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                     <ClipboardPaste color="#E4E4E7" size={15} />
                     <Text style={styles.pasteBtnText}>Colar link</Text>
                   </TouchableOpacity>
-
-                  {canShowDevShortcut ? (
-                    <TouchableOpacity
-                      style={styles.devShortcutBtn}
-                      onPress={() => {
-                        setUrlInput(DEV_PROVISIONAL_MANIFEST_URL);
-                        setErrorMessage(null);
-                      }}
-                      activeOpacity={0.75}
-                      accessibilityRole="button"
-                      accessibilityLabel="Usar fonte oficial"
-                      testID="extension-dev-shortcut-btn"
-                    >
-                      <Text style={styles.devShortcutBtnText}>Usar fonte oficial</Text>
-                    </TouchableOpacity>
-                  ) : null}
                 </View>
 
                 <View style={styles.securityNote}>
@@ -1145,21 +1125,6 @@ const styles = StyleSheet.create({
     color: '#F4F4F5',
     fontSize: 12.5,
     fontWeight: '600',
-  },
-  devShortcutBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1A1A1F',
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    paddingHorizontal: 13,
-    paddingVertical: 8,
-  },
-  devShortcutBtnText: {
-    color: '#AAAAAA',
-    fontSize: 12.5,
-    fontWeight: '500',
   },
   errorBanner: {
     flexDirection: 'row',

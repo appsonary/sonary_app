@@ -494,72 +494,83 @@ test('Player: enableShuffle and disableShuffle mid-queue only shuffle upcoming t
   assert.strictEqual(restoredMidShuffle[4].id, expectedRemainingId);
 });
 
-test('Player: buildUnthrottledPlaybackUrl appends range=0-(len-1) only for eligible googlevideo URLs', () => {
+test('Player: buildUnthrottledPlaybackUrl appends range=0-(len-1) only for configured host patterns', () => {
+  const { setInstalledExtensionRangeParamHosts } = require('../services/mediaProvider');
+  setInstalledExtensionRangeParamHosts(['*.stream-cdn.example.com']);
+  try {
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl(
+        'https://edge1.stream-cdn.example.com/media?expire=123&fmt=140',
+        5000
+      ),
+      'https://edge1.stream-cdn.example.com/media?expire=123&fmt=140&range=0-4999'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://stream-cdn.example.com/media', 1024),
+      'https://stream-cdn.example.com/media?range=0-1023'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl(
+        'https://edge2.stream-cdn.example.com/media?id=xyz#section',
+        2048.9
+      ),
+      'https://edge2.stream-cdn.example.com/media?id=xyz&range=0-2047#section'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl(
+        'https://edge1.stream-cdn.example.com/media?id=xyz&range=0-100',
+        5000
+      ),
+      'https://edge1.stream-cdn.example.com/media?id=xyz&range=0-100'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl(
+        'https://edge1.stream-cdn.example.com/media?range=0-100',
+        5000
+      ),
+      'https://edge1.stream-cdn.example.com/media?range=0-100'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://cdn.example.com/audio.m4a?a=1', 5000),
+      'https://cdn.example.com/audio.m4a?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://evil-stream-cdn.example.com/media?a=1', 5000),
+      'https://evil-stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1'),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', 0),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', -50),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', Number.NaN),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', Number.POSITIVE_INFINITY),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(
+      buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', 0.5),
+      'https://edge1.stream-cdn.example.com/media?a=1'
+    );
+    assert.strictEqual(buildUnthrottledPlaybackUrl('', 5000), '');
+  } finally {
+    setInstalledExtensionRangeParamHosts(null);
+  }
+  // Sem hosts declarados, não altera nenhuma URL
   assert.strictEqual(
-    buildUnthrottledPlaybackUrl(
-      'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140',
-      5000
-    ),
-    'https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140&range=0-4999'
+    buildUnthrottledPlaybackUrl('https://edge1.stream-cdn.example.com/media?a=1', 5000),
+    'https://edge1.stream-cdn.example.com/media?a=1'
   );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://googlevideo.com/videoplayback', 1024),
-    'https://googlevideo.com/videoplayback?range=0-1023'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl(
-      'https://rr2---sn.googlevideo.com/videoplayback?id=xyz#section',
-      2048.9
-    ),
-    'https://rr2---sn.googlevideo.com/videoplayback?id=xyz&range=0-2047#section'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl(
-      'https://rr1---sn.googlevideo.com/videoplayback?id=xyz&range=0-100',
-      5000
-    ),
-    'https://rr1---sn.googlevideo.com/videoplayback?id=xyz&range=0-100'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl(
-      'https://rr1---sn.googlevideo.com/videoplayback?range=0-100',
-      5000
-    ),
-    'https://rr1---sn.googlevideo.com/videoplayback?range=0-100'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://cdn.example.com/audio.m4a?a=1', 5000),
-    'https://cdn.example.com/audio.m4a?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://evil-googlevideo.com/videoplayback?a=1', 5000),
-    'https://evil-googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1'),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', 0),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', -50),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', Number.NaN),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', Number.POSITIVE_INFINITY),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(
-    buildUnthrottledPlaybackUrl('https://rr1---sn.googlevideo.com/videoplayback?a=1', 0.5),
-    'https://rr1---sn.googlevideo.com/videoplayback?a=1'
-  );
-  assert.strictEqual(buildUnthrottledPlaybackUrl('', 5000), '');
 });
 
 test('Player: playTrack uses setQueue without calling reset', async () => {

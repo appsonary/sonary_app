@@ -359,7 +359,7 @@ test('Fluxo HIT no App.tsx: inicia TrackPlayer imediatamente via 127.0.0.1 antes
     artist: 'Fast Artist',
     duration: 210,
     formattedDuration: '3:30',
-    thumbnailUrl: 'https://i.ytimg.com/vi/hit_track_01/hqdefault.jpg',
+    thumbnailUrl: 'https://img.example.com/media/hit_track_01/thumb_4x3.jpg',
   };
 
   api.searchTracksPage = async () => ({
@@ -381,7 +381,7 @@ test('Fluxo HIT no App.tsx: inicia TrackPlayer imediatamente via 127.0.0.1 antes
       artist: track.artist,
       duration: 210,
       thumbnailUrl: track.thumbnailUrl,
-      streamUrl: 'https://rr2---sn.googlevideo.com/videoplayback?fresh=1',
+      streamUrl: 'https://edge2.stream-cdn.example.com/media?fresh=1',
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -437,7 +437,7 @@ test('Fluxo HIT no App.tsx: inicia TrackPlayer imediatamente via 127.0.0.1 antes
   assert.strictEqual(nativeMock.calls.provideTailStream[0].videoId, 'hit_track_01');
   assert.strictEqual(
     nativeMock.calls.provideTailStream[0].streamUrl,
-    'https://rr2---sn.googlevideo.com/videoplayback?fresh=1'
+    'https://edge2.stream-cdn.example.com/media?fresh=1'
   );
   assert.strictEqual(nativeMock.calls.provideTailStream[0].contentLength, 3_456_789);
 
@@ -460,7 +460,7 @@ test('Invariante Offline: faixa presente no head_cache continua bloqueada quando
     artist: 'Offline Guard Artist',
     duration: 195,
     formattedDuration: '3:15',
-    thumbnailUrl: 'https://i.ytimg.com/vi/offline_cached_head_01/hqdefault.jpg',
+    thumbnailUrl: 'https://img.example.com/media/offline_cached_head_01/thumb_4x3.jpg',
   };
 
   api.searchTracksPage = async () => ({
@@ -681,7 +681,7 @@ test('Troca de rede Wi-Fi <-> 4G e reconexão invalidam streamCache + tailCache,
   assert.strictEqual(streamCacheInvalidations, 0);
   assert.strictEqual(nativeMock.calls.invalidateTailCache, 0);
 
-  // Troca real Wi-Fi -> 4G (muda IP público do cliente no googlevideo.com)
+  // Troca real Wi-Fi -> 4G (muda IP público do cliente no CDN de mídia)
   netInfoMock.__emitNetInfoState({ type: 'cellular', isConnected: true, isInternetReachable: true });
   await sleep(20);
   assert.strictEqual(streamCacheInvalidations, 1, 'Troca Wi-Fi -> 4G deve invalidar streamCache');
@@ -702,7 +702,7 @@ test('Troca de rede Wi-Fi <-> 4G e reconexão invalidam streamCache + tailCache,
     artist: 'Artist',
     duration: 180,
     thumbnailUrl: '',
-    streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?ip=4g',
+    streamUrl: 'https://edge1.stream-cdn.example.com/media?ip=4g',
     mimeType: 'audio/mp4',
     format: 'm4a',
     bitrate: 128000,
@@ -787,7 +787,7 @@ test('Fluxo HIT no App.tsx reconcilia metadados da faixa em segundo plano quando
         artist: 'Artista Desconhecido',
         duration: 248,
         formattedDuration: '4:08',
-        thumbnailUrl: 'https://i.ytimg.com/vi/heal_hit_01/hqdefault.jpg',
+        thumbnailUrl: 'https://img.example.com/media/heal_hit_01/thumb_4x3.jpg',
       },
     ],
     artists: [],
@@ -803,11 +803,11 @@ test('Fluxo HIT no App.tsx reconcilia metadados da faixa em segundo plano quando
       videoId: id,
       title: 'Get Lucky',
       artist: 'Daft Punk',
-      rawAuthor: 'Daft Punk - Topic',
+      rawAuthor: 'Daft Punk - Auto',
       isOfficialArtTrack: true,
       duration: 248,
-      thumbnailUrl: 'https://i.ytimg.com/vi/heal_hit_01/hqdefault.jpg',
-      streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?daftpunk=1',
+      thumbnailUrl: 'https://img.example.com/media/heal_hit_01/thumb_4x3.jpg',
+      streamUrl: 'https://edge1.stream-cdn.example.com/media?daftpunk=1',
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -865,7 +865,7 @@ test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite a
         artist: 'Paramore',
         duration: 215,
         formattedDuration: '3:35',
-        thumbnailUrl: 'https://i.ytimg.com/vi/fast_hit_01/hqdefault.jpg',
+        thumbnailUrl: 'https://img.example.com/media/fast_hit_01/thumb_4x3.jpg',
       },
       {
         id: 'slow_miss_02',
@@ -873,7 +873,7 @@ test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite a
         artist: 'Linkin Park',
         duration: 180,
         formattedDuration: '3:00',
-        thumbnailUrl: 'https://i.ytimg.com/vi/slow_miss_02/hqdefault.jpg',
+        thumbnailUrl: 'https://img.example.com/media/slow_miss_02/thumb_4x3.jpg',
       },
     ],
     artists: [],
@@ -888,8 +888,8 @@ test('UI otimista instantânea + fast-path Genjutsu HIT pula FileSystem/SQLite a
         title: 'Instant Hit Song',
         artist: 'Paramore',
         duration: 215,
-        thumbnailUrl: 'https://i.ytimg.com/vi/fast_hit_01/hqdefault.jpg',
-        streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?fast=1',
+        thumbnailUrl: 'https://img.example.com/media/fast_hit_01/thumb_4x3.jpg',
+        streamUrl: 'https://edge1.stream-cdn.example.com/media?fast=1',
         mimeType: 'audio/mp4',
         format: 'm4a',
         bitrate: 128000,
@@ -990,7 +990,7 @@ test('Playlist (faixa não baixada, localUri=null): HIT usa fast-path e nada apa
       artist: 'Travis Scott',
       duration: 200,
       thumbnailUrl: '',
-      streamUrl: `https://rr1---sn.googlevideo.com/videoplayback?id=${id}`,
+      streamUrl: `https://edge1.stream-cdn.example.com/media?id=${id}`,
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -1247,14 +1247,14 @@ test('Fluxo MISS no App.tsx: aplica range=0-(len-1) no TrackPlayer mas mantém U
   NativeModules.SonaryStreamProxy = nativeMock;
   setPrewarmBudgetForTest(0); // Garante MISS real (impede pre-warmer de aquecer antes do toque)
 
-  const cleanStreamUrl = 'https://rr3---sn.googlevideo.com/videoplayback?expire=999&itag=140';
+  const cleanStreamUrl = 'https://edge3.stream-cdn.example.com/media?expire=999&fmt=140';
   const track = {
     id: 'miss_range_01',
     title: 'Unthrottled Miss Song',
     artist: 'Range Artist',
     duration: 210,
     formattedDuration: '3:30',
-    thumbnailUrl: 'https://i.ytimg.com/vi/miss_range_01/hqdefault.jpg',
+    thumbnailUrl: 'https://img.example.com/media/miss_range_01/thumb_4x3.jpg',
   };
 
   api.searchTracksPage = async () => ({
@@ -1287,6 +1287,8 @@ test('Fluxo MISS no App.tsx: aplica range=0-(len-1) no TrackPlayer mas mantém U
   });
 
   const input = findInputByPlaceholder(tree.root, 'Buscar');
+  const { setInstalledExtensionRangeParamHosts } = require('../services/mediaProvider');
+  setInstalledExtensionRangeParamHosts(['*.stream-cdn.example.com']);
   await actAsync(async () => {
     input.props.onChangeText('unthrottled');
   });
@@ -1336,7 +1338,7 @@ test('Paralelização no MISS: getAudioStream dispara antes de FileSystem.getInf
     artist: 'Parallel Artist',
     duration: 200,
     formattedDuration: '3:20',
-    thumbnailUrl: 'https://i.ytimg.com/vi/parallel_miss_01/hqdefault.jpg',
+    thumbnailUrl: 'https://img.example.com/media/parallel_miss_01/thumb_4x3.jpg',
   };
 
   api.searchTracksPage = async () => ({
@@ -1354,7 +1356,7 @@ test('Paralelização no MISS: getAudioStream dispara antes de FileSystem.getInf
       artist: track.artist,
       duration: 200,
       thumbnailUrl: track.thumbnailUrl,
-      streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?parallel=1',
+      streamUrl: 'https://edge1.stream-cdn.example.com/media?parallel=1',
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -1638,7 +1640,7 @@ test('Spinner visual com debounce de 250ms: não pisca em troca rápida, aparece
         artist: 'Temper city',
         duration: 184,
         formattedDuration: '3:04',
-        thumbnailUrl: 'https://i.ytimg.com/vi/spin_track_01/hqdefault.jpg',
+        thumbnailUrl: 'https://img.example.com/media/spin_track_01/thumb_4x3.jpg',
       },
     ],
     artists: [],
@@ -1655,8 +1657,8 @@ test('Spinner visual com debounce de 250ms: não pisca em troca rápida, aparece
       title: 'Self aware',
       artist: 'Temper city',
       duration: 184,
-      thumbnailUrl: 'https://i.ytimg.com/vi/spin_track_01/hqdefault.jpg',
-      streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?id=spin1',
+      thumbnailUrl: 'https://img.example.com/media/spin_track_01/thumb_4x3.jpg',
+      streamUrl: 'https://edge1.stream-cdn.example.com/media?id=spin1',
       mimeType: 'audio/mp4',
       format: 'm4a',
       bitrate: 128000,
@@ -1726,7 +1728,7 @@ test('Toast informativo de TTFA (ms): só aparece quando Modo Desenvolvedor est�
         artist: 'Telemetry Artist',
         duration: 190,
         formattedDuration: '3:10',
-        thumbnailUrl: 'https://i.ytimg.com/vi/dev_toast_hit_01/hqdefault.jpg',
+        thumbnailUrl: 'https://img.example.com/media/dev_toast_hit_01/thumb_4x3.jpg',
       },
     ],
     artists: [],
@@ -1738,8 +1740,8 @@ test('Toast informativo de TTFA (ms): só aparece quando Modo Desenvolvedor est�
     title: 'Dev Telemetry Track',
     artist: 'Telemetry Artist',
     duration: 190,
-    thumbnailUrl: 'https://i.ytimg.com/vi/dev_toast_hit_01/hqdefault.jpg',
-    streamUrl: 'https://rr1---sn.googlevideo.com/videoplayback?id=devtoast1',
+    thumbnailUrl: 'https://img.example.com/media/dev_toast_hit_01/thumb_4x3.jpg',
+    streamUrl: 'https://edge1.stream-cdn.example.com/media?id=devtoast1',
     mimeType: 'audio/mp4',
     format: 'm4a',
     bitrate: 128000,

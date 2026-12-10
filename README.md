@@ -44,7 +44,7 @@ Desenvolvedores podem criar provedores pr√≥prios (ex.: servidores pessoais, cat√
   "sha256": "<hash-sha256-hex-64-chars-do-bundle-js>",
   "allowedHosts": ["api.exemplo.com"],
   "syncRules": {
-    "letterboxThumbSubstrings": ["hqdefault.jpg"]
+    "letterboxThumbSubstrings": ["thumb_4x3.jpg"]
   }
 }
 ```

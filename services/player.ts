@@ -6,6 +6,7 @@ import TrackPlayer, {
   State,
   Track,
 } from 'react-native-track-player';
+import { getInstalledExtensionRangeParamHosts } from './mediaProvider';
 
 export { RepeatMode, Track };
 
@@ -159,16 +160,30 @@ export const PLAYER_SETUP_OPTIONS = {
   maxCacheSize: 51200,
 } as const;
 
-const GOOGLEVIDEO_HOST_REGEX = /^https?:\/\/(?:[^/?#]+\.)?googlevideo\.com(?:[:/?#]|$)/i;
 const RANGE_PARAM_REGEX = /[?&]range=/i;
 
+function matchesHostPattern(hostname: string, pattern: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  const norm = pattern.trim().toLowerCase();
+  if (!host || !norm) return false;
+  if (norm.startsWith('*.')) {
+    const suffix = norm.slice(2);
+    return (
+      suffix.includes('.') &&
+      (host === suffix || (host.endsWith(`.${suffix}`) && host.length > suffix.length + 1))
+    );
+  }
+  return host === norm;
+}
+
 /**
- * Anexa `range=0-(contentLength-1)` em URLs diretas do googlevideo.com para evitar
- * throttling inicial no ExoPlayer sem alterar URLs já particionadas ou de outros domínios.
+ * Anexa `range=0-(contentLength-1)` em URLs HTTP cujos hosts estejam declarados em
+ * `manifest.syncRules.rangeParamHosts` (ou `hostPatterns`), sem alterar URLs já particionadas.
  */
 export function buildUnthrottledPlaybackUrl(
   streamUrl: string,
-  contentLength?: number
+  contentLength?: number,
+  hostPatterns?: readonly string[]
 ): string {
   if (!streamUrl || !contentLength || !Number.isFinite(contentLength) || contentLength <= 0) {
     return streamUrl;
@@ -177,7 +192,20 @@ export function buildUnthrottledPlaybackUrl(
   if (endByte < 0) {
     return streamUrl;
   }
-  if (!GOOGLEVIDEO_HOST_REGEX.test(streamUrl)) {
+  const patterns = hostPatterns ?? getInstalledExtensionRangeParamHosts();
+  if (!patterns || patterns.length === 0) {
+    return streamUrl;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(streamUrl);
+  } catch {
+    return streamUrl;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return streamUrl;
+  }
+  if (!patterns.some((p) => matchesHostPattern(parsed.hostname, p))) {
     return streamUrl;
   }
   const hashIdx = streamUrl.indexOf('#');

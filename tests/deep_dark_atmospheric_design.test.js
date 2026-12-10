@@ -40,7 +40,7 @@ test('Theme Tokens: Deep Dark Mode & Atmospheric Palette are strictly defined', 
   assert.strictEqual(theme.radii.chip, 8);
   assert.strictEqual(theme.radii.dialog, 12);
   assert.strictEqual(theme.radii.circular, 9999);
-  // 5. Emil Kowalski Micro-interactions & Standardized Motion Durations
+  // 5. Micro-interactions & Standardized Motion Durations
   assert.strictEqual(theme.transitions.pressScale, 0.97);
   assert.strictEqual(theme.transitions.screenOutMs, 30);
   assert.strictEqual(theme.transitions.screenInMs, 65);

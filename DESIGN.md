@@ -204,7 +204,7 @@ This document formalizes the visual language and layout architecture for the `so
 ### 3.7 Full Screen Now Playing Drawer (100vh) & 3-Tab System
 - Immersive dark canvas in `#030303` with dynamic ambient glow matching the active track.
 - Header: Minimize chevron (`ChevronDown`, `28px`), `"TOCANDO AGORA"` uppercase subtitle in `#AAAAAA`, track/album title in `#FFFFFF`, and queue toggle button.
-- Hero Artwork: Centered `340x340px` square with `border-radius: 8px`, deep shadow, and Apple-style physical spring scale animation (1.0 playing, 0.95 paused).
+- Hero Artwork: Centered `340x340px` square with `border-radius: 8px`, deep shadow, and fluid physical spring scale animation (1.0 playing, 0.95 paused).
 - Scrubber: Sleek `4px` track with `#FFFFFF` fill knob (`14px`), elapsed and remaining time in `#AAAAAA`.
 - Primary Controls:
   - Relative Seek: `-15s` (`RotateCcw`) and `+15s` (`RotateCw`) in `#AAAAAA`.
@@ -248,7 +248,7 @@ This document formalizes the visual language and layout architecture for the `so
 - Maintain accessible 44x44px minimum touch targets on all interactive controls.
 
 ### Don't
-- Do not use bright green `#1DB954` anywhere in the interface.
+- Do not use bright neon green accents anywhere in the interface.
 - Do not use mid-gray backgrounds like `#121212` or `#1A1A1A` when `#030303` / `#0f0f0f` / `#212121` are specified.
 - Do not use high-opacity white text for secondary metadata; keep it at `#AAAAAA`.
 - Do not break existing `testID`, `id`, `aria-label`, or component prop contracts.

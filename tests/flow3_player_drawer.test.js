@@ -1237,7 +1237,7 @@ test('App UI: Adding recommended track to queue inside open NowPlayingModal disp
   }
 });
 
-test('YT Music Morph: Continuous interpolations across p = 0, 0.35, 0.50, 0.65, 0.85, 1.0', async () => {
+test('Player Morph: Continuous interpolations across p = 0, 0.35, 0.50, 0.65, 0.85, 1.0', async () => {
   const collapseDistance = 684;
   const navBarHeight = 66;
   const sampleTrack = {
@@ -1384,7 +1384,7 @@ test('YT Music Morph: Continuous interpolations across p = 0, 0.35, 0.50, 0.65, 
   assert.ok(Math.abs(getTx(morphArtwork.props.style, 'scale') - targetScale) < 0.001);
 });
 
-test('YT Music Morph: Single-player handoff, NavigationTabBar proportional slide, mini drag-up expand, track switch, and desktop layout intact', async () => {
+test('Player Morph: Single-player handoff, NavigationTabBar proportional slide, mini drag-up expand, track switch, and desktop layout intact', async () => {
   const rn = require('react-native');
   let tree;
   await actAsync(async () => {
@@ -1564,7 +1564,7 @@ test('YT Music Morph: Single-player handoff, NavigationTabBar proportional slide
   }
 });
 
-test('YT Music Morph: Snap-back below threshold and 10x rapid-tap async interruptibility', async () => {
+test('Player Morph: Snap-back below threshold and 10x rapid-tap async interruptibility', async () => {
   const { Animated } = require('react-native');
   const { State: GestureState } = require('react-native-gesture-handler');
 
@@ -1716,7 +1716,7 @@ test('YT Music Morph: Snap-back below threshold and 10x rapid-tap async interrup
   }
 });
 
-test('YT Music Morph: BEGAN->FAILED tap during enter/close does not freeze, and stale close callback does not clobber across epochs', async () => {
+test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and stale close callback does not clobber across epochs', async () => {
   const { Animated } = require('react-native');
   const { State: GestureState } = require('react-native-gesture-handler');
 

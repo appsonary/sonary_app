@@ -24,7 +24,6 @@ const {
 } = require('../services/mediaProvider');
 const {
   DEFAULT_PROVIDER_SEEDED_KEY,
-  DEV_PROVISIONAL_MANIFEST_URL,
   ensureDefaultExtensionInstalledIfNeeded,
   getDefaultProviderManifestUrl,
   setDefaultProviderManifestUrlForTest,
@@ -57,7 +56,11 @@ const {
   getAllText,
   resetAllMocks,
 } = require('./helpers/testUtils');
-const { getTestExtensionFixture } = require('./helpers/extensionFixture');
+const {
+  getTestExtensionFixture,
+  TEST_EXTENSION_MANIFEST_URL,
+  TEST_EXTENSION_BUNDLE_URL,
+} = require('./helpers/extensionFixture');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
@@ -99,7 +102,7 @@ test('Decoupling invariant: providerBootstrap.ts does not import media-provider 
   resetMediaProvider();
   try {
     assert.strictEqual(hasRegisteredMediaProvider(), false);
-    assert.strictEqual(extractDirectMediaIdSafe('https://youtu.be/dQw4w9WgXcQ'), null);
+    assert.strictEqual(extractDirectMediaIdSafe('https://short.example.com/abcDEF12345'), null);
     assert.throws(() => getMediaProvider(), (err) => err instanceof NoMediaProviderInstalledError);
   } finally {
     if (prevProvider) registerMediaProvider(prevProvider);
@@ -108,16 +111,16 @@ test('Decoupling invariant: providerBootstrap.ts does not import media-provider 
 
 test('GitHub URL normalization & origin security rejects non-GitHub and HTTP URLs', () => {
   assert.strictEqual(
-    normalizeGitHubManifestUrl(DEV_PROVISIONAL_MANIFEST_URL),
-    DEV_PROVISIONAL_MANIFEST_URL
+    normalizeGitHubManifestUrl(TEST_EXTENSION_MANIFEST_URL),
+    TEST_EXTENSION_MANIFEST_URL
   );
   assert.strictEqual(
-    normalizeGitHubManifestUrl('https://github.com/appsonary/media_provider/blob/main/dist/manifest.json'),
-    'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/manifest.json'
+    normalizeGitHubManifestUrl('https://github.com/example-org/example-provider/blob/main/dist/manifest.json'),
+    'https://raw.githubusercontent.com/example-org/example-provider/main/dist/manifest.json'
   );
   assert.strictEqual(
-    normalizeGitHubManifestUrl('https://github.com/appsonary/media_provider'),
-    'https://github.com/appsonary/media_provider/releases/latest/download/manifest.json'
+    normalizeGitHubManifestUrl('https://github.com/example-org/example-provider'),
+    'https://github.com/example-org/example-provider/releases/latest/download/manifest.json'
   );
 
   assert.throws(() => normalizeGitHubManifestUrl('http://github.com/appsonary/sonary_app'), /HTTPS/i);
@@ -131,11 +134,11 @@ test('Firewall anti-SSRF & allowedHosts blocks Genjutsu 127.0.0.1, LAN IPs and u
   assert.strictEqual(isPrivateOrLocalHost('10.0.0.5'), true);
   assert.strictEqual(isPrivateOrLocalHost('169.254.169.254'), true);
   assert.strictEqual(isPrivateOrLocalHost('[::1]'), true);
-  assert.strictEqual(isPrivateOrLocalHost('music.youtube.com'), false);
+  assert.strictEqual(isPrivateOrLocalHost('media.example.com'), false);
 
-  const allowed = ['music.youtube.com', '*.googlevideo.com'];
-  assert.strictEqual(isHostAllowedByAllowlist('music.youtube.com', allowed), true);
-  assert.strictEqual(isHostAllowedByAllowlist('rr1---sn-test.googlevideo.com', allowed), true);
+  const allowed = ['media.example.com', '*.stream-cdn.example.com'];
+  assert.strictEqual(isHostAllowedByAllowlist('media.example.com', allowed), true);
+  assert.strictEqual(isHostAllowedByAllowlist('edge1.stream-cdn.example.com', allowed), true);
   assert.strictEqual(isHostAllowedByAllowlist('evil.com', allowed), false);
   assert.strictEqual(isHostAllowedByAllowlist('127.0.0.1', allowed), false);
 
@@ -165,8 +168,8 @@ test('Firewall anti-SSRF & allowedHosts blocks Genjutsu 127.0.0.1, LAN IPs and u
     };
   };
 
-  const res = await executeExtensionFetch('https://music.youtube.com/youtubei/v1/search', {}, 5000, allowed);
-  assert.strictEqual(fetchedUrl, 'https://music.youtube.com/youtubei/v1/search');
+  const res = await executeExtensionFetch('https://media.example.com/api/v1/search', {}, 5000, allowed);
+  assert.strictEqual(fetchedUrl, 'https://media.example.com/api/v1/search');
   assert.strictEqual(res.ok, true);
   assert.strictEqual(res.bodyText, '{"ok":true}');
 });
@@ -184,9 +187,9 @@ test('2-step install verifies SHA-256, persists atomically, detects on-disk tamp
     return { ok: false, status: 404, text: async () => '' };
   };
 
-  const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+  const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
   assert.strictEqual(review.manifest.id, realManifest.id);
-  assert.ok(review.manifest.allowedHosts.includes('music.youtube.com'));
+  assert.ok(review.manifest.allowedHosts.includes('media.example.com'));
 
   // Hash divergente deve abortar instalação
   const badReview = {
@@ -222,7 +225,7 @@ test('2-step install verifies SHA-256, persists atomically, detects on-disk tamp
   assert.strictEqual(getExtensionManagerSnapshot().installed, null);
 });
 
-test('E2E Sandbox VM: real media-provider/dist/bundle.js boots inside CSP HTML and handles RPC + host.fetch', async () => {
+test('E2E Sandbox VM: extension bundle.js boots inside CSP HTML and handles RPC + host.fetch', async () => {
   const { manifest: rawFixtureManifest, bundle: realBundle } = getTestExtensionFixture();
   const realManifest = validateExtensionManifest(rawFixtureManifest);
   const html = buildSandboxHtml(realBundle);
@@ -284,15 +287,23 @@ test('E2E Sandbox VM: real media-provider/dist/bundle.js boots inside CSP HTML a
 
   assert.strictEqual(readyCount, 1, 'Extensão real deve disparar handshake ready');
   assert.strictEqual(
-    provider.extractDirectMediaId('https://youtu.be/dQw4w9WgXcQ'),
-    'dQw4w9WgXcQ'
+    provider.extractDirectMediaId('https://short.example.com/abcDEF12345'),
+    'abcDEF12345'
   );
-  assert.strictEqual(provider.hasLetterboxArtwork('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'), true);
+  assert.strictEqual(
+    provider.extractDirectMediaId('https://media.example.com/track/abcDEF12345'),
+    'abcDEF12345'
+  );
+  assert.strictEqual(
+    provider.extractDirectMediaId('https://media.example.com/item?id=abcDEF12345'),
+    'abcDEF12345'
+  );
+  assert.strictEqual(provider.hasLetterboxArtwork('https://img.example.com/media/abcDEF12345/thumb_4x3.jpg'), true);
 
   // Testa chamada RPC assíncrona real (reconcileStreamMetadata) através da ponte
   const reconciled = await provider.reconcileStreamMetadataAsync(
-    { title: 'Numb', artist: 'Linkin Park - Topic' },
-    { title: 'Numb', artist: 'Linkin Park', rawAuthor: 'Linkin Park - Topic', isOfficialArtTrack: true }
+    { title: 'Numb', artist: 'Linkin Park - Auto' },
+    { title: 'Numb', artist: 'Linkin Park', rawAuthor: 'Linkin Park - Auto', isOfficialArtTrack: true }
   );
   assert.strictEqual(reconciled.artist, 'Linkin Park');
   assert.strictEqual(reconciled.title, 'Numb');
@@ -341,7 +352,7 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
       'Deve exibir toast persistente no rodapé informando que não há fonte de músicas conectada'
     );
 
-    // 3. Modal de extensão executa fluxo em 2 passos com atalho dev
+    // 3. Modal de extensão executa fluxo em 2 passos digitando URL GitHub
     const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
     global.fetch = async (url) => {
       if (String(url).endsWith('manifest.json')) {
@@ -367,14 +378,18 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
           onShowToast: (message, variant) => {
             toastPayload = { message, variant };
           },
-          showDevShortcut: true,
         })
       );
     });
 
-    const devBtn = modalTree.root.findByProps({ testID: 'extension-dev-shortcut-btn' });
+    assert.strictEqual(
+      modalTree.root.findAllByProps({ testID: 'extension-dev-shortcut-btn' }).length,
+      0,
+      'Não deve exibir atalho hardcoded para fonte externa'
+    );
+    const urlInput = modalTree.root.findByProps({ testID: 'extension-url-input' });
     await actAsync(async () => {
-      devBtn.props.onPress();
+      urlInput.props.onChangeText(TEST_EXTENSION_MANIFEST_URL);
     });
 
     const inspectBtn = modalTree.root.findByProps({ testID: 'extension-inspect-btn' });
@@ -392,7 +407,7 @@ test('UI Journey: SideDrawerMenu badge, Search CTA without provider, and 2-step 
       techToggle.props.onPress();
     });
     const techBody = modalTree.root.findByProps({ testID: 'extension-tech-details-body' });
-    assert.ok(getAllText(techBody).includes('music.youtube.com'));
+    assert.ok(getAllText(techBody).includes('media.example.com'));
 
     const confirmBtn = modalTree.root.findByProps({ testID: 'extension-confirm-install-btn' });
     await actAsync(async () => {
@@ -512,13 +527,13 @@ test('Letterbox artwork crop works without any MediaProvider connected (or pause
       }
       return { ok: true, status: 200, text: async () => realBundle };
     };
-    const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+    const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
     await installReviewedExtension(review);
     await setExtensionEnabled(false);
     resetDetectedLetterboxCacheForTest();
     await hydrateInstalledExtension();
     assert.strictEqual(hasRegisteredMediaProvider(), false);
-    const pausedThumbUri = 'https://i.ytimg.com/vi/pausedColdStart/hqdefault.jpg';
+    const pausedThumbUri = 'https://img.example.com/media/pausedColdStart/thumb_4x3.jpg';
     assert.strictEqual(hasLetterboxArtwork(pausedThumbUri), true, 'Extensão pausada mantém syncRules de letterbox no frame 0');
     assert.strictEqual(isArtworkAspectRatioKnown(pausedThumbUri), true);
     await uninstallExtension();
@@ -595,7 +610,7 @@ test('Cold-start fast boot: 2-phase extension hydration defers FileSystem/SHA-25
     return { ok: true, status: 200, text: async () => realBundle };
   };
 
-  const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+  const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
   const installed = await installReviewedExtension(review);
 
   // Fase 1 (Tier 0): hidrata metadados sem ler bundle.js do disco
@@ -831,7 +846,7 @@ test('Removing MediaProvider requires 2-step warning + typing "remover fonte" co
     return { ok: true, status: 200, text: async () => realBundle };
   };
 
-  const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+  const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
   await installReviewedExtension(review);
 
   let modalTree;
@@ -940,8 +955,8 @@ test('Removing MediaProvider requires 2-step warning + typing "remover fonte" co
 
 test('Default provider bootstrap: no-op when env unset, auto-installs once on 1st online boot, respects uninstall and retries after offline', async () => {
   const { manifest, bundle } = getTestExtensionFixture();
-  const manifestUrl = DEV_PROVISIONAL_MANIFEST_URL;
-  const bundleUrl = 'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/bundle.js';
+  const manifestUrl = TEST_EXTENSION_MANIFEST_URL;
+  const bundleUrl = TEST_EXTENSION_BUNDLE_URL;
 
   // 1. Sem EXPO_PUBLIC_DEFAULT_PROVIDER_URL -> no-op sem chamadas de rede
   assert.strictEqual(getDefaultProviderManifestUrl(), null);
@@ -1004,8 +1019,8 @@ test('Default provider bootstrap: no-op when env unset, auto-installs once on 1s
 
 test('Default provider bootstrap: rejects non-GitHub URL / tampered SHA-256 and release.yml wires secret', async () => {
   const { manifest } = getTestExtensionFixture();
-  const manifestUrl = DEV_PROVISIONAL_MANIFEST_URL;
-  const bundleUrl = 'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/bundle.js';
+  const manifestUrl = TEST_EXTENSION_MANIFEST_URL;
+  const bundleUrl = TEST_EXTENSION_BUNDLE_URL;
 
   // URL fora do GitHub é rejeitada silenciosamente sem instalar
   setDefaultProviderManifestUrlForTest('https://evil.example.com/manifest.json');

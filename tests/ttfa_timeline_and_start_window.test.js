@@ -108,7 +108,7 @@ function makeStream(id, extra = {}) {
     artist: 'Artist',
     duration: 200,
     thumbnailUrl: '',
-    streamUrl: `https://rr1---sn.googlevideo.com/videoplayback?id=${id}`,
+    streamUrl: `https://edge1.stream-cdn.example.com/media?id=${id}`,
     mimeType: 'audio/mp4',
     format: 'm4a',
     bitrate: 128000,

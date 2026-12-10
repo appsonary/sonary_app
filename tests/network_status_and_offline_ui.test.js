@@ -520,7 +520,7 @@ test('ExtensionFetch: timeout via AbortController reporta conexão fraca automat
 
   try {
     const rejectionCheck = assert.rejects(
-      () => executeExtensionFetch('https://music.youtube.com/timeout', {}, 1000, ['music.youtube.com']),
+      () => executeExtensionFetch('https://media.example.com/timeout', {}, 1000, ['media.example.com']),
       { name: 'AbortError' }
     );
     t.mock.timers.tick(1000);

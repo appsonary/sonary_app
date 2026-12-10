@@ -2,12 +2,9 @@
 
 const MEDIA_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 const DIRECT_LINK_HOSTS = new Set([
-  'youtube.com',
-  'www.youtube.com',
-  'm.youtube.com',
-  'music.youtube.com',
-  'youtu.be',
-  'www.youtu.be',
+  'media.example.com',
+  'www.media.example.com',
+  'short.example.com',
 ]);
 
 function extractDirectMediaId(input) {
@@ -18,12 +15,12 @@ function extractDirectMediaId(input) {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
     if (!DIRECT_LINK_HOSTS.has(host)) return null;
-    if (host.includes('youtu.be')) {
-      const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0] || '';
-      return MEDIA_ID_RE.test(seg) ? seg : null;
-    }
-    const v = parsed.searchParams.get('v') || '';
-    return MEDIA_ID_RE.test(v) ? v : null;
+    const paramId = parsed.searchParams.get('id') || parsed.searchParams.get('v') || '';
+    if (MEDIA_ID_RE.test(paramId)) return paramId;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1 && MEDIA_ID_RE.test(segments[0])) return segments[0];
+    if (segments.length >= 2 && MEDIA_ID_RE.test(segments[1])) return segments[1];
+    return null;
   } catch {
     return null;
   }
@@ -34,32 +31,32 @@ function createMockMediaProvider(hooks) {
     id: 'mock-media-provider',
     extractDirectMediaId,
     hasLetterboxArtwork(uri) {
-      return Boolean(uri && /(?:hqdefault|sddefault)\.jpg/i.test(uri));
+      return Boolean(uri && /(?:thumb_4x3|letterbox_sd)\.jpg/i.test(uri));
     },
     resolveFallbackArtworkUrl(mediaId) {
       if (!mediaId || mediaId.startsWith('local_') || !MEDIA_ID_RE.test(mediaId)) {
         return null;
       }
-      return `https://i.ytimg.com/vi/${mediaId}/hqdefault.jpg`;
+      return `https://img.example.com/media/${mediaId}/thumb_4x3.jpg`;
     },
     normalizeArtistLabel(rawArtist) {
       const cleaned = String(rawArtist || '')
-        .replace(/\s*(?:-\s*Topic|\[Topic\]|\(VEVO\)|VEVO)\s*$/i, '')
+        .replace(/\s*(?:-\s*Auto|\[Auto\]|\(OfficialChannel\)|OfficialChannel)\s*$/i, '')
         .trim();
       if (/^(?:Release|Various Artists|Vários Artistas)$/i.test(cleaned)) return '';
       return cleaned;
     },
     isProviderVersionSuffix(suffix) {
-      return /^(?:a colors show|colors show|tiny desk(?: concert)?|live lounge)$/i.test(
+      return /^(?:studio session|acoustic session|live session)$/i.test(
         String(suffix || '').trim()
       );
     },
     reconcileStreamMetadata(track, stream) {
       const isGeneric = (v) =>
-        !v || /^(?:artista(?:\s+desconhecido)?|unknown(?:\s+artist)?|various artists|v[aá]rios artistas|release\s*-\s*topic)$/i.test(v);
+        !v || /^(?:artista(?:\s+desconhecido)?|unknown(?:\s+artist)?|various artists|v[aá]rios artistas|release\s*-\s*auto)$/i.test(v);
       const cleanArtist = (v) =>
         String(v || '')
-          .replace(/\s*-\s*Topic$/i, '')
+          .replace(/\s*-\s*Auto$/i, '')
           .trim();
       const curTitle = String(track?.title || '').trim();
       const curArtist = cleanArtist(track?.artist);

@@ -3,6 +3,8 @@
  * Regra arquitetural: o app conversa exclusivamente com esta API REST (zero acesso direto ao Supabase).
  */
 
+import { isCurrentlyOffline } from './networkStatus';
+
 export const PROD_API_BASE_URL = 'https://appsonary.com';
 export const DEV_EMULATOR_API_BASE_URL = 'http://10.0.2.2:3000';
 export const GOOGLE_WEB_CLIENT_ID =
@@ -56,6 +58,7 @@ export class AuthApiError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 12_000;
+const REFRESH_TIMEOUT_MS = 25_000;
 const LOGOUT_TIMEOUT_MS = 4_000;
 
 let baseUrlOverrideForTest: string | null = null;
@@ -311,13 +314,15 @@ async function requestJson<T>(
     const isAbort = timedOut || (err instanceof Error && err.name === 'AbortError');
     if (isAbort) {
       throw new AuthApiError(
-        'Tempo de conexão esgotado. Verifique sua internet e tente novamente.',
+        'O servidor demorou para responder. Tente novamente em instantes.',
         0,
         'timeout'
       );
     }
     throw new AuthApiError(
-      'Sem conexão com a internet. Verifique sua rede e tente novamente.',
+      isCurrentlyOffline()
+        ? 'Sem conexão com a internet. Verifique sua rede e tente novamente.'
+        : 'Não foi possível conectar ao servidor. Tente novamente em instantes.',
       0,
       'network'
     );
@@ -338,6 +343,7 @@ export async function refreshAuthSession(refreshToken: string): Promise<AuthSess
   const data = await requestJson<unknown>('/api/v1/auth/refresh', {
     method: 'POST',
     body: { refreshToken },
+    timeoutMs: REFRESH_TIMEOUT_MS,
   });
   return parseSessionResponse(data);
 }

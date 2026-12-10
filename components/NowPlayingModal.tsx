@@ -3445,7 +3445,7 @@ export default function NowPlayingModal({
     return fetchedRelatedTracks;
   }, [relatedTracks, fetchedRelatedTracks]);
 
-  // Animação de escala com curva Spring física Apple Design / Emil Kowalski
+  // Animação de escala com curva Spring física fluida
   const scaleAnim = useRef(new Animated.Value(isPlaying ? 1.0 : 0.95)).current;
 
   useEffect(() => {
@@ -3494,7 +3494,7 @@ export default function NowPlayingModal({
     typeof track?.artwork === 'string' ? track.artwork : null,
     fallbackDominantBgColor
   );
-  // Tom escuro da cor predominante para a folha de leitura e tom ainda mais profundo para a barra fixa do topo (estilo YTM)
+  // Tom escuro da cor predominante para a folha de leitura e tom ainda mais profundo para a barra fixa do topo
   const readingBgColor = useMemo(() => darkenHexColor(dominantBgColor, 0.50, 8), [dominantBgColor]);
   const stickyHeaderBgColor = useMemo(() => darkenHexColor(dominantBgColor, 0.26, 4), [dominantBgColor]);
 
@@ -4233,7 +4233,7 @@ export default function NowPlayingModal({
                             )}
                           </Animated.View>
 
-                          {/* Controles inferiores que dissolvem durante a transição de scroll (após ~44% do scroll, estilo YT Music) */}
+                          {/* Controles inferiores que dissolvem durante a transição de scroll (após ~44% do scroll) */}
                           <Animated.View
                             testID="hero-transport-controls"
                             pointerEvents={isStickyHeaderActive ? 'none' : 'auto'}
@@ -5304,7 +5304,12 @@ export default function NowPlayingModal({
                           accessibilityRole="button"
                           accessibilityLabel={isEditingQueue ? 'Concluir edição da fila' : 'Editar fila'}
                         >
-                          <Text style={styles.queueEditButtonText}>
+                          <Text
+                            style={[
+                              styles.queueEditButtonText,
+                              isEditingQueue && styles.queueEditButtonTextActive,
+                            ]}
+                          >
                             {isEditingQueue ? 'Concluído' : 'Editar'}
                           </Text>
                         </TouchableOpacity>
@@ -6429,12 +6434,15 @@ const styles = StyleSheet.create({
     borderRadius: 9999,
   },
   queueEditButtonActive: {
-    backgroundColor: '#1DB954',
+    backgroundColor: '#FFFFFF',
   },
   queueEditButtonText: {
     color: '#FFFFFF',
     fontSize: 12,
     fontWeight: '700',
+  },
+  queueEditButtonTextActive: {
+    color: '#030303',
   },
   queueNowPlayingRow: {
     flexDirection: 'row',

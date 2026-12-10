@@ -8,6 +8,7 @@ import { getAppSetting, setAppSetting } from './database';
 import {
   resetMediaProvider,
   setInstalledExtensionLetterboxSubstrings,
+  setInstalledExtensionRangeParamHosts,
   setMediaProviderBooting,
 } from './mediaProvider';
 import { isCurrentlyOffline, reportNetworkSample } from './networkStatus';
@@ -15,8 +16,6 @@ import { sha256Hex } from './sha256';
 
 export const EXTENSION_SETTINGS_KEY = 'media_provider_extension_v1';
 export const DEFAULT_PROVIDER_SEEDED_KEY = 'media_provider_default_seeded_v1';
-export const DEV_PROVISIONAL_MANIFEST_URL =
-  'https://raw.githubusercontent.com/appsonary/media_provider/main/dist/manifest.json';
 
 const EXTENSIONS_DIR = `${FileSystem.documentDirectory}extensions/active/`;
 const BUNDLE_FILE_URI = `${EXTENSIONS_DIR}bundle.js`;
@@ -43,6 +42,9 @@ const SAFE_HOST_PATTERN_REGEX = /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:
 export interface ExtensionSyncRules {
   mediaIdPattern?: string;
   directLinkHosts?: string[];
+  directLinkQueryParams?: string[];
+  directLinkPathPrefixes?: string[];
+  rangeParamHosts?: string[];
   letterboxThumbSubstrings?: string[];
   fallbackArtworkTemplate?: string;
   stripArtistSuffixes?: string[];
@@ -187,6 +189,7 @@ export function resetExtensionManagerForTest(): void {
   defaultProviderBootstrapPromise = null;
   defaultProviderUrlOverrideForTest = null;
   setInstalledExtensionLetterboxSubstrings(null);
+  setInstalledExtensionRangeParamHosts(null);
   setMediaProviderBooting(false);
   currentState = {
     status: 'not_installed',
@@ -470,6 +473,9 @@ export function validateExtensionManifest(raw: unknown): ExtensionManifest {
           ? sr.mediaIdPattern.trim()
           : undefined,
       directLinkHosts: sanitizeStringArray(sr.directLinkHosts, 20, 80),
+      directLinkQueryParams: sanitizeStringArray(sr.directLinkQueryParams, 10, 32),
+      directLinkPathPrefixes: sanitizeStringArray(sr.directLinkPathPrefixes, 20, 40),
+      rangeParamHosts: sanitizeStringArray(sr.rangeParamHosts, 20, 80),
       letterboxThumbSubstrings: sanitizeStringArray(sr.letterboxThumbSubstrings, 15, 64),
       fallbackArtworkTemplate: fallbackTemplate,
       stripArtistSuffixes: sanitizeStringArray(sr.stripArtistSuffixes, 20, 40),
@@ -606,6 +612,7 @@ export async function installReviewedExtension(
 
   resetMediaProvider();
   setInstalledExtensionLetterboxSubstrings(record.manifest.syncRules?.letterboxThumbSubstrings);
+  setInstalledExtensionRangeParamHosts(record.manifest.syncRules?.rangeParamHosts);
   setMediaProviderBooting(true);
   currentState = {
     status: 'loading',
@@ -633,6 +640,7 @@ export async function hydrateExtensionMetadataFast(
         : await getAppSetting(EXTENSION_SETTINGS_KEY);
     if (!rawSetting) {
       setInstalledExtensionLetterboxSubstrings(null);
+      setInstalledExtensionRangeParamHosts(null);
       setMediaProviderBooting(false);
       currentState = {
         status: 'not_installed',
@@ -648,6 +656,7 @@ export async function hydrateExtensionMetadataFast(
     const record = JSON.parse(rawSetting) as InstalledExtensionRecord;
     validateExtensionManifest(record.manifest);
     setInstalledExtensionLetterboxSubstrings(record.manifest.syncRules?.letterboxThumbSubstrings);
+    setInstalledExtensionRangeParamHosts(record.manifest.syncRules?.rangeParamHosts);
 
     if (!record.enabled) {
       resetMediaProvider();
@@ -825,6 +834,7 @@ export async function uninstallExtension(): Promise<void> {
   defaultProviderBootstrapPromise = null;
   resetMediaProvider();
   setInstalledExtensionLetterboxSubstrings(null);
+  setInstalledExtensionRangeParamHosts(null);
   setMediaProviderBooting(false);
   await FileSystem.deleteAsync(BUNDLE_FILE_URI, { idempotent: true }).catch(() => {});
   await FileSystem.deleteAsync(BUNDLE_PART_URI, { idempotent: true }).catch(() => {});
@@ -1041,7 +1051,34 @@ export function createDeclarativeSyncHelpers(rules?: ExtensionSyncRules) {
     (rules?.versionSuffixes || []).map((s) => s.trim().toLowerCase())
   );
   const fallbackTemplate = rules?.fallbackArtworkTemplate || null;
-  const mediaIdRegex = /^[a-zA-Z0-9_-]{11}$/;
+  const queryParams =
+    rules?.directLinkQueryParams && rules.directLinkQueryParams.length > 0
+      ? rules.directLinkQueryParams
+      : ['id', 'v'];
+  const pathPrefixes =
+    rules?.directLinkPathPrefixes && rules.directLinkPathPrefixes.length > 0
+      ? new Set(rules.directLinkPathPrefixes.map((p) => p.trim().toLowerCase()).filter(Boolean))
+      : null;
+
+  // Extrai limites seguros de comprimento do mediaIdPattern sem compilar regex arbitrária (evita ReDoS)
+  let idMinLen = 8;
+  let idMaxLen = 64;
+  if (rules?.mediaIdPattern) {
+    const lengthMatch = rules.mediaIdPattern.match(/\{(\d+)(?:,(\d+))?\}/);
+    if (lengthMatch) {
+      const parsedMin = Number(lengthMatch[1]);
+      const parsedMax = lengthMatch[2] ? Number(lengthMatch[2]) : parsedMin;
+      if (parsedMin >= 3 && parsedMax >= parsedMin && parsedMax <= 128) {
+        idMinLen = parsedMin;
+        idMaxLen = parsedMax;
+      }
+    }
+  }
+  const isValidMediaId = (candidate?: string | null): candidate is string => {
+    if (!candidate) return false;
+    if (candidate.length < idMinLen || candidate.length > idMaxLen) return false;
+    return /^[a-zA-Z0-9_-]+$/.test(candidate);
+  };
 
   const extractDirectMediaId = (input: string): string | null => {
     const trimmed = (input || '').trim();
@@ -1065,20 +1102,29 @@ export function createDeclarativeSyncHelpers(rules?: ExtensionSyncRules) {
     const host = parsed.hostname.toLowerCase();
     if (!directHosts.has(host)) return null;
 
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    let id: string | null = null;
-    if (host === 'youtu.be' || host === 'www.youtu.be') {
-      id = segments[0] || null;
-    } else if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
-      id = parsed.searchParams.get('v');
-    } else if (
-      segments.length >= 2 &&
-      (segments[0] === 'shorts' || segments[0] === 'embed' || segments[0] === 'live')
-    ) {
-      id = segments[1];
+    // 1. Parâmetros de query declarados (ex.: ?id=... ou ?v=...)
+    for (const param of queryParams) {
+      const paramVal = parsed.searchParams.get(param);
+      if (isValidMediaId(paramVal)) {
+        return paramVal;
+      }
     }
 
-    return id && mediaIdRegex.test(id) ? id : null;
+    // 2. Segmentos de caminho (link curto na raiz `/<id>` ou prefixo `/<tipo>/<id>`)
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 1 && isValidMediaId(segments[0])) {
+      return segments[0];
+    }
+    if (segments.length >= 2) {
+      const prefix = segments[0].toLowerCase();
+      if (!pathPrefixes || pathPrefixes.has(prefix)) {
+        if (isValidMediaId(segments[1])) {
+          return segments[1];
+        }
+      }
+    }
+
+    return null;
   };
 
   const hasLetterboxArtwork = (uri?: string | null): boolean => {
@@ -1089,7 +1135,7 @@ export function createDeclarativeSyncHelpers(rules?: ExtensionSyncRules) {
 
   const resolveFallbackArtworkUrl = (mediaId: string): string | null => {
     if (!fallbackTemplate || !mediaId || mediaId.startsWith('local_')) return null;
-    if (!mediaIdRegex.test(mediaId)) return null;
+    if (!isValidMediaId(mediaId)) return null;
     return fallbackTemplate.replace('{id}', mediaId);
   };
 

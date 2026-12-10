@@ -8,14 +8,14 @@ const TEST_EXTENSION_BUNDLE = [
   '  id: "sonary-test-provider",',
   '  extractDirectMediaId: function(input) {',
   '    if (typeof input !== "string") return null;',
-  '    var m = input.match(/(?:youtu\\.be\\/|v=)([a-zA-Z0-9_-]{11})/);',
+  '    var m = input.match(/(?:short\\.example\\.com\\/|track\\/|id=)([a-zA-Z0-9_-]{11})/);',
   '    return m ? m[1] : null;',
   '  },',
   '  hasLetterboxArtwork: function(uri) {',
-  '    return Boolean(uri && /(?:hqdefault|sddefault)\\.jpg/i.test(uri));',
+  '    return Boolean(uri && /(?:thumb_4x3|letterbox_sd)\\.jpg/i.test(uri));',
   '  },',
   '  reconcileStreamMetadata: function(track, stream) {',
-  '    var nextArtist = String((stream && stream.artist) || (track && track.artist) || "").replace(/\\s*-\\s*Topic$/i, "").trim();',
+  '    var nextArtist = String((stream && stream.artist) || (track && track.artist) || "").replace(/\\s*-\\s*Auto$/i, "").trim();',
   '    var nextTitle = String((stream && stream.title) || (track && track.title) || "").trim();',
   '    return {',
   '      title: nextTitle,',
@@ -50,44 +50,47 @@ const TEST_EXTENSION_SHA256 = crypto
   .update(TEST_EXTENSION_BUNDLE, 'utf8')
   .digest('hex');
 
+const TEST_EXTENSION_MANIFEST_URL =
+  'https://raw.githubusercontent.com/example-org/example-provider/main/dist/manifest.json';
+const TEST_EXTENSION_BUNDLE_URL =
+  'https://raw.githubusercontent.com/example-org/example-provider/main/dist/bundle.js';
+
 const TEST_EXTENSION_MANIFEST = {
   schemaVersion: 1,
-  id: 'sonary-ytm-provider',
-  name: 'Sonary Media Provider',
+  id: 'sonary-example-provider',
+  name: 'Sonary Example Provider',
   version: '1.0.26',
-  description: 'Fonte de músicas para busca, catálogo, rádio e reprodução online no Sonary.',
-  repo: 'https://github.com/appsonary/media_provider',
+  description: 'Fonte de músicas de exemplo para testes da sandbox no Sonary.',
+  repo: 'https://github.com/example-org/example-provider',
   entry: './bundle.js',
   sha256: TEST_EXTENSION_SHA256,
   allowedHosts: [
-    'www.youtube.com',
-    'music.youtube.com',
-    '*.googlevideo.com',
+    'api.example.com',
+    'media.example.com',
+    '*.stream-cdn.example.com',
   ],
   syncRules: {
     mediaIdPattern: '^[a-zA-Z0-9_-]{11}$',
     directLinkHosts: [
-      'youtube.com',
-      'www.youtube.com',
-      'm.youtube.com',
-      'music.youtube.com',
-      'youtu.be',
-      'www.youtu.be',
+      'media.example.com',
+      'www.media.example.com',
+      'short.example.com',
     ],
-    letterboxThumbSubstrings: ['hqdefault.jpg', 'sddefault.jpg'],
-    fallbackArtworkTemplate: 'https://i.ytimg.com/vi/{id}/hqdefault.jpg',
-    stripArtistSuffixes: ['- Topic', 'VEVO', '(VEVO)', '[Topic]'],
+    directLinkQueryParams: ['id', 'v'],
+    directLinkPathPrefixes: ['track', 'embed', 'live'],
+    rangeParamHosts: ['*.stream-cdn.example.com'],
+    letterboxThumbSubstrings: ['thumb_4x3.jpg', 'letterbox_sd.jpg'],
+    fallbackArtworkTemplate: 'https://img.example.com/media/{id}/thumb_4x3.jpg',
+    stripArtistSuffixes: ['- Auto', 'OfficialChannel', '[Auto]'],
     syntheticArtistNames: [
-      'Release - Topic',
-      'Various Artists - Topic',
-      'Vários Artistas - Topic',
+      'Release - Auto',
+      'Various Artists - Auto',
+      'Vários Artistas - Auto',
     ],
     versionSuffixes: [
-      'a colors show',
-      'colors show',
-      'tiny desk',
-      'tiny desk concert',
-      'live lounge',
+      'studio session',
+      'acoustic session',
+      'live session',
     ],
   },
 };
@@ -96,12 +99,16 @@ function getTestExtensionFixture() {
   return {
     manifest: JSON.parse(JSON.stringify(TEST_EXTENSION_MANIFEST)),
     bundle: TEST_EXTENSION_BUNDLE,
+    manifestUrl: TEST_EXTENSION_MANIFEST_URL,
+    bundleUrl: TEST_EXTENSION_BUNDLE_URL,
   };
 }
 
 module.exports = {
   TEST_EXTENSION_BUNDLE,
   TEST_EXTENSION_MANIFEST,
+  TEST_EXTENSION_MANIFEST_URL,
+  TEST_EXTENSION_BUNDLE_URL,
   TEST_EXTENSION_SHA256,
   getTestExtensionFixture,
 };

@@ -93,6 +93,7 @@ let currentState: AuthStateSnapshot = isAuthEnabled()
 
 let memoryAccessToken: string | null = null;
 let memoryRefreshToken: string | null = null;
+let tokenWriteSeq = 0;
 let googleConfigured = false;
 let sessionEpoch = 0;
 
@@ -100,6 +101,7 @@ let activeHydratePromise: Promise<AuthStateSnapshot> | null = null;
 let activeRefreshPromise: Promise<string> | null = null;
 let activeCheckinPromise: Promise<boolean> | null = null;
 let activeProfileSyncPromise: Promise<AuthUser | null> | null = null;
+let activeResumeSyncPromise: Promise<void> | null = null;
 
 const listeners = new Set<AuthStateListener>();
 
@@ -161,14 +163,17 @@ function ensureGoogleSignInConfigured(): void {
 }
 
 async function saveTokensSecurely(accessToken: string, refreshToken: string): Promise<void> {
-  // Grava refreshToken primeiro para garantir persistência da rotação antes de liberar chamadas
+  // Grava refreshToken primeiro e atualiza a RAM imediatamente para evitar reuso em falha parcial
   await SecureStore.setItemAsync(SECURE_REFRESH_TOKEN_KEY, refreshToken);
-  await SecureStore.setItemAsync(SECURE_ACCESS_TOKEN_KEY, accessToken);
+  tokenWriteSeq += 1;
   memoryRefreshToken = refreshToken;
+  await SecureStore.setItemAsync(SECURE_ACCESS_TOKEN_KEY, accessToken);
+  tokenWriteSeq += 1;
   memoryAccessToken = accessToken;
 }
 
 async function clearSecureTokens(): Promise<void> {
+  tokenWriteSeq += 1;
   memoryAccessToken = null;
   memoryRefreshToken = null;
   await Promise.all([
@@ -180,19 +185,48 @@ async function clearSecureTokens(): Promise<void> {
 async function readSecureTokens(): Promise<{
   accessToken: string | null;
   refreshToken: string | null;
+  storageError: boolean;
 }> {
   if (memoryRefreshToken && memoryAccessToken) {
-    return { accessToken: memoryAccessToken, refreshToken: memoryRefreshToken };
+    return {
+      accessToken: memoryAccessToken,
+      refreshToken: memoryRefreshToken,
+      storageError: false,
+    };
   }
+  const startedWriteSeq = tokenWriteSeq;
+  let storageError = false;
+  const readKey = async (key: string): Promise<string | null> => {
+    try {
+      return await SecureStore.getItemAsync(key);
+    } catch {
+      storageError = true;
+      return null;
+    }
+  };
   const [access, refresh] = await Promise.all([
-    SecureStore.getItemAsync(SECURE_ACCESS_TOKEN_KEY).catch(() => null),
-    SecureStore.getItemAsync(SECURE_REFRESH_TOKEN_KEY).catch(() => null),
+    readKey(SECURE_ACCESS_TOKEN_KEY),
+    readKey(SECURE_REFRESH_TOKEN_KEY),
   ]);
-  memoryAccessToken = access && access.trim() ? access.trim() : null;
-  memoryRefreshToken = refresh && refresh.trim() ? refresh.trim() : null;
+  // Evita que leitura atrasada sobrescreva tokens gravados/limpos concorrentemente
+  if (startedWriteSeq !== tokenWriteSeq) {
+    return {
+      accessToken: memoryAccessToken,
+      refreshToken: memoryRefreshToken,
+      storageError: false,
+    };
+  }
+  if (!storageError) {
+    memoryAccessToken = access && access.trim() ? access.trim() : null;
+    memoryRefreshToken = refresh && refresh.trim() ? refresh.trim() : null;
+  } else {
+    if (access && access.trim()) memoryAccessToken = access.trim();
+    if (refresh && refresh.trim()) memoryRefreshToken = refresh.trim();
+  }
   return {
     accessToken: memoryAccessToken,
     refreshToken: memoryRefreshToken,
+    storageError,
   };
 }
 
@@ -238,6 +272,7 @@ async function terminateLocalSession(notice: string | null, revokeGoogle: boolea
   activeRefreshPromise = null;
   activeCheckinPromise = null;
   activeProfileSyncPromise = null;
+  activeResumeSyncPromise = null;
 
   await clearSecureTokens();
   await Promise.all([persistCachedUser(null), persistLastCheckinDate(null)]);
@@ -309,6 +344,23 @@ export async function hydrateAuthSession(overrides?: {
           lastCheckinDate,
           notice: null,
         };
+      } else if (tokens.storageError) {
+        // Falha transitória do Android Keystore não deve apagar sessão/cache local
+        currentState = cachedUser
+          ? {
+              status: 'authenticated',
+              hydrated: true,
+              user: cachedUser,
+              lastCheckinDate,
+              notice: null,
+            }
+          : {
+              status: 'unauthenticated',
+              hydrated: true,
+              user: null,
+              lastCheckinDate: null,
+              notice: currentState.notice,
+            };
       } else {
         if (tokens.accessToken) {
           await clearSecureTokens();
@@ -357,20 +409,31 @@ export async function hydrateAuthSession(overrides?: {
  * Múltiplas requisições simultâneas com 401 compartilham a mesma Promise e disparam apenas 1 refresh,
  * evitando falso positivo na detecção de reuso do backend.
  */
-export async function refreshSessionSingleFlight(failedAccessToken?: string): Promise<string> {
+export async function refreshSessionSingleFlight(
+  failedAccessToken?: string | null
+): Promise<string> {
   if (activeRefreshPromise) {
     return activeRefreshPromise;
   }
 
-  // Se outra requisição já renovou o accessToken enquanto esta estava em voo, reutiliza o novo token
-  if (failedAccessToken && memoryAccessToken && memoryAccessToken !== failedAccessToken) {
+  // Se outra requisição já renovou (ou preencheu quando era nulo) o accessToken, reutiliza o novo token
+  if (
+    memoryAccessToken &&
+    (failedAccessToken === null ||
+      (typeof failedAccessToken === 'string' &&
+        failedAccessToken.length > 0 &&
+        memoryAccessToken !== failedAccessToken))
+  ) {
     return memoryAccessToken;
   }
 
   const startedEpoch = sessionEpoch;
   const run = (async (): Promise<string> => {
-    const { refreshToken } = await readSecureTokens();
+    const { refreshToken, storageError } = await readSecureTokens();
     if (!refreshToken) {
+      if (storageError) {
+        throw new AuthApiError('Falha temporária ao ler credenciais seguras.', 0, 'network');
+      }
       await terminateLocalSession('Sua sessão expirou. Entre novamente com o Google.');
       throw new AuthApiError('Sessão ausente.', 401, 'unauthorized');
     }
@@ -439,13 +502,16 @@ export async function executeAuthorizedRequest<T>(
   operation: (accessToken: string) => Promise<T>
 ): Promise<T> {
   const startedEpoch = sessionEpoch;
-  let { accessToken, refreshToken } = await readSecureTokens();
+  let { accessToken, refreshToken, storageError } = await readSecureTokens();
 
   if (!accessToken) {
     if (!refreshToken) {
+      if (storageError) {
+        throw new AuthApiError('Falha temporária ao ler credenciais seguras.', 0, 'network');
+      }
       throw new AuthApiError('Usuário não autenticado.', 401, 'unauthorized');
     }
-    accessToken = await refreshSessionSingleFlight();
+    accessToken = await refreshSessionSingleFlight(null);
   }
 
   try {
@@ -678,6 +744,33 @@ export async function performDailyCheckinIfNeeded(now: Date = new Date()): Promi
 }
 
 /**
+ * Sincroniza perfil (`/me`) e check-in diário (`/checkin`) sequencialmente sob single-flight.
+ * Evita rajada paralela de 401 ao acordar após >15 min e dispensa `/checkin` se `/refresh` já rodou.
+ */
+export async function syncSessionOnResume(now?: Date): Promise<void> {
+  if (!isAuthEnabled() || currentState.status !== 'authenticated' || isCurrentlyOffline()) {
+    return;
+  }
+  if (activeResumeSyncPromise) {
+    return activeResumeSyncPromise;
+  }
+
+  const run = (async (): Promise<void> => {
+    await syncAuthenticatedProfile();
+    await performDailyCheckinIfNeeded(now);
+  })();
+
+  activeResumeSyncPromise = run;
+  try {
+    await run;
+  } finally {
+    if (activeResumeSyncPromise === run) {
+      activeResumeSyncPromise = null;
+    }
+  }
+}
+
+/**
  * Encerra a sessão no servidor (best-effort) e localmente, mantendo músicas e playlists intactas.
  */
 export async function signOutAccount(): Promise<void> {
@@ -688,6 +781,7 @@ export async function signOutAccount(): Promise<void> {
   activeRefreshPromise = null;
   activeCheckinPromise = null;
   activeProfileSyncPromise = null;
+  activeResumeSyncPromise = null;
 
   if (refreshToken && !isCurrentlyOffline()) {
     await logoutAuthSession(refreshToken).catch(() => {});
@@ -735,11 +829,13 @@ export function resetAuthForTest(options?: {
   lastCheckinDate?: string | null;
 }): void {
   sessionEpoch += 1;
+  tokenWriteSeq += 1;
   googleConfigured = false;
   activeHydratePromise = null;
   activeRefreshPromise = null;
   activeCheckinPromise = null;
   activeProfileSyncPromise = null;
+  activeResumeSyncPromise = null;
 
   if (options?.authenticated) {
     const user: AuthUser = options.user ?? {

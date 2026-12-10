@@ -302,8 +302,7 @@ import {
   AUTH_CACHED_USER_KEY,
   AUTH_LAST_CHECKIN_DATE_KEY,
   hydrateAuthSession,
-  performDailyCheckinIfNeeded,
-  syncAuthenticatedProfile,
+  syncSessionOnResume,
   useAuthState,
 } from './services/auth';
 import {
@@ -1347,8 +1346,7 @@ export default function App() {
       if (!offlineNow && snap.reconnected) {
         setIsOfflineBannerDismissed(false);
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
-        void syncAuthenticatedProfile();
-        void performDailyCheckinIfNeeded();
+        void syncSessionOnResume();
         void ensureDefaultExtensionInstalledIfNeeded();
       }
 
@@ -1498,7 +1496,7 @@ export default function App() {
         return;
       }
 
-      // Recuperação em 2 estágios para stream remoto: 1) novo stream com visitorData limpo; 2) fallback offline via OkHttp
+      // Recuperação em 2 estágios para stream remoto: 1) renovar URL de stream limpa; 2) fallback offline via OkHttp
       if (failedTrack && !downloadedIds.has(failedTrack.id)) {
         const recoveryKey = `${errorEpoch}:${failedTrack.id}`;
         if (recoveringTrackIdRef.current === recoveryKey) {
@@ -1925,8 +1923,7 @@ export default function App() {
       }
 
       if (!isFastTestBoot && !isCurrentlyOffline()) {
-        void syncAuthenticatedProfile();
-        void performDailyCheckinIfNeeded();
+        void syncSessionOnResume();
       }
 
       void hydrateDownloadQueue()
@@ -2064,13 +2061,15 @@ export default function App() {
       }
     })();
 
+    let prevAppState = AppState.currentState || 'active';
     const appStateSub = AppState.addEventListener?.('change', (nextState) => {
+      const cameFromBackground = prevAppState === 'background';
+      prevAppState = nextState;
       setGenjutsuAppActive(nextState === 'active');
       if (nextState === 'active') {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
-        if (!isFastTestBoot) {
-          void syncAuthenticatedProfile();
-          void performDailyCheckinIfNeeded();
+        if (!isFastTestBoot && cameFromBackground) {
+          void syncSessionOnResume();
         }
       }
     });

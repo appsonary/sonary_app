@@ -1,4 +1,4 @@
-// tests/ytm_scroll_header_morph.test.js
+// tests/player_scroll_header_morph.test.js
 const test = require('node:test');
 const assert = require('node:assert');
 const React = require('react');
@@ -32,7 +32,7 @@ test.beforeEach(async () => {
   await initDatabase();
 });
 
-test('YT Music Scroll Morph: Frame 1-6 choreography, full-bleed behind Title/Header, zero corner-pop/flash/overlap, native snapToOffsets', async () => {
+test('Player Scroll Morph: Frame 1-6 choreography, full-bleed behind Title/Header, zero corner-pop/flash/overlap, native snapToOffsets', async () => {
   const sampleTrack = {
     id: 'rae_no_type',
     url: 'https://example.com/notype.m4a',
@@ -523,7 +523,7 @@ test('YT Music Scroll Morph: Frame 1-6 choreography, full-bleed behind Title/Hea
   }
 });
 
-test('YT Music Scroll Morph: interrupting upward fling never hijacks dismissPan and continuous return stops cleanly at top', async () => {
+test('Player Scroll Morph: interrupting upward fling never hijacks dismissPan and continuous return stops cleanly at top', async () => {
   const sampleTrack = {
     id: 'noden_hold_you',
     url: 'https://example.com/holdyou.m4a',

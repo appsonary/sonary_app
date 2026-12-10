@@ -42,6 +42,7 @@ const {
   signInWithGoogle,
   signOutAccount,
   syncAuthenticatedProfile,
+  syncSessionOnResume,
   TERMS_URL,
 } = require('../services/auth');
 const {
@@ -277,6 +278,16 @@ test('Google Sign-In handles user cancellation, offline state, and 403 blocked a
   assert.strictEqual(offlineRes.status, 'error');
   assert.ok(offlineRes.message.toLowerCase().includes('internet'));
   await setNetworkOfflineImmediate(false);
+
+  // 2b. Online device but API server unreachable (ex.: backend offline / connection refused)
+  googleSignInMock.__reset();
+  global.fetch = async () => {
+    throw new TypeError('Network request failed');
+  };
+  const serverDownRes = await signInWithGoogle();
+  assert.strictEqual(serverDownRes.status, 'error');
+  assert.ok(serverDownRes.message.toLowerCase().includes('servidor'));
+  assert.strictEqual(serverDownRes.message.toLowerCase().includes('sem conexão com a internet'), false);
 
   // 3. Blocked account (403)
   googleSignInMock.__reset();
@@ -795,4 +806,166 @@ test('App E2E Logout from SideDrawerMenu stops playback via resetPlayer, returns
   assert.strictEqual((await getDownloadedTracks()).length, 1);
 
   tree.unmount();
+});
+
+test('syncSessionOnResume serializes /me -> /checkin and skips /checkin when /refresh already recorded today DAU', async () => {
+  secureStoreMock.__reset();
+  resetAuthForTest({
+    authenticated: true,
+    user: SAMPLE_USER,
+    accessToken: 'expired-resume-at',
+    refreshToken: 'rt-resume-1',
+    lastCheckinDate: '2026-12-01',
+  });
+
+  const calls = [];
+  global.fetch = async (url, init) => {
+    calls.push({ url, auth: init?.headers?.Authorization });
+    if (url.endsWith('/api/v1/me')) {
+      if (init?.headers?.Authorization === 'Bearer expired-resume-at') {
+        return makeJsonResponse(401, { error: 'Expirado' });
+      }
+      return makeJsonResponse(200, { user: SAMPLE_USER });
+    }
+    if (url.endsWith('/api/v1/auth/refresh')) {
+      await new Promise((r) => setTimeout(r, 15));
+      return makeJsonResponse(200, {
+        accessToken: 'fresh-resume-at',
+        refreshToken: 'rt-resume-2',
+        expiresIn: 900,
+        user: SAMPLE_USER,
+      });
+    }
+    if (url.endsWith('/api/v1/checkin')) {
+      throw new Error('/checkin não deveria ser chamado após /refresh já registrar o DAU de hoje');
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Chamadas simultâneas (ex.: AppState + NetInfo) compartilham 1 única sincronização
+  await Promise.all([syncSessionOnResume(), syncSessionOnResume()]);
+
+  assert.strictEqual(
+    calls.filter((c) => c.url.endsWith('/api/v1/auth/refresh')).length,
+    1,
+    'Deve disparar exatamente 1 /refresh'
+  );
+  assert.strictEqual(
+    calls.filter((c) => c.url.endsWith('/api/v1/checkin')).length,
+    0,
+    'Não deve disparar /checkin redundante após /refresh'
+  );
+  assert.strictEqual(getAuthState().lastCheckinDate, getTodayBrtDate());
+});
+
+test('AppState foreground sync ignores inactive -> active overlays and triggers on background -> active', async () => {
+  global.__SONARY_SKIP_BOOT_WARMUP__ = false;
+  resetAuthForTest({
+    authenticated: true,
+    user: SAMPLE_USER,
+    accessToken: 'at-appstate',
+    refreshToken: 'rt-appstate',
+    lastCheckinDate: getTodayBrtDate(),
+  });
+
+  let meCalls = 0;
+  global.fetch = async (url) => {
+    if (url.endsWith('/api/v1/me')) {
+      meCalls += 1;
+      return makeJsonResponse(200, { user: SAMPLE_USER });
+    }
+    return makeJsonResponse(200, { ok: true });
+  };
+
+  let tree;
+  await actAsync(async () => {
+    AppState.currentState = 'active';
+    tree = renderer.create(React.createElement(App));
+    await new Promise((r) => setTimeout(r, 25));
+  });
+  const callsAfterBoot = meCalls;
+  assert.ok(callsAfterBoot >= 1);
+
+  // Popup do sistema (inactive -> active) não deve redisparar /me
+  await actAsync(async () => {
+    AppState.__emitState('inactive');
+    AppState.__emitState('active');
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  assert.strictEqual(meCalls, callsAfterBoot);
+
+  // Retorno real do segundo plano (background -> active) deve sincronizar
+  await actAsync(async () => {
+    AppState.__emitState('background');
+    AppState.__emitState('active');
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  assert.strictEqual(meCalls, callsAfterBoot + 1);
+
+  tree.unmount();
+});
+
+test('Keystore resilience: transient SecureStore read failure preserves cached session and partial write updates memoryRefreshToken', async () => {
+  secureStoreMock.__reset();
+  resetAuthForTest({ authenticated: false });
+
+  // 1. Erro transitório no SecureStore durante hydrateAuthSession não pode deslogar nem apagar cachedUser
+  const originalGetItem = secureStoreMock.getItemAsync;
+  secureStoreMock.getItemAsync = async () => {
+    throw new Error('Android Keystore temporarily locked');
+  };
+  try {
+    const snap = await hydrateAuthSession({
+      rawCachedUser: JSON.stringify(SAMPLE_USER),
+      rawLastCheckinDate: '2026-12-08',
+    });
+    assert.strictEqual(snap.status, 'authenticated');
+    assert.strictEqual(snap.user?.email, SAMPLE_USER.email);
+  } finally {
+    secureStoreMock.getItemAsync = originalGetItem;
+  }
+
+  // 2. Se salvar accessToken falhar após salvar o novo refreshToken, a RAM já deve apontar para rt-v2
+  secureStoreMock.__reset();
+  resetAuthForTest({
+    authenticated: true,
+    user: SAMPLE_USER,
+    accessToken: 'at-old',
+    refreshToken: 'rt-v1',
+  });
+
+  const originalSetItem = secureStoreMock.setItemAsync;
+  let failAccessWrite = true;
+  secureStoreMock.setItemAsync = async (key, value) => {
+    if (key === SECURE_ACCESS_TOKEN_KEY && failAccessWrite) {
+      failAccessWrite = false;
+      throw new Error('Transient Keystore write failure on accessToken');
+    }
+    return originalSetItem(key, value);
+  };
+
+  const sentRefreshTokens = [];
+  global.fetch = async (url, init) => {
+    if (url.endsWith('/api/v1/auth/refresh')) {
+      const body = JSON.parse(init.body);
+      sentRefreshTokens.push(body.refreshToken);
+      return makeJsonResponse(200, {
+        accessToken: sentRefreshTokens.length === 1 ? 'at-v2' : 'at-v3',
+        refreshToken: sentRefreshTokens.length === 1 ? 'rt-v2' : 'rt-v3',
+        expiresIn: 900,
+        user: SAMPLE_USER,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  try {
+    await assert.rejects(() => refreshSessionSingleFlight('at-old'));
+    // Próxima tentativa deve usar rt-v2 (já salvo), NUNCA reenviar rt-v1
+    const nextToken = await refreshSessionSingleFlight('at-old');
+    assert.strictEqual(nextToken, 'at-v3');
+    assert.deepStrictEqual(sentRefreshTokens, ['rt-v1', 'rt-v2']);
+  } finally {
+    secureStoreMock.setItemAsync = originalSetItem;
+  }
 });

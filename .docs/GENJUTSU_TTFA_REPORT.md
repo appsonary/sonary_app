@@ -17,7 +17,7 @@ A hipótese de bloqueio por `moov`/`sidx` no proxy **muito provavelmente não é
 Divergências entre a descrição do problema e o código real:
 
 - O fluxo de toque é `handleSelectTrack` (não `handlePlayTrack`).
-- O cliente InnerTube fica em `media-provider/infra/innerTubeClient.ts`.
+- O provedor de mídia externo é resolvido via ponte isolada `MediaProvider`.
 - Os arquivos Kotlin gerados são `SonaryStreamProxyServer.kt`, `SonaryHeadCacheStore.kt` e `SonaryStreamProxyModule.kt`.
 
 ---
@@ -26,7 +26,7 @@ Divergências entre a descrição do problema e o código real:
 
 ### H1 — Container MP4 (`moov`/`sidx`) e bloqueio na cauda → provavelmente descartada
 
-- O formato selecionado é o itag 140 (`extractAudioStream.ts`, `audioFormats.find((f) => f.itag === 140)`). Trata-se de **MP4 fragmentado**, com `ftyp` + `moov` + `sidx` no início do arquivo.
+- O formato de áudio retornado é **MP4 fragmentado** (AAC ~128 kbps), com `ftyp` + `moov` + `sidx` no início do arquivo.
 - `SonaryHeadCacheStore.isValidMp4Head` só aceita heads que começam com `ftyp`.
 - `HEAD_CHUNK_SIZE = 163_840` (160 KB) equivale a cerca de 10 s @ 128 kbps. O head é auto-decodificável: o `FragmentedMp4Extractor` lê sequencialmente, sem buscar o fim do arquivo **[inferido do comportamento do ExoPlayer]**.
 - Em `serveHeadAndTail`, os headers HTTP e os bytes do head são escritos e recebem `flush()` **antes** de `awaitTailStream(entry.videoId)`. O ExoPlayer recebe cerca de 10 s de áudio imediatamente.
@@ -56,7 +56,7 @@ Divergências entre a descrição do problema e o código real:
 
 - `cacheHeadFromStream` dispara o `prefetchHead` nativo de 160 KB **antes** do play.
 - `prefetchOnTouch` faz o mesmo assim que a URL resolve.
-- O resultado são 2 handshakes TLS e 2 downloads paralelos ao mesmo CDN `googlevideo`, simultâneos ao ExoPlayer.
+- O resultado são 2 handshakes TLS e 2 downloads paralelos ao mesmo CDN de mídia, simultâneos ao ExoPlayer.
 - O proxy usa `HttpURLConnection` (HTTP/1.1), sem pré-conexão.
 
 ### Métrica atual
@@ -68,7 +68,7 @@ Divergências entre a descrição do problema e o código real:
 ### Riscos de "HIT falso" (gap/erro percebido como lentidão)
 
 1. **Corrida em `prepareTailStream`**: ele cancela um `deferred` pendente. Se executar depois que o ExoPlayer já aguarda a cauda, o stream é truncado após o head. O resultado é `PlaybackError` seguido de recuperação audível (baixa probabilidade **[inferido]**).
-2. **Mismatch de `contentLength`**: `find(itag === 140)` pega o primeiro formato. Se a resposta trouxer variantes 140 e 140-DRC, os tamanhos podem divergir entre o pre-warm e o play. Nesse caso, o proxy remove o head e trunca o stream **[inferido, verificar respostas reais]**.
+2. **Mismatch de `contentLength`**: se o provedor retornar variantes diferentes de áudio entre o pre-warm e o play, os tamanhos podem divergir. Nesse caso, o proxy remove o head e trunca o stream **[inferido, verificar respostas reais]**.
 3. **Boot**: antes de `initGenjutsuProxy` resolver, `hasCachedHead()` retorna `false` e todo toque vira MISS.
 
 ---
@@ -90,8 +90,8 @@ Divergências entre a descrição do problema e o código real:
 
 | # | Vilão | ms |
 |---|---|---|
-| 1 | Round-trip InnerTube `/player` (+ TLS se o pool estiver ocioso) + parse do JSON | 250–800 |
-| 2 | Conexão do ExoPlayer ao `googlevideo` (DNS/TCP/TLS/TTFB, host único por vídeo, HTTP/1.1) | 150–500 |
+| 1 | Round-trip de resolução de stream do provedor (+ TLS se o pool estiver ocioso) + parse do JSON | 250–800 |
+| 2 | Conexão do ExoPlayer ao CDN de mídia (DNS/TCP/TLS/TTFB, HTTP/1.1) | 150–500 |
 | 3 | Download duplicado do head competindo por banda | 50–200 |
 | 4 | Re-render da lista (`setSearchResults`) pré-play | 0–80 |
 | 5 | Bridge + pipeline do ExoPlayer (igual ao HIT) | 80–270 |
@@ -125,9 +125,9 @@ Divergências entre a descrição do problema e o código real:
 
 1. **Proxy também no MISS**: tee de 160 KB para o head cache em conexão única. Elimina o download duplicado, faz todo play popular o cache e dá observabilidade total.
 2. **Abertura especulativa no `onPressIn`**: quando a URL é conhecida, o proxy pré-abre o upstream e bufferiza os primeiros KB em RAM.
-3. **OkHttp** (pool compartilhado, HTTP/2, keep-alive) + pré-conexão ao host `googlevideo`.
+3. **OkHttp** (pool compartilhado, HTTP/2, keep-alive) + pré-conexão ao host do CDN de mídia.
 4. **Disco fora do request path**: `touch` assíncrono e LRU em RAM dos ~10 heads mais quentes (cerca de 1,6 MB).
-5. **Robustez**: `prepareTailStream` não deve cancelar um `deferred` aguardado; seleção determinística de formato (não-DRC), gravando itag/xtags na meta.
+5. **Robustez**: `prepareTailStream` não deve cancelar um `deferred` aguardado; seleção determinística de formato de áudio, gravando metadados do formato na meta.
 6. **Avaliar `maxCacheSize: 0`** após o item 1 (as URLs assinadas tornam o `SimpleCache` quase inútil).
 
 ### Fase 3 — Tier "URL-only"

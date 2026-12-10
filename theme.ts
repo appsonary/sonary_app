@@ -3,7 +3,7 @@
  *
  * Sistema de Design Tokens do Sonary
  *
- * Filosofia: "Deep Dark Mode & Atmospheric Gradients" + Detalhes Emil Kowalski
+ * Filosofia: "Deep Dark Mode & Atmospheric Gradients" + Micro-interações táteis
  */
 
 export const colors = {
@@ -110,7 +110,7 @@ export const dimensions = {
 } as const;
 
 export const transitions = {
-  // Emil Kowalski: Active feedback scale
+  // Feedback tátil de pressão ativa
   pressScale: 0.97,
   // Easing curvas
   easeOut: 'cubic-bezier(0.22, 1, 0.36, 1)',
@@ -136,7 +136,7 @@ export function getEaseOutCubic(easingMod?: {
     : undefined;
 }
 
-/** Curva suave estilo drawer/YTM (cubic-bezier 0.32, 0.72, 0, 1) para abrir/recolher por clique. */
+/** Curva suave estilo drawer (cubic-bezier 0.32, 0.72, 0, 1) para abrir/recolher por clique. */
 export function getPlayerMorphEasing(easingMod?: {
   bezier?: (x1: number, y1: number, x2: number, y2: number) => (t: number) => number;
   out?: (fn: (t: number) => number) => (t: number) => number;

@@ -379,6 +379,7 @@ const LETTERBOX_PERSIST_DEBOUNCE_MS = 300;
 const detectedLetterboxCache = new Map<string, boolean>();
 const LOCAL_DEVICE_ARTWORK_URI_REGEX = /(?:^|\/)(?:local_artwork|local_track_covers)\//i;
 let installedExtensionLetterboxSubstrings: string[] = [];
+let installedExtensionRangeParamHosts: string[] = [];
 let letterboxCacheHydrated = false;
 let letterboxCacheHydratePromise: Promise<void> | null = null;
 let letterboxPersistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -398,6 +399,26 @@ export function setInstalledExtensionLetterboxSubstrings(
   installedExtensionLetterboxSubstrings = substrings
     .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     .map((s) => s.trim().toLowerCase());
+}
+
+/**
+ * Registra padrões de host declarados em `manifest.syncRules.rangeParamHosts` da extensão instalada
+ * para otimização genérica de parâmetro `range=0-(len-1)` em streams HTTP compatíveis.
+ */
+export function setInstalledExtensionRangeParamHosts(
+  hosts?: readonly string[] | null
+): void {
+  if (!Array.isArray(hosts) || hosts.length === 0) {
+    installedExtensionRangeParamHosts = [];
+    return;
+  }
+  installedExtensionRangeParamHosts = hosts
+    .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+    .map((h) => h.trim().toLowerCase());
+}
+
+export function getInstalledExtensionRangeParamHosts(): readonly string[] {
+  return installedExtensionRangeParamHosts;
 }
 
 function matchesInstalledExtensionLetterbox(uri: string): boolean {
@@ -545,6 +566,7 @@ export function resetDetectedLetterboxCacheForTest(): void {
   }
   detectedLetterboxCache.clear();
   installedExtensionLetterboxSubstrings = [];
+  installedExtensionRangeParamHosts = [];
   letterboxCacheHydrated = false;
   letterboxCacheHydratePromise = null;
 }

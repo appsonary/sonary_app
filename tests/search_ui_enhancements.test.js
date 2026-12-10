@@ -308,7 +308,7 @@ test('Search UI: Search list and TrackCard rows span full width without stacked 
     q === 'one metalica'
       ? [
         {
-          id: 'track_ytm_1',
+          id: 'track_search_1',
           title: 'One (Live)',
           artist: 'Metallica',
           duration: 446,

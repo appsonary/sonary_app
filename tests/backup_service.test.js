@@ -1207,7 +1207,6 @@ test('Backup preview: verifies downloaded files in bounded chunks across >32 off
 test('Backup export & restore: includes configured media provider URL, validates origin, and auto-activates on restore (with offline fallback)', async () => {
   const { getTestExtensionFixture } = require('./helpers/extensionFixture');
   const {
-    DEV_PROVISIONAL_MANIFEST_URL,
     getExtensionManagerSnapshot,
     inspectExtensionFromUrl,
     installReviewedExtension,
@@ -1215,7 +1214,11 @@ test('Backup export & restore: includes configured media provider URL, validates
     uninstallExtension,
   } = require('../services/mediaExtensionManager');
 
-  const { manifest: realManifest, bundle: realBundle } = getTestExtensionFixture();
+  const {
+    manifest: realManifest,
+    bundle: realBundle,
+    manifestUrl: testManifestUrl,
+  } = getTestExtensionFixture();
 
   const originalFetch = global.fetch;
   global.fetch = async (url) => {
@@ -1230,7 +1233,7 @@ test('Backup export & restore: includes configured media provider URL, validates
 
   try {
     // 1. Instala fonte, cria playlist e gera backup
-    const review = await inspectExtensionFromUrl(DEV_PROVISIONAL_MANIFEST_URL);
+    const review = await inspectExtensionFromUrl(testManifestUrl);
     await installReviewedExtension(review);
     const pl = await createPlaylist('Mix Backup Fonte');
     await addTrackToPlaylist(pl.id, {
@@ -1242,13 +1245,13 @@ test('Backup export & restore: includes configured media provider URL, validates
     });
 
     const payload = await buildBackupPayload();
-    assert.strictEqual(payload.data.mediaProvider?.manifestUrl, DEV_PROVISIONAL_MANIFEST_URL);
+    assert.strictEqual(payload.data.mediaProvider?.manifestUrl, testManifestUrl);
     assert.strictEqual(payload.data.mediaProvider?.name, realManifest.name);
 
     // Preview expõe nome e URL da fonte
     const normalized = validateAndNormalizeBackupJson(JSON.stringify(payload));
     const preview = await getBackupPreview(normalized);
-    assert.strictEqual(preview.mediaProviderUrl, DEV_PROVISIONAL_MANIFEST_URL);
+    assert.strictEqual(preview.mediaProviderUrl, testManifestUrl);
     assert.strictEqual(preview.mediaProviderName, realManifest.name);
 
     // URL não-GitHub maliciosa no JSON é descartada silenciosamente na fronteira de confiança
@@ -1271,7 +1274,7 @@ test('Backup export & restore: includes configured media provider URL, validates
     assert.strictEqual(restored.mediaProviderStatus, 'restored');
     assert.strictEqual(
       getExtensionManagerSnapshot().installed?.manifestUrl,
-      DEV_PROVISIONAL_MANIFEST_URL
+      testManifestUrl
     );
     assert.strictEqual(getExtensionManagerSnapshot().installed?.enabled, true);
 

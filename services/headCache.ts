@@ -618,7 +618,7 @@ export async function initGenjutsuProxy(): Promise<{
               isRealConnectionType(lastActiveConnectionType) &&
               lastActiveConnectionType !== nextType
             ) {
-              // Troca Wi-Fi <-> 4G muda o IP público e invalida assinaturas ip= do googlevideo.com
+              // Troca Wi-Fi <-> 4G muda o IP público e invalida URLs assinadas por IP do servidor de mídia
               invalidateSignedStreamsOnNetworkChange();
             }
             lastActiveConnectionType = nextType;
