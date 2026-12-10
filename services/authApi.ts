@@ -25,9 +25,7 @@ export interface AuthUser {
 }
 
 export interface AuthSessionResponse {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
+  token: string;
   user: AuthUser;
 }
 
@@ -58,7 +56,6 @@ export class AuthApiError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 12_000;
-const REFRESH_TIMEOUT_MS = 25_000;
 const LOGOUT_TIMEOUT_MS = 4_000;
 
 let baseUrlOverrideForTest: string | null = null;
@@ -201,22 +198,14 @@ function parseSessionResponse(raw: unknown): AuthSessionResponse {
   const obj = raw as Record<string, unknown>;
   const accessToken = typeof obj.accessToken === 'string' ? obj.accessToken.trim() : '';
   const refreshToken = typeof obj.refreshToken === 'string' ? obj.refreshToken.trim() : '';
+  const token = accessToken || refreshToken;
   const user = normalizeAuthUser(obj.user);
-  const expiresIn =
-    typeof obj.expiresIn === 'number' && Number.isFinite(obj.expiresIn) && obj.expiresIn > 0
-      ? obj.expiresIn
-      : 900;
 
-  if (!accessToken || !refreshToken || !user) {
+  if (!token || !user) {
     throw new AuthApiError('Resposta de sessão incompleta do servidor.', 500, 'server');
   }
 
-  return {
-    accessToken,
-    refreshToken,
-    expiresIn,
-    user,
-  };
+  return { token, user };
 }
 
 function classifyHttpError(status: number, serverMessage?: string): AuthApiError {
@@ -250,7 +239,7 @@ async function requestJson<T>(
   path: string,
   options: {
     method: 'GET' | 'POST' | 'DELETE';
-    accessToken?: string;
+    sessionToken?: string;
     body?: Record<string, unknown>;
     timeoutMs?: number;
   }
@@ -270,8 +259,8 @@ async function requestJson<T>(
     Accept: 'application/json',
     'Cache-Control': 'no-store',
   };
-  if (options.accessToken) {
-    headers.Authorization = `Bearer ${options.accessToken}`;
+  if (options.sessionToken) {
+    headers.Authorization = `Bearer ${options.sessionToken}`;
   }
   let serializedBody: string | undefined;
   if (options.body !== undefined) {
@@ -339,19 +328,10 @@ export async function loginWithGoogleIdToken(idToken: string): Promise<AuthSessi
   return parseSessionResponse(data);
 }
 
-export async function refreshAuthSession(refreshToken: string): Promise<AuthSessionResponse> {
-  const data = await requestJson<unknown>('/api/v1/auth/refresh', {
-    method: 'POST',
-    body: { refreshToken },
-    timeoutMs: REFRESH_TIMEOUT_MS,
-  });
-  return parseSessionResponse(data);
-}
-
-export async function fetchAuthenticatedUser(accessToken: string): Promise<AuthUser> {
+export async function fetchAuthenticatedUser(sessionToken: string): Promise<AuthUser> {
   const data = await requestJson<{ user?: unknown }>('/api/v1/me', {
     method: 'GET',
-    accessToken,
+    sessionToken,
   });
   const user = normalizeAuthUser(data?.user);
   if (!user) {
@@ -363,10 +343,10 @@ export async function fetchAuthenticatedUser(accessToken: string): Promise<AuthU
 /**
  * Envia o check-in diário mínimo (DAU) enviando exclusivamente o Bearer token, sem payload.
  */
-export async function sendDailyCheckin(accessToken: string): Promise<DailyCheckinResponse> {
+export async function sendDailyCheckin(sessionToken: string): Promise<DailyCheckinResponse> {
   const data = await requestJson<{ ok?: unknown; date?: unknown }>('/api/v1/checkin', {
     method: 'POST',
-    accessToken,
+    sessionToken,
   });
   const date =
     typeof data?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date.trim())
@@ -375,17 +355,18 @@ export async function sendDailyCheckin(accessToken: string): Promise<DailyChecki
   return { ok: true, date };
 }
 
-export async function logoutAuthSession(refreshToken: string): Promise<void> {
+export async function logoutAuthSession(sessionToken: string): Promise<void> {
+  // Backend mantém o campo "refreshToken" no body por compatibilidade com APKs antigos
   await requestJson<{ ok?: boolean }>('/api/v1/auth/logout', {
     method: 'POST',
-    body: { refreshToken },
+    body: { refreshToken: sessionToken },
     timeoutMs: LOGOUT_TIMEOUT_MS,
   });
 }
 
-export async function deleteAuthenticatedAccount(accessToken: string): Promise<void> {
+export async function deleteAuthenticatedAccount(sessionToken: string): Promise<void> {
   await requestJson<{ ok?: boolean }>('/api/v1/account', {
     method: 'DELETE',
-    accessToken,
+    sessionToken,
   });
 }

@@ -466,8 +466,7 @@ test('SideDrawerMenu: Vercel-style account footer when authenticated, profile op
       plan: 'pro',
       createdAt: '2026-12-05T18:00:00.000Z',
     },
-    accessToken: 'at-drawer',
-    refreshToken: 'rt-drawer',
+    sessionToken: 'perm-drawer-token',
   });
 
   const calls = [];

@@ -32,13 +32,13 @@ const {
   GOOGLE_WEB_CLIENT_ID,
   hydrateAuthSession,
   isAuthEnabled,
+  LEGACY_ACCESS_TOKEN_KEY,
+  LEGACY_REFRESH_TOKEN_KEY,
   performDailyCheckinIfNeeded,
   PRIVACY_URL,
   PROD_API_BASE_URL,
-  refreshSessionSingleFlight,
   resetAuthForTest,
-  SECURE_ACCESS_TOKEN_KEY,
-  SECURE_REFRESH_TOKEN_KEY,
+  SECURE_SESSION_TOKEN_KEY,
   signInWithGoogle,
   signOutAccount,
   syncAuthenticatedProfile,
@@ -211,7 +211,7 @@ test('BRT date helper converts UTC timestamps to America/Sao_Paulo YYYY-MM-DD', 
   assert.strictEqual(getTodayBrtDate(new Date('2026-12-09T03:00:00.000Z')), '2026-12-09');
 });
 
-test('Google Sign-In: sends idToken with Web Client ID, stores tokens ONLY in SecureStore, and marks today check-in', async () => {
+test('Google Sign-In: sends idToken with Web Client ID, stores single permanent token ONLY in SecureStore, and marks today check-in', async () => {
   secureStoreMock.__reset();
   resetAuthForTest({ authenticated: false });
 
@@ -222,9 +222,9 @@ test('Google Sign-In: sends idToken with Web Client ID, stores tokens ONLY in Se
       assert.strictEqual(init.method, 'POST');
       assert.deepStrictEqual(JSON.parse(init.body), { idToken: 'mock-google-id-token' });
       return makeJsonResponse(200, {
-        accessToken: 'jwt-access-1',
-        refreshToken: 'opaque-refresh-1',
-        expiresIn: 900,
+        accessToken: 'perm-session-token-1',
+        refreshToken: 'perm-session-token-1',
+        expiresIn: 315360000,
         user: SAMPLE_USER,
       });
     }
@@ -240,17 +240,18 @@ test('Google Sign-In: sends idToken with Web Client ID, stores tokens ONLY in Se
   const gState = googleSignInMock.__getState();
   assert.strictEqual(gState.configuredParams.webClientId, GOOGLE_WEB_CLIENT_ID);
 
-  // Verify tokens stored exclusively in SecureStore
+  // Verify single permanent token stored exclusively in SecureStore (no legacy keys)
   const secureAll = secureStoreMock.__getAll();
-  assert.strictEqual(secureAll[SECURE_ACCESS_TOKEN_KEY], 'jwt-access-1');
-  assert.strictEqual(secureAll[SECURE_REFRESH_TOKEN_KEY], 'opaque-refresh-1');
+  assert.deepStrictEqual(secureAll, {
+    [SECURE_SESSION_TOKEN_KEY]: 'perm-session-token-1',
+  });
 
-  // Verify tokens are NEVER stored in SQLite app_settings
+  // Verify token is NEVER stored in SQLite app_settings
   const rawCachedUser = await getAppSetting(AUTH_CACHED_USER_KEY);
-  assert.ok(rawCachedUser && !rawCachedUser.includes('jwt-access-1'));
-  assert.ok(!rawCachedUser.includes('opaque-refresh-1'));
-  assert.strictEqual(await getAppSetting(SECURE_ACCESS_TOKEN_KEY), null);
-  assert.strictEqual(await getAppSetting(SECURE_REFRESH_TOKEN_KEY), null);
+  assert.ok(rawCachedUser && !rawCachedUser.includes('perm-session-token-1'));
+  assert.strictEqual(await getAppSetting(SECURE_SESSION_TOKEN_KEY), null);
+  assert.strictEqual(await getAppSetting(LEGACY_ACCESS_TOKEN_KEY), null);
+  assert.strictEqual(await getAppSetting(LEGACY_REFRESH_TOKEN_KEY), null);
 
   // Login already marks today's DAU check-in -> no redundant /api/v1/checkin call
   const todayBrt = getTodayBrtDate();
@@ -302,76 +303,48 @@ test('Google Sign-In handles user cancellation, offline state, and 403 blocked a
   assert.deepStrictEqual(secureStoreMock.__getAll(), {});
 });
 
-test('Single-flight refresh lock: 5 concurrent 401s trigger ONLY ONE /api/v1/auth/refresh and immediately rotate refreshToken', async () => {
+test('Legacy migration (v1.0.29/v1.0.30 -> permanent token): promotes legacy opaque refreshToken, deletes old keys, and authenticates without re-login or /refresh', async () => {
   secureStoreMock.__reset();
-  resetAuthForTest({
-    authenticated: true,
-    user: SAMPLE_USER,
-    accessToken: 'expired-at',
-    refreshToken: 'rt-v1',
-    lastCheckinDate: '2026-12-01',
+  resetAuthForTest({ authenticated: false });
+
+  // Simula usuário já logado na v1.0.30 (JWT antigo em accessToken + token opaco válido em refreshToken)
+  await secureStoreMock.setItemAsync(LEGACY_ACCESS_TOKEN_KEY, 'eyJhbGciOiJIUzI1NiJ9.legacy-jwt.sig');
+  await secureStoreMock.setItemAsync(LEGACY_REFRESH_TOKEN_KEY, 'opaque-legacy-session-token');
+
+  const snap = await hydrateAuthSession({
+    rawCachedUser: JSON.stringify(SAMPLE_USER),
+    rawLastCheckinDate: '2026-12-08',
   });
 
-  let refreshCallCount = 0;
-  let meCallCount = 0;
+  assert.strictEqual(snap.status, 'authenticated');
+  assert.strictEqual(snap.user?.email, SAMPLE_USER.email);
+  assert.deepStrictEqual(secureStoreMock.__getAll(), {
+    [SECURE_SESSION_TOKEN_KEY]: 'opaque-legacy-session-token',
+  });
 
+  const seenAuthHeaders = [];
   global.fetch = async (url, init) => {
-    if (url === `${DEV_EMULATOR_API_BASE_URL}/api/v1/auth/refresh`) {
-      refreshCallCount += 1;
-      const body = JSON.parse(init.body);
-      assert.strictEqual(body.refreshToken, 'rt-v1');
-      // Simulate async latency so all concurrent 401s collide on the lock
-      await new Promise((r) => setTimeout(r, 25));
-      return makeJsonResponse(200, {
-        accessToken: 'fresh-at-v2',
-        refreshToken: 'rt-v2',
-        expiresIn: 900,
-        user: { ...SAMPLE_USER, plan: 'pro' },
-      });
+    if (url.endsWith('/api/v1/auth/refresh')) {
+      throw new Error('App não deve mais chamar /api/v1/auth/refresh');
     }
     if (url === `${DEV_EMULATOR_API_BASE_URL}/api/v1/me`) {
-      meCallCount += 1;
-      if (init.headers.Authorization === 'Bearer expired-at') {
-        return makeJsonResponse(401, { error: 'Token expirado.' });
-      }
-      if (init.headers.Authorization === 'Bearer fresh-at-v2') {
-        return makeJsonResponse(200, { user: { ...SAMPLE_USER, plan: 'pro' } });
-      }
+      seenAuthHeaders.push(init?.headers?.Authorization);
+      return makeJsonResponse(200, { user: { ...SAMPLE_USER, plan: 'pro' } });
     }
     throw new Error(`Unexpected request: ${url}`);
   };
 
-  const results = await Promise.all([
-    executeAuthorizedRequest(fetchAuthenticatedUser),
-    executeAuthorizedRequest(fetchAuthenticatedUser),
-    executeAuthorizedRequest(fetchAuthenticatedUser),
-    executeAuthorizedRequest(fetchAuthenticatedUser),
-    executeAuthorizedRequest(fetchAuthenticatedUser),
-  ]);
-
-  assert.strictEqual(refreshCallCount, 1, 'Deve disparar exatamente 1 refresh para 5 401s concorrentes');
-  assert.strictEqual(meCallCount, 10, '5 falhas 401 + 5 retries com o novo token');
-  assert.strictEqual(results.length, 5);
-  assert.strictEqual(results[0].plan, 'pro');
-
-  // Verify token rotation persisted immediately to SecureStore + DAU updated
-  assert.strictEqual(secureStoreMock.__getAll()[SECURE_REFRESH_TOKEN_KEY], 'rt-v2');
-  assert.strictEqual(secureStoreMock.__getAll()[SECURE_ACCESS_TOKEN_KEY], 'fresh-at-v2');
-  assert.strictEqual(getAuthState().lastCheckinDate, getTodayBrtDate());
-
-  // Staggered 401 arriving after refresh already finished must reuse fresh-at-v2 without another refresh
-  const reusedToken = await refreshSessionSingleFlight('expired-at');
-  assert.strictEqual(reusedToken, 'fresh-at-v2');
-  assert.strictEqual(refreshCallCount, 1);
+  const synced = await executeAuthorizedRequest(fetchAuthenticatedUser);
+  assert.strictEqual(synced.plan, 'pro');
+  assert.deepStrictEqual(seenAuthHeaders, ['Bearer opaque-legacy-session-token']);
 });
 
-test('Offline-first: network/timeout/5xx errors NEVER clear local session, while explicit 401/403 terminate session', async () => {
+test('Offline-first: network/timeout/5xx errors NEVER clear local session, while explicit 401/403 terminate session without calling /refresh', async () => {
   secureStoreMock.__reset();
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-1',
-    refreshToken: 'rt-1',
+    sessionToken: 'perm-tok-1',
     lastCheckinDate: '2026-12-01',
   });
 
@@ -381,37 +354,46 @@ test('Offline-first: network/timeout/5xx errors NEVER clear local session, while
   };
   await syncAuthenticatedProfile();
   assert.strictEqual(getAuthState().status, 'authenticated');
-  assert.strictEqual(secureStoreMock.__getAll()[SECURE_REFRESH_TOKEN_KEY], 'rt-1');
+  assert.strictEqual(secureStoreMock.__getAll()[SECURE_SESSION_TOKEN_KEY], 'perm-tok-1');
 
-  // 2. 500 server error on /refresh -> stays authenticated
-  global.fetch = async (url) => {
-    if (url.endsWith('/api/v1/me')) return makeJsonResponse(401, { error: 'Expirado' });
-    if (url.endsWith('/api/v1/auth/refresh')) return makeJsonResponse(503, { error: 'Indisponível' });
-    throw new Error(url);
+  // 2. Timeout (AbortError) on /me -> stays authenticated
+  global.fetch = async () => {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
   };
   await syncAuthenticatedProfile();
   assert.strictEqual(getAuthState().status, 'authenticated');
-  assert.strictEqual(secureStoreMock.__getAll()[SECURE_REFRESH_TOKEN_KEY], 'rt-1');
+  assert.strictEqual(secureStoreMock.__getAll()[SECURE_SESSION_TOKEN_KEY], 'perm-tok-1');
 
-  // 3. Explicit 401 on /refresh -> clears session and sets notice
+  // 3. 500/503 server error on /me -> stays authenticated
+  global.fetch = async () => makeJsonResponse(503, { error: 'Indisponível' });
+  await syncAuthenticatedProfile();
+  assert.strictEqual(getAuthState().status, 'authenticated');
+  assert.strictEqual(secureStoreMock.__getAll()[SECURE_SESSION_TOKEN_KEY], 'perm-tok-1');
+
+  // 4. Explicit 401 on /me -> clears session immediately with notice (zero /refresh calls)
+  let refreshCalls = 0;
   global.fetch = async (url) => {
-    if (url.endsWith('/api/v1/me')) return makeJsonResponse(401, { error: 'Expirado' });
     if (url.endsWith('/api/v1/auth/refresh')) {
-      return makeJsonResponse(401, { error: 'Sessão revogada por segurança.' });
+      refreshCalls += 1;
+    }
+    if (url.endsWith('/api/v1/me')) {
+      return makeJsonResponse(401, { error: 'Sessão inválida ou encerrada.' });
     }
     throw new Error(url);
   };
   await syncAuthenticatedProfile();
+  assert.strictEqual(refreshCalls, 0);
   assert.strictEqual(getAuthState().status, 'unauthenticated');
-  assert.strictEqual(getAuthState().notice, 'Sessão revogada por segurança.');
+  assert.strictEqual(getAuthState().notice, 'Sessão inválida ou encerrada.');
   assert.deepStrictEqual(secureStoreMock.__getAll(), {});
 
-  // 4. Explicit 403 (blocked) on /me -> clears session immediately with blocked notice
+  // 5. Explicit 403 (blocked) on /me -> clears session immediately with blocked notice
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-2',
-    refreshToken: 'rt-2',
+    sessionToken: 'perm-tok-2',
   });
   global.fetch = async () => makeJsonResponse(403, { error: 'Conta suspensa.' });
   await syncAuthenticatedProfile();
@@ -425,8 +407,7 @@ test('Daily check-in (DAU): sends Bearer-only POST with no body, skips once conf
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-dau',
-    refreshToken: 'rt-dau',
+    sessionToken: 'perm-tok-dau',
     lastCheckinDate: '2026-12-07',
   });
 
@@ -456,7 +437,7 @@ test('Daily check-in (DAU): sends Bearer-only POST with no body, skips once conf
   assert.strictEqual(requests[1].url, `${DEV_EMULATOR_API_BASE_URL}/api/v1/checkin`);
   assert.strictEqual(requests[1].method, 'POST');
   assert.strictEqual(requests[1].body, undefined, 'Check-in não pode enviar payload de dados');
-  assert.strictEqual(requests[1].headers.Authorization, 'Bearer at-dau');
+  assert.strictEqual(requests[1].headers.Authorization, 'Bearer perm-tok-dau');
   assert.strictEqual(getAuthState().lastCheckinDate, '2026-12-08');
   assert.strictEqual(await getAppSetting(AUTH_LAST_CHECKIN_DATE_KEY), '2026-12-08');
 
@@ -470,7 +451,7 @@ test('Daily check-in (DAU): sends Bearer-only POST with no body, skips once conf
   assert.strictEqual(getAuthState().lastCheckinDate, '2026-12-09');
 });
 
-test('Logout and Delete Account clear auth tokens but preserve local playlists and downloaded tracks', async () => {
+test('Logout and Delete Account send expected token contracts, clear SecureStore, and preserve local playlists/downloads', async () => {
   await createPlaylist('Minha Playlist Offline');
   await saveDownloadedTrack({
     id: 'trk-local-1',
@@ -482,12 +463,30 @@ test('Logout and Delete Account clear auth tokens but preserve local playlists a
     downloadedAt: Date.now(),
   });
 
-  // 1. Offline logout still succeeds and keeps SQLite music data intact
+  // 1a. Online logout sends POST /api/v1/auth/logout with { refreshToken: <permanent-token> }
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-out',
-    refreshToken: 'rt-out',
+    sessionToken: 'perm-out-online',
+  });
+  let logoutBody = null;
+  global.fetch = async (url, init) => {
+    if (url === `${DEV_EMULATOR_API_BASE_URL}/api/v1/auth/logout` && init.method === 'POST') {
+      logoutBody = JSON.parse(init.body);
+      return makeJsonResponse(200, { ok: true });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  await signOutAccount();
+  assert.deepStrictEqual(logoutBody, { refreshToken: 'perm-out-online' });
+  assert.strictEqual(getAuthState().status, 'unauthenticated');
+  assert.deepStrictEqual(secureStoreMock.__getAll(), {});
+
+  // 1b. Offline logout still succeeds and keeps SQLite music data intact
+  resetAuthForTest({
+    authenticated: true,
+    user: SAMPLE_USER,
+    sessionToken: 'perm-out-offline',
   });
   await setNetworkOfflineImmediate(true);
   await signOutAccount();
@@ -496,19 +495,18 @@ test('Logout and Delete Account clear auth tokens but preserve local playlists a
   assert.ok((await getPlaylists()).some((p) => p.name === 'Minha Playlist Offline'));
   assert.strictEqual((await getDownloadedTracks()).length, 1);
 
-  // 2. Delete Account calls DELETE /api/v1/account, revokes Google access, and preserves local music
+  // 2. Delete Account calls DELETE /api/v1/account with Bearer permanent token, revokes Google access, and preserves local music
   await setNetworkOfflineImmediate(false);
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-del',
-    refreshToken: 'rt-del',
+    sessionToken: 'perm-del-token',
   });
 
   let deleteCalled = false;
   global.fetch = async (url, init) => {
     if (url === `${DEV_EMULATOR_API_BASE_URL}/api/v1/account` && init.method === 'DELETE') {
-      assert.strictEqual(init.headers.Authorization, 'Bearer at-del');
+      assert.strictEqual(init.headers.Authorization, 'Bearer perm-del-token');
       deleteCalled = true;
       return makeJsonResponse(200, { ok: true });
     }
@@ -531,9 +529,9 @@ test('UI Flow: mandatory LoginScreen gate on fresh start, legal links, login int
   global.fetch = async (url) => {
     if (url === `${DEV_EMULATOR_API_BASE_URL}/api/v1/auth/google`) {
       return makeJsonResponse(200, {
-        accessToken: 'jwt-ui-1',
-        refreshToken: 'rt-ui-1',
-        expiresIn: 900,
+        accessToken: 'perm-ui-1',
+        refreshToken: 'perm-ui-1',
+        expiresIn: 315360000,
         user: SAMPLE_USER,
       });
     }
@@ -572,10 +570,9 @@ test('UI Flow: mandatory LoginScreen gate on fresh start, legal links, login int
   );
   assert.ok(tree.root.findByProps({ testID: 'bottom-nav-fade' }));
 
-  // Simulate cold start OFFLINE with persisted SecureStore tokens -> enters player directly
+  // Simulate cold start OFFLINE with persisted SecureStore token -> enters player directly
   resetAuthForTest({ authenticated: false });
-  await secureStoreMock.setItemAsync(SECURE_ACCESS_TOKEN_KEY, 'jwt-ui-1');
-  await secureStoreMock.setItemAsync(SECURE_REFRESH_TOKEN_KEY, 'rt-ui-1');
+  await secureStoreMock.setItemAsync(SECURE_SESSION_TOKEN_KEY, 'perm-ui-1');
   await setNetworkOfflineImmediate(true);
 
   let offlineTree;
@@ -594,8 +591,7 @@ test('SettingsModal Account UI: renders user info, plan badge, logout, and expli
   resetAuthForTest({
     authenticated: true,
     user: { ...SAMPLE_USER, plan: 'pro' },
-    accessToken: 'at-settings',
-    refreshToken: 'rt-settings',
+    sessionToken: 'perm-settings',
   });
 
   let deleteRequestCount = 0;
@@ -651,8 +647,7 @@ test('App foreground lifecycle triggers silent profile sync and DAU check-in whe
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-fg',
-    refreshToken: 'rt-fg',
+    sessionToken: 'perm-fg',
     lastCheckinDate: '2026-12-01',
   });
 
@@ -694,8 +689,7 @@ test('SettingsModal Logout UI requires explicit confirmation (with offline warni
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-set-out',
-    refreshToken: 'rt-set-out',
+    sessionToken: 'perm-set-out',
   });
 
   let closed = 0;
@@ -757,8 +751,7 @@ test('App E2E Logout from SideDrawerMenu stops playback via resetPlayer, returns
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-e2e-out',
-    refreshToken: 'rt-e2e-out',
+    sessionToken: 'perm-e2e-out',
   });
   global.fetch = async () => makeJsonResponse(200, { ok: true });
 
@@ -808,53 +801,39 @@ test('App E2E Logout from SideDrawerMenu stops playback via resetPlayer, returns
   tree.unmount();
 });
 
-test('syncSessionOnResume serializes /me -> /checkin and skips /checkin when /refresh already recorded today DAU', async () => {
+test('syncSessionOnResume serializes /me -> /checkin under single-flight without calling /refresh', async () => {
   secureStoreMock.__reset();
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'expired-resume-at',
-    refreshToken: 'rt-resume-1',
+    sessionToken: 'perm-resume-tok',
     lastCheckinDate: '2026-12-01',
   });
 
   const calls = [];
   global.fetch = async (url, init) => {
     calls.push({ url, auth: init?.headers?.Authorization });
+    if (url.endsWith('/api/v1/auth/refresh')) {
+      throw new Error('/auth/refresh não deve mais ser chamado');
+    }
     if (url.endsWith('/api/v1/me')) {
-      if (init?.headers?.Authorization === 'Bearer expired-resume-at') {
-        return makeJsonResponse(401, { error: 'Expirado' });
-      }
+      await new Promise((r) => setTimeout(r, 15));
       return makeJsonResponse(200, { user: SAMPLE_USER });
     }
-    if (url.endsWith('/api/v1/auth/refresh')) {
-      await new Promise((r) => setTimeout(r, 15));
-      return makeJsonResponse(200, {
-        accessToken: 'fresh-resume-at',
-        refreshToken: 'rt-resume-2',
-        expiresIn: 900,
-        user: SAMPLE_USER,
-      });
-    }
     if (url.endsWith('/api/v1/checkin')) {
-      throw new Error('/checkin não deveria ser chamado após /refresh já registrar o DAU de hoje');
+      return makeJsonResponse(200, { ok: true, date: getTodayBrtDate() });
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
 
-  // Chamadas simultâneas (ex.: AppState + NetInfo) compartilham 1 única sincronização
+  // Chamadas simultâneas (ex.: AppState + NetInfo) compartilham 1 única sincronização sequencial
   await Promise.all([syncSessionOnResume(), syncSessionOnResume()]);
 
-  assert.strictEqual(
-    calls.filter((c) => c.url.endsWith('/api/v1/auth/refresh')).length,
-    1,
-    'Deve disparar exatamente 1 /refresh'
-  );
-  assert.strictEqual(
-    calls.filter((c) => c.url.endsWith('/api/v1/checkin')).length,
-    0,
-    'Não deve disparar /checkin redundante após /refresh'
-  );
+  assert.strictEqual(calls.length, 2);
+  assert.ok(calls[0].url.endsWith('/api/v1/me'));
+  assert.ok(calls[1].url.endsWith('/api/v1/checkin'));
+  assert.strictEqual(calls[0].auth, 'Bearer perm-resume-tok');
+  assert.strictEqual(calls[1].auth, 'Bearer perm-resume-tok');
   assert.strictEqual(getAuthState().lastCheckinDate, getTodayBrtDate());
 });
 
@@ -863,8 +842,7 @@ test('AppState foreground sync ignores inactive -> active overlays and triggers 
   resetAuthForTest({
     authenticated: true,
     user: SAMPLE_USER,
-    accessToken: 'at-appstate',
-    refreshToken: 'rt-appstate',
+    sessionToken: 'perm-appstate',
     lastCheckinDate: getTodayBrtDate(),
   });
 
@@ -905,11 +883,10 @@ test('AppState foreground sync ignores inactive -> active overlays and triggers 
   tree.unmount();
 });
 
-test('Keystore resilience: transient SecureStore read failure preserves cached session and partial write updates memoryRefreshToken', async () => {
+test('Keystore resilience: transient SecureStore read failure preserves cached session without logging out', async () => {
   secureStoreMock.__reset();
   resetAuthForTest({ authenticated: false });
 
-  // 1. Erro transitório no SecureStore durante hydrateAuthSession não pode deslogar nem apagar cachedUser
   const originalGetItem = secureStoreMock.getItemAsync;
   secureStoreMock.getItemAsync = async () => {
     throw new Error('Android Keystore temporarily locked');
@@ -923,49 +900,5 @@ test('Keystore resilience: transient SecureStore read failure preserves cached s
     assert.strictEqual(snap.user?.email, SAMPLE_USER.email);
   } finally {
     secureStoreMock.getItemAsync = originalGetItem;
-  }
-
-  // 2. Se salvar accessToken falhar após salvar o novo refreshToken, a RAM já deve apontar para rt-v2
-  secureStoreMock.__reset();
-  resetAuthForTest({
-    authenticated: true,
-    user: SAMPLE_USER,
-    accessToken: 'at-old',
-    refreshToken: 'rt-v1',
-  });
-
-  const originalSetItem = secureStoreMock.setItemAsync;
-  let failAccessWrite = true;
-  secureStoreMock.setItemAsync = async (key, value) => {
-    if (key === SECURE_ACCESS_TOKEN_KEY && failAccessWrite) {
-      failAccessWrite = false;
-      throw new Error('Transient Keystore write failure on accessToken');
-    }
-    return originalSetItem(key, value);
-  };
-
-  const sentRefreshTokens = [];
-  global.fetch = async (url, init) => {
-    if (url.endsWith('/api/v1/auth/refresh')) {
-      const body = JSON.parse(init.body);
-      sentRefreshTokens.push(body.refreshToken);
-      return makeJsonResponse(200, {
-        accessToken: sentRefreshTokens.length === 1 ? 'at-v2' : 'at-v3',
-        refreshToken: sentRefreshTokens.length === 1 ? 'rt-v2' : 'rt-v3',
-        expiresIn: 900,
-        user: SAMPLE_USER,
-      });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-
-  try {
-    await assert.rejects(() => refreshSessionSingleFlight('at-old'));
-    // Próxima tentativa deve usar rt-v2 (já salvo), NUNCA reenviar rt-v1
-    const nextToken = await refreshSessionSingleFlight('at-old');
-    assert.strictEqual(nextToken, 'at-v3');
-    assert.deepStrictEqual(sentRefreshTokens, ['rt-v1', 'rt-v2']);
-  } finally {
-    secureStoreMock.setItemAsync = originalSetItem;
   }
 });
