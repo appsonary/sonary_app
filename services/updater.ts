@@ -9,7 +9,7 @@ const appJson = require('../app.json') as {
 
 export const GITHUB_REPO = 'appsonary/sonary_app';
 export const FALLBACK_MANIFEST_URL = 'https://appsonary.com/releases/latest.json';
-export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 export const UPDATER_DOWNLOAD_EVENT = 'SonaryUpdaterDownloadChanged';
 const UPDATER_LAST_CHECK_KEY = 'updater_last_check_at';
 const UPDATER_AVAILABLE_RELEASE_KEY = 'updater_available_release';
@@ -358,24 +358,29 @@ export async function checkForAppUpdate(
       );
       if (backupRes?.ok) {
         release = parseLatestManifest(backupRes.data, repo);
-        lastErrorMessage = null;
+        if (release) {
+          lastErrorMessage = null;
+        } else if (!lastErrorMessage) {
+          lastErrorMessage = 'Manifesto de atualização inválido.';
+        }
+      } else if (backupRes && !lastErrorMessage) {
+        lastErrorMessage = `Servidor de atualizações retornou HTTP ${backupRes.status}.`;
       }
     }
 
-    if (!release && lastErrorMessage) {
-      return {
-        status: 'error',
-        installed,
-        error: lastErrorMessage,
-      };
+    if (!release) {
+      if (lastErrorMessage) {
+        return {
+          status: 'error',
+          installed,
+          error: lastErrorMessage,
+        };
+      }
+      // Sem release válida (ex.: rascunho/upload incompleto): preserva cache e não ativa throttle
+      return { status: 'up_to_date', installed };
     }
 
     await setAppSetting(UPDATER_LAST_CHECK_KEY, String(nowMs)).catch(() => {});
-
-    if (!release) {
-      await clearCachedAvailableUpdate().catch(() => {});
-      return { status: 'up_to_date', installed };
-    }
 
     if (!isNewerRelease(installed, release)) {
       await clearCachedAvailableUpdate().catch(() => {});

@@ -107,7 +107,7 @@ test('Updater: compareSemver, isNewerRelease e isTrustedGitHubUrl', () => {
   );
 });
 
-test('Updater: checkForAppUpdate lê latest.json, aplica throttle de 24h e persiste release disponível no SQLite', async () => {
+test('Updater: checkForAppUpdate lê latest.json, aplica throttle de 15min e persiste release disponível no SQLite', async () => {
   NativeModules.SonaryAppUpdater = {
     getInstalledVersion: async () => ({ versionName: '1.0.1', versionCode: 3 }),
   };
@@ -142,13 +142,21 @@ test('Updater: checkForAppUpdate lê latest.json, aplica throttle de 24h e persi
   assert.ok(cachedAfterAuto);
   assert.strictEqual(cachedAfterAuto.versionName, '1.2.0');
 
-  // Segunda chamada dentro de 24h sem force deve respeitar throttle SEM apagar cache
+  // Segunda chamada dentro de 15min sem force deve respeitar throttle SEM apagar cache
   const throttled = await checkForAppUpdate({ fetchImpl: fetchMock, nowMs: t0 + 60_000 });
   assert.strictEqual(throttled.status, 'throttled');
   assert.strictEqual(calls, 1);
   const cachedDuringThrottle = await getCachedAvailableUpdate();
   assert.ok(cachedDuringThrottle);
   assert.strictEqual(cachedDuringThrottle.versionName, '1.2.0');
+
+  // Após 15min sem force, novo cold start volta a consultar o servidor
+  const afterWindow = await checkForAppUpdate({
+    fetchImpl: fetchMock,
+    nowMs: t0 + 15 * 60 * 1000,
+  });
+  assert.strictEqual(afterWindow.status, 'update_available');
+  assert.strictEqual(calls, 2);
 
   // Checagem manual (force: true) com versão ainda mais nova sobrescreve o cache
   remoteVersion = { versionName: '1.3.0', versionCode: 6 };
@@ -1439,5 +1447,183 @@ test('Updater: fallback de backup em appsonary.com funciona quando GitHub falha 
     assert.strictEqual(generated.manifest.releaseUrl, 'https://releases.appsonary.com/');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', async () => {
+  const { UPDATE_CHECK_INTERVAL_MS } = require('../services/updater');
+  assert.strictEqual(UPDATE_CHECK_INTERVAL_MS, 15 * 60 * 1000);
+
+  NativeModules.SonaryAppUpdater = {
+    getInstalledVersion: async () => ({ versionName: '1.0.5', versionCode: 7 }),
+  };
+
+  const existingRelease = {
+    versionName: '1.2.0',
+    versionCode: 8,
+    apkName: 'sonary-pro-v1.2.0.apk',
+    apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.2.0/sonary-pro-v1.2.0.apk',
+    sha256: null,
+    sizeBytes: 35 * 1024 * 1024,
+    releaseNotes: 'Persistida antes da falha.',
+    releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.2.0',
+  };
+  await saveCachedAvailableUpdate(existingRelease);
+
+  // 1. GitHub falha (403) + backup responde 200 mas com manifesto malformado -> erro, preserva cache e não grava throttle
+  const t0 = 1_700_010_000_000;
+  const malformedRes = await checkForAppUpdate({
+    nowMs: t0,
+    fetchImpl: async (url) => {
+      if (String(url).includes('appsonary.com')) {
+        return { ok: true, status: 200, json: async () => ({ versionName: '', apkUrl: 'http://evil.invalid' }) };
+      }
+      return { ok: false, status: 403, json: async () => ({}) };
+    },
+  });
+  assert.strictEqual(malformedRes.status, 'error');
+  assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
+
+  // 2. GitHub API retorna release ainda em rascunho (sem APK) + backup 404 -> erro, preserva cache e não grava throttle
+  const draftAnd404 = await checkForAppUpdate({
+    nowMs: t0 + 1_000,
+    fetchImpl: async (url) => {
+      if (String(url).includes('api.github.com')) {
+        return { ok: true, status: 200, json: async () => ({ draft: true, tag_name: 'v1.3.0', assets: [] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  assert.strictEqual(draftAnd404.status, 'error');
+  assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
+
+  // 3. Sem fallback + release em rascunho -> retorna up_to_date sem apagar cache nem ativar throttle
+  const draftOnly = await checkForAppUpdate({
+    nowMs: t0 + 2_000,
+    fallbackManifestUrl: null,
+    fetchImpl: async (url) => {
+      if (String(url).includes('api.github.com')) {
+        return { ok: true, status: 200, json: async () => ({ draft: true, tag_name: 'v1.3.0', assets: [] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  assert.strictEqual(draftOnly.status, 'up_to_date');
+  assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
+
+  // 4. Próxima checagem logo depois (sem force) não está bloqueada por throttle
+  const recovered = await checkForAppUpdate({
+    nowMs: t0 + 3_000,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        versionName: '1.3.0',
+        versionCode: 9,
+        apkName: 'sonary-pro-v1.3.0.apk',
+        apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.3.0/sonary-pro-v1.3.0.apk',
+        sha256: null,
+        sizeBytes: 36 * 1024 * 1024,
+        releaseNotes: 'Recuperada.',
+      }),
+    }),
+  });
+  assert.strictEqual(recovered.status, 'update_available');
+  assert.strictEqual(recovered.release.versionName, '1.3.0');
+});
+
+test('Updater App: cold start offline reexecuta check na reconexão e aguarda outros modais fecharem antes de abrir UpdateModal', async () => {
+  const App = require('../App').default;
+  const netInfoMock = require('./mocks/netInfoMock');
+  const { startNetworkMonitor } = require('../services/networkStatus');
+  const originalFetch = global.fetch;
+  const originalSetTimeout = global.setTimeout;
+  const scheduledUpdateChecks = [];
+
+  global.setTimeout = (fn, delay, ...args) => {
+    if (delay === 3500) {
+      scheduledUpdateChecks.push(() => fn(...args));
+      return { unref() {} };
+    }
+    return originalSetTimeout(fn, delay, ...args);
+  };
+
+  let fetchCalls = 0;
+  global.fetch = async (url) => {
+    fetchCalls += 1;
+    assert.ok(String(url).endsWith('/releases/latest/download/latest.json'));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        versionName: '1.5.0',
+        versionCode: 12,
+        apkName: 'sonary-pro-v1.5.0.apk',
+        apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.5.0/sonary-pro-v1.5.0.apk',
+        sha256: null,
+        sizeBytes: 39 * 1024 * 1024,
+        releaseNotes: 'Descoberta após reconectar.',
+        releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.5.0',
+      }),
+    };
+  };
+
+  NativeModules.SonaryAppUpdater = {
+    getInstalledVersion: async () => ({ versionName: '1.0.5', versionCode: 7 }),
+    getDownloadState: async () => ({ status: 'idle', progress: 0 }),
+  };
+
+  // Inicia offline antes do cold start
+  netInfoMock.__emitNetInfoState({ isConnected: false, isInternetReachable: false, type: 'none' });
+  startNetworkMonitor();
+  await global.flushPromises();
+
+  let appTree;
+  try {
+    await actAsync(async () => {
+      appTree = renderer.create(React.createElement(App));
+    });
+
+    // Dispara timer de 3,5s ainda offline -> não chama rede e marca retry na reconexão
+    assert.strictEqual(scheduledUpdateChecks.length, 1);
+    await actAsync(async () => {
+      scheduledUpdateChecks[0]();
+    });
+    assert.strictEqual(fetchCalls, 0);
+    assert.ok(!getAllText(appTree.root).includes('Atualização disponível'));
+
+    // Usuário abre o menu lateral (outro overlay/modal aberto) antes de reconectar
+    const menuBtn = appTree.root.find(
+      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Abrir menu'
+    );
+    await actAsync(async () => {
+      menuBtn.props.onPress();
+    });
+
+    // Internet volta -> check roda automaticamente, descobre v1.5.0 mas aguarda menu fechar
+    await actAsync(async () => {
+      netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'wifi' });
+    });
+    assert.strictEqual(fetchCalls, 1);
+    assert.ok(!getAllText(appTree.root).includes('Atualização disponível'));
+
+    // Usuário fecha o menu lateral -> UpdateModal abre automaticamente
+    const closeDrawerBtn = appTree.root.find(
+      (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Fechar menu'
+    );
+    await actAsync(async () => {
+      closeDrawerBtn.props.onPress();
+    });
+    const finalText = getAllText(appTree.root);
+    assert.ok(finalText.includes('Atualização disponível'));
+    assert.ok(finalText.includes('v1.5.0'));
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.fetch = originalFetch;
+    if (appTree) {
+      await actAsync(async () => {
+        appTree.unmount();
+      });
+    }
   }
 });

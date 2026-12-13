@@ -586,11 +586,16 @@ export default function App() {
   const [updateDownloadState, setUpdateDownloadState] = useState<UpdateDownloadState | null>(null);
   const [installedAppVersion, setInstalledAppVersion] = useState<InstalledAppVersion | null>(null);
   const [isUpdateModalVisible, setIsUpdateModalVisible] = useState(false);
+  const [pendingAutoUpdatePrompt, setPendingAutoUpdatePrompt] = useState(false);
   const [autoInstallUpdateOnOpen, setAutoInstallUpdateOnOpen] = useState(false);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
   const hasAutoPromptedUpdateRef = useRef(false);
   const updateDownloadStatusRef = useRef<UpdateDownloadState['status']>('idle');
+  const isAppMountedRef = useRef(true);
+  const autoUpdateCheckInFlightRef = useRef(false);
+  const needsUpdateCheckOnReconnectRef = useRef(false);
+  const hasOtherModalOpenRef = useRef(false);
   const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
   const [favoriteTrackIds, setFavoriteTrackIds] = useState<Set<string>>(new Set());
   const [isCurrentFavorite, setIsCurrentFavorite] = useState(false);
@@ -680,6 +685,7 @@ export default function App() {
         setIsDrawerVisible(false);
         setIsNowPlayingVisible(false);
         setIsDevMenuVisible(false);
+        setPendingAutoUpdatePrompt(false);
         setOptimisticTrack(null);
         setRestoredSession(null);
         setPlayerQueue([]);
@@ -1332,6 +1338,48 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toastMessage, toastVariant]);
 
+  const runAutoUpdateCheck = useCallback(async () => {
+    if (autoUpdateCheckInFlightRef.current) return;
+    if (isCurrentlyOffline()) {
+      needsUpdateCheckOnReconnectRef.current = true;
+      return;
+    }
+    autoUpdateCheckInFlightRef.current = true;
+    try {
+      const res = await checkForAppUpdate();
+      if (!isAppMountedRef.current) return;
+      setInstalledAppVersion(res.installed);
+      if (res.status === 'update_available') {
+        needsUpdateCheckOnReconnectRef.current = false;
+        setAvailableUpdate(res.release);
+        if (
+          !hasAutoPromptedUpdateRef.current &&
+          updateDownloadStatusRef.current !== 'downloading'
+        ) {
+          hasAutoPromptedUpdateRef.current = true;
+          if (hasOtherModalOpenRef.current) {
+            setPendingAutoUpdatePrompt(true);
+          } else {
+            setIsUpdateModalVisible(true);
+          }
+        }
+      } else if (res.status === 'up_to_date') {
+        needsUpdateCheckOnReconnectRef.current = false;
+        if (res.release) {
+          setAvailableUpdate(null);
+        }
+      } else if (res.status === 'error') {
+        needsUpdateCheckOnReconnectRef.current = true;
+      } else {
+        needsUpdateCheckOnReconnectRef.current = false;
+      }
+    } catch {
+      needsUpdateCheckOnReconnectRef.current = true;
+    } finally {
+      autoUpdateCheckInFlightRef.current = false;
+    }
+  }, []);
+
   // Monitoramento contínuo de conectividade (NetInfo + telemetria passiva HTTP/Player)
   useEffect(() => {
     const syncSnapshot = (snap: ReturnType<typeof getNetworkSnapshot>) => {
@@ -1348,6 +1396,9 @@ export default function App() {
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
         void syncSessionOnResume();
         void ensureDefaultExtensionInstalledIfNeeded();
+        if (needsUpdateCheckOnReconnectRef.current) {
+          void runAutoUpdateCheck();
+        }
       }
 
       if (snap.status === 'weak' && snap.weakAlertId > lastWeakAlertRef.current) {
@@ -1359,7 +1410,7 @@ export default function App() {
     const unsubscribe = subscribeNetworkStatus(syncSnapshot);
     syncSnapshot(getNetworkSnapshot());
     return unsubscribe;
-  }, [showToast]);
+  }, [showToast, runAutoUpdateCheck]);
 
   // Telemetria passiva de buffering contínuo em streams remotos e pausa do pre-warmer Genjutsu
   useEffect(() => {
@@ -1696,6 +1747,7 @@ export default function App() {
 
   useEffect(() => {
     let isMounted = true;
+    isAppMountedRef.current = true;
     const isFastTestBoot = Boolean(
       (globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
     );
@@ -1845,7 +1897,11 @@ export default function App() {
                 !hasAutoPromptedUpdateRef.current
               ) {
                 hasAutoPromptedUpdateRef.current = true;
-                setIsUpdateModalVisible(true);
+                if (hasOtherModalOpenRef.current) {
+                  setPendingAutoUpdatePrompt(true);
+                } else {
+                  setIsUpdateModalVisible(true);
+                }
               }
             });
           }
@@ -2128,28 +2184,12 @@ export default function App() {
 
     scheduleBootTimer(() => {
       void cleanupCachedUpdateApks();
-      void checkForAppUpdate()
-        .then((res) => {
-          if (!isMounted) return;
-          setInstalledAppVersion(res.installed);
-          if (res.status === 'update_available') {
-            setAvailableUpdate(res.release);
-            if (
-              !hasAutoPromptedUpdateRef.current &&
-              updateDownloadStatusRef.current !== 'downloading'
-            ) {
-              hasAutoPromptedUpdateRef.current = true;
-              setIsUpdateModalVisible(true);
-            }
-          } else if (res.status === 'up_to_date') {
-            setAvailableUpdate(null);
-          }
-        })
-        .catch(() => {});
+      void runAutoUpdateCheck();
     }, 3500);
 
     return () => {
       isMounted = false;
+      isAppMountedRef.current = false;
       for (const t of bootTimers) {
         clearTimeout(t);
       }
@@ -2668,12 +2708,16 @@ export default function App() {
         const res = await checkForAppUpdate({ force: true });
         setInstalledAppVersion(res.installed);
         if (res.status === 'update_available') {
+          needsUpdateCheckOnReconnectRef.current = false;
           hasAutoPromptedUpdateRef.current = true;
           setAvailableUpdate(res.release);
           setUpdateCheckError(null);
           setIsUpdateModalVisible(true);
         } else if (res.status === 'up_to_date') {
-          setAvailableUpdate(null);
+          needsUpdateCheckOnReconnectRef.current = false;
+          if (res.release) {
+            setAvailableUpdate(null);
+          }
           setUpdateCheckError(null);
           if (!openModal) {
             showToast(`Você já está na versão mais recente (v${res.installed.versionName})`, 'success');
@@ -2690,6 +2734,34 @@ export default function App() {
     },
     [availableUpdate, isCheckingUpdates, showToast]
   );
+
+  const hasOtherModalOpen = Boolean(
+    (isNowPlayingVisible && activeTrack) ||
+    isAddToPlaylistVisible ||
+    isDownloadQueueVisible ||
+    isSettingsModalVisible ||
+    isBackupModalVisible ||
+    isExtensionModalVisible ||
+    editingLocalTrack ||
+    pickedPlaylistImport ||
+    (isDevMode && isDevMenuVisible) ||
+    isDrawerVisible
+  );
+  hasOtherModalOpenRef.current = hasOtherModalOpen;
+
+  useEffect(() => {
+    if (!pendingAutoUpdatePrompt || hasOtherModalOpen) return;
+    if (
+      !availableUpdate ||
+      updateDownloadStatusRef.current === 'downloading' ||
+      isUpdateModalVisible
+    ) {
+      setPendingAutoUpdatePrompt(false);
+      return;
+    }
+    setPendingAutoUpdatePrompt(false);
+    setIsUpdateModalVisible(true);
+  }, [pendingAutoUpdatePrompt, hasOtherModalOpen, availableUpdate, isUpdateModalVisible]);
 
   const hasBlockingModalOpen = Boolean(
     (isNowPlayingVisible && activeTrack) ||
