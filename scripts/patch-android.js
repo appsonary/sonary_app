@@ -19,6 +19,7 @@ const { execSync } = require('child_process');
 const { applyBlackSplashTheme } = require('../plugins/withAndroidStartupFix');
 const { patchTrackPlayerMusicService } = require('../plugins/withTrackPlayerFGS');
 const { applyBackgroundDownloadPatches } = require('../plugins/withBackgroundDownloads');
+const { applyPlaylistImportFGSPatches } = require('../plugins/withPlaylistImportFGS');
 const { applyReleaseSigningPatch } = require('../plugins/withReleaseSigning');
 const { applyAppUpdaterPatches } = require('../plugins/withAppUpdater');
 const { applyLocalMediaLibraryPatches } = require('../plugins/withLocalMediaLibrary');
@@ -419,6 +420,14 @@ if (applyBackgroundDownloadPatches(PROJECT_ROOT)) {
   console.log('[SonaryPro] ✅ Background Downloads: WorkManager, FGS dataSync e módulo nativo aplicados.');
 } else {
   console.log('[SonaryPro] ✔️ Background Downloads: Já está atualizado.');
+}
+
+// 4f-2. Patch: Foreground Service nativo para importação de playlists em segundo plano
+if (applyPlaylistImportFGSPatches(PROJECT_ROOT)) {
+  patchesApplied++;
+  console.log('[SonaryPro] ✅ Playlist Import FGS: Serviço dataSync, notificação silenciosa e módulo nativo aplicados.');
+} else {
+  console.log('[SonaryPro] ✔️ Playlist Import FGS: Já está atualizado.');
 }
 
 // 4g. Patch: Assinatura oficial de Release (env vars ou release-signing.properties)

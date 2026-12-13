@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   FlatList,
+  Modal,
   StyleProp,
   StyleSheet,
   Text,
@@ -10,14 +12,20 @@ import {
   ViewStyle,
 } from 'react-native';
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronRight,
   FileDown,
+  FileJson,
+  Globe,
   Heart,
   ListMusic,
   Plus,
   X,
 } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
+import { ExternalImportSource } from '../services/api';
+import { ExternalImportJobState } from '../services/externalImportQueue';
 import {
   FAVORITES_PLAYLIST_ID,
   PlaylistSummary,
@@ -25,8 +33,9 @@ import {
 import { MaterialTextInput } from './MaterialTextInput';
 import { SearchPillInput } from './SearchBarSection';
 import { PlaylistCover } from './PlaylistCover';
+import { useBottomSheetController } from './sheetMotion';
 import { theme } from '../theme';
-import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
+import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
 
 const QUICK_CREATE_MAX_LENGTH = 50;
 
@@ -59,6 +68,11 @@ export interface LibrarySectionProps {
   onPrefetchPlaylist?: (playlistId: string) => void;
   onImportPlaylist?: () => void;
   isImportingPlaylist?: boolean;
+  externalImportSources?: ExternalImportSource[];
+  onImportExternalService?: () => void;
+  externalImportJob?: ExternalImportJobState | null;
+  onOpenExternalImportStatus?: () => void;
+  onDismissExternalImportBanner?: () => void;
 }
 
 export const LibrarySection: React.FC<LibrarySectionProps> = ({
@@ -73,8 +87,47 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
   onPrefetchPlaylist,
   onImportPlaylist,
   isImportingPlaylist = false,
+  externalImportSources = [],
+  onImportExternalService,
+  externalImportJob = null,
+  onOpenExternalImportStatus,
+  onDismissExternalImportBanner,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [isImportSheetVisible, setIsImportSheetVisible] = useState(false);
+
+  const hasExternalSources = Boolean(
+    externalImportSources.length > 0 && onImportExternalService
+  );
+
+  useEffect(() => {
+    if (!hasExternalSources && isImportSheetVisible) {
+      setIsImportSheetVisible(false);
+    }
+  }, [hasExternalSources, isImportSheetVisible]);
+
+  useBackModalLock(isImportSheetVisible);
+
+  const {
+    translateY: importSheetTranslateY,
+    backdropOpacity: importSheetBackdropOpacity,
+    onModalShow: onImportSheetShow,
+    dismissSheet: dismissImportSheet,
+    panResponder: importSheetPanResponder,
+  } = useBottomSheetController({
+    visible: isImportSheetVisible,
+    onClose: () => setIsImportSheetVisible(false),
+    initialOffset: 280,
+    dismissOffset: 340,
+  });
+
+  const handlePressImportButton = () => {
+    if (hasExternalSources) {
+      setIsImportSheetVisible(true);
+      return;
+    }
+    onImportPlaylist?.();
+  };
 
   useBackHandler(
     searchQuery.trim().length > 0,
@@ -106,13 +159,13 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
       <View style={styles.playlistTabHeader}>
         <Text style={styles.sectionHeaderTitle}>Sua Biblioteca</Text>
         <View style={styles.headerActions}>
-          {onImportPlaylist && (
+          {(onImportPlaylist || hasExternalSources) && (
             <TouchableOpacity
               style={[
                 styles.importPlaylistButton,
                 isImportingPlaylist && styles.importPlaylistButtonDisabled,
               ]}
-              onPress={onImportPlaylist}
+              onPress={handlePressImportButton}
               disabled={isImportingPlaylist}
               activeOpacity={0.7}
               accessibilityRole="button"
@@ -196,6 +249,116 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
           </View>
         </View>
       )}
+
+      {/* Banner compacto de importação externa em segundo plano / conclusão */}
+      {externalImportJob && externalImportJob.status !== 'idle' && (() => {
+        const isRunning = externalImportJob.status === 'running';
+        const isPaused = externalImportJob.status === 'paused_offline';
+        const isCancelled = externalImportJob.status === 'cancelled';
+        const isFinished = externalImportJob.status === 'completed' || isCancelled;
+        const activePl =
+          externalImportJob.playlists[externalImportJob.activePlaylistIndex] ??
+          externalImportJob.playlists[0] ??
+          null;
+        const doneCount = activePl?.resolvedIndices.length ?? 0;
+        const totalCount = activePl?.tracks.length ?? 0;
+        const pct = totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0;
+        const pendingConfirmCount = externalImportJob.lowConfidenceItems.filter(
+          (i) => !i.resolvedTrackId
+        ).length;
+
+        const bannerTitle = isRunning
+          ? `Sincronizando ${activePl?.name || 'playlist'}`
+          : isPaused
+            ? 'Sincronização pausada'
+            : isCancelled
+              ? 'Importação cancelada'
+              : 'Importação concluída';
+
+        const bannerSubtitle = isRunning
+          ? `${doneCount} de ${totalCount} ${totalCount === 1 ? 'música' : 'músicas'} • Em segundo plano`
+          : isPaused
+            ? 'Retoma automaticamente ao reconectar'
+            : pendingConfirmCount > 0
+              ? `${pendingConfirmCount} ${
+                  pendingConfirmCount === 1 ? 'música para confirmar' : 'músicas para confirmar'
+                }`
+              : `${externalImportJob.playlistsImported} ${
+                  externalImportJob.playlistsImported === 1
+                    ? 'playlist importada'
+                    : 'playlists importadas'
+                }`;
+
+        return (
+          <View style={styles.importBannerWrapper} testID="library-external-import-banner">
+            <View
+              style={[
+                styles.importBannerCard,
+                isPaused && styles.importBannerCardPaused,
+              ]}
+            >
+              <View style={styles.importBannerRow}>
+                <TouchableOpacity
+                  style={styles.importBannerMainPress}
+                  onPress={() => onOpenExternalImportStatus?.()}
+                  activeOpacity={0.78}
+                  accessibilityRole="button"
+                  accessibilityLabel={bannerTitle}
+                  testID="library-external-import-banner-press"
+                >
+                  <View style={styles.importBannerIconWrap}>
+                    {isRunning ? (
+                      <ActivityIndicator size="small" color={theme.colors.brandPrimary} />
+                    ) : isPaused || isCancelled ? (
+                      <AlertTriangle color={theme.colors.warning} size={18} />
+                    ) : (
+                      <CheckCircle2 color="#4ADE80" size={18} />
+                    )}
+                  </View>
+
+                  <View style={styles.importBannerInfo}>
+                    <Text style={styles.importBannerTitle} numberOfLines={1}>
+                      {bannerTitle}
+                    </Text>
+                    <Text style={styles.importBannerSubtitle} numberOfLines={1}>
+                      {bannerSubtitle}
+                    </Text>
+                  </View>
+
+                  {!(isFinished && onDismissExternalImportBanner) && (
+                    <ChevronRight color="#AAAAAA" size={18} />
+                  )}
+                </TouchableOpacity>
+
+                {isFinished && onDismissExternalImportBanner && (
+                  <TouchableOpacity
+                    style={styles.importBannerDismissBtn}
+                    onPress={() => onDismissExternalImportBanner()}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Dispensar aviso de importação"
+                    testID="library-external-import-banner-dismiss"
+                  >
+                    <X color="#AAAAAA" size={16} />
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {(isRunning || isPaused) && (
+                <View style={styles.importBannerProgressTrack}>
+                  <View
+                    style={[
+                      styles.importBannerProgressFill,
+                      isPaused && styles.importBannerProgressFillPaused,
+                      { width: `${pct}%` },
+                    ]}
+                  />
+                </View>
+              )}
+            </View>
+          </View>
+        );
+      })()}
 
       {/* Barra de Pesquisa de Playlists */}
       {playlists.length > 0 && (
@@ -307,6 +470,101 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
           }
         />
       )}
+
+      {/* Menu de folha (bottom sheet) para escolher origem da importação */}
+      <Modal
+        visible={isImportSheetVisible}
+        transparent
+        animationType="none"
+        statusBarTranslucent
+        onShow={onImportSheetShow}
+        onRequestClose={() => dismissImportSheet()}
+      >
+        <Animated.View
+          style={[styles.importSheetBackdrop, { opacity: importSheetBackdropOpacity }]}
+        >
+          <TouchableOpacity
+            style={StyleSheet.absoluteFillObject}
+            activeOpacity={1}
+            onPress={() => dismissImportSheet()}
+            accessibilityRole="button"
+            accessibilityLabel="Fechar opções de importação"
+          />
+          <Animated.View
+            style={[
+              styles.importSheetContainer,
+              { transform: [{ translateY: importSheetTranslateY }] },
+            ]}
+            testID="library-import-options-sheet"
+          >
+            <View
+              style={styles.importSheetDragArea}
+              {...importSheetPanResponder.panHandlers}
+            >
+              <View style={styles.importSheetDragHandle} />
+            </View>
+
+            <View
+              style={styles.importSheetHeader}
+              {...importSheetPanResponder.panHandlers}
+            >
+              <View style={styles.importSheetHeaderInfo}>
+                <Text style={styles.importSheetHeaderTitle}>Importar playlist</Text>
+              </View>
+              <TouchableOpacity
+                style={styles.importSheetCloseBtn}
+                onPress={() => dismissImportSheet()}
+                accessibilityRole="button"
+                accessibilityLabel="Fechar"
+              >
+                <X color="#AAAAAA" size={20} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.importSheetDivider} />
+
+            <View style={styles.importSheetOptionsList}>
+              {onImportPlaylist && (
+                <TouchableOpacity
+                  style={styles.importSheetOptionRow}
+                  onPress={() => dismissImportSheet(() => onImportPlaylist())}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Importar de arquivo"
+                  testID="library-import-option-file"
+                >
+                  <FileJson color="#E4E4E7" size={20} />
+                  <View style={styles.importSheetOptionTextCol}>
+                    <Text style={styles.importSheetOptionTitle}>Importar de arquivo</Text>
+                    <Text style={styles.importSheetOptionSubtitle} numberOfLines={1}>
+                      Arquivo .json exportado pelo Sonary
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
+
+              {hasExternalSources && (
+                <TouchableOpacity
+                  style={styles.importSheetOptionRow}
+                  onPress={() => dismissImportSheet(() => onImportExternalService?.())}
+                  activeOpacity={0.65}
+                  accessibilityRole="button"
+                  accessibilityLabel="Importar de serviço"
+                  testID="library-import-option-service"
+                >
+                  <Globe color="#E4E4E7" size={20} />
+                  <View style={styles.importSheetOptionTextCol}>
+                    <Text style={styles.importSheetOptionTitle}>Importar de serviço</Text>
+                    <Text style={styles.importSheetOptionSubtitle} numberOfLines={1}>
+                      {externalImportSources.map((s) => s.name).join(' • ')}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
+            </View>
+          </Animated.View>
+        </Animated.View>
+      </Modal>
     </View>
   );
 };
@@ -334,6 +592,155 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 2,
     paddingBottom: 12,
+  },
+  importBannerWrapper: {
+    paddingHorizontal: 16,
+    paddingTop: 2,
+    paddingBottom: 10,
+  },
+  importBannerCard: {
+    backgroundColor: theme.colors.card,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    overflow: 'hidden',
+  },
+  importBannerCardPaused: {
+    borderColor: 'rgba(255, 193, 7, 0.35)',
+  },
+  importBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingRight: 8,
+  },
+  importBannerMainPress: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 12,
+    paddingRight: 6,
+    paddingVertical: 11,
+    gap: 10,
+  },
+  importBannerIconWrap: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  importBannerInfo: {
+    flex: 1,
+  },
+  importBannerTitle: {
+    color: theme.colors.textPrimary,
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  importBannerSubtitle: {
+    color: theme.colors.textSecondary,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  importBannerDismissBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  importBannerProgressTrack: {
+    height: 2.5,
+    width: '100%',
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  importBannerProgressFill: {
+    height: '100%',
+    backgroundColor: theme.colors.brandPrimary,
+  },
+  importBannerProgressFillPaused: {
+    backgroundColor: theme.colors.warning,
+  },
+  importSheetBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.72)',
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+  },
+  importSheetContainer: {
+    backgroundColor: theme.colors.card,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    marginBottom: -72,
+    paddingBottom: 92,
+    borderTopWidth: 1,
+    borderColor: theme.colors.borderSubtle,
+  },
+  importSheetDragArea: {
+    alignItems: 'center',
+    paddingVertical: 10,
+  },
+  importSheetDragHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+  },
+  importSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 2,
+    paddingBottom: 10,
+    gap: 10,
+  },
+  importSheetHeaderInfo: {
+    flex: 1,
+  },
+  importSheetHeaderTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  importSheetCloseBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  importSheetDivider: {
+    height: 1,
+    backgroundColor: theme.colors.borderSubtle,
+    marginHorizontal: 20,
+    marginBottom: 4,
+  },
+  importSheetOptionsList: {
+    paddingHorizontal: 20,
+    paddingTop: 2,
+    paddingBottom: 6,
+    gap: 2,
+  },
+  importSheetOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 54,
+    paddingVertical: 13,
+    gap: 16,
+  },
+  importSheetOptionTextCol: {
+    flex: 1,
+  },
+  importSheetOptionTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '500',
+  },
+  importSheetOptionSubtitle: {
+    color: theme.colors.textSecondary,
+    fontSize: 12.5,
+    marginTop: 2,
   },
   headerActions: {
     flexDirection: 'row',

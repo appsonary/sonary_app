@@ -64,6 +64,7 @@ import { BackupModal } from './components/BackupModal';
 import { MediaProviderExtensionModal } from './components/MediaProviderExtensionModal';
 import { MediaProviderWebViewHost } from './components/MediaProviderWebViewHost';
 import { PlaylistImportModal } from './components/PlaylistImportModal';
+import { ExternalImportModal } from './components/ExternalImportModal';
 import { DownloadQueueModal } from './components/DownloadQueueModal';
 import {
   DownloadsSection,
@@ -119,9 +120,11 @@ import {
 import {
   ArtistProfile,
   ArtistSearchResult,
+  ExternalImportSource,
   TrackArtistCredit,
   TrackSummary,
   extractDirectMediaId,
+  getExternalImportSources,
   searchTracksPage,
   getAudioStream,
   invalidateStreamCache,
@@ -148,6 +151,7 @@ import {
   hydrateExtensionBundleAndVerify,
   hydrateExtensionMetadataFast,
   subscribeExtensionManager,
+  validateExternalImportSource,
 } from './services/mediaExtensionManager';
 import {
   setupPlayer,
@@ -334,6 +338,13 @@ import {
   PickedPlaylistResult,
   pickPlaylistFile,
 } from './services/backup';
+import {
+  dismissExternalImportJob,
+  ExternalImportJobState,
+  getExternalImportJobSnapshot,
+  hydrateExternalImportJob,
+  subscribeExternalImportJob,
+} from './services/externalImportQueue';
 import { UpdateModal } from './components/UpdateModal';
 import {
   checkForAppUpdate,
@@ -571,6 +582,17 @@ export default function App() {
   const [pickedPlaylistImport, setPickedPlaylistImport] =
     useState<PickedPlaylistResult | null>(null);
   const [isPickingPlaylistImport, setIsPickingPlaylistImport] = useState(false);
+  const [isExternalImportVisible, setIsExternalImportVisible] = useState(false);
+  const [externalImportSources, setExternalImportSources] = useState<ExternalImportSource[]>([]);
+  const [externalImportJob, setExternalImportJob] = useState<ExternalImportJobState | null>(() =>
+    getExternalImportJobSnapshot()
+  );
+  const refreshExternalImportPlaylistsRef = useRef<() => void>(() => {});
+  const [extensionImportAuthHosts, setExtensionImportAuthHosts] = useState<string[]>(() => {
+    const snap = getExtensionManagerSnapshot();
+    return snap.installed?.enabled ? (snap.installed.manifest.importAuthHosts ?? []) : [];
+  });
+  const [activeProviderId, setActiveProviderId] = useState<string | null>(null);
   const [isDrawerVisible, setIsDrawerVisible] = useState(false);
   const drawerProgress = useRef(new Animated.Value(0)).current;
   const shellDrawerTranslateX = React.useMemo(
@@ -1766,14 +1788,18 @@ export default function App() {
       bootTimers.push(t);
     };
 
-    const unsubProviderState = subscribeMediaProviderState((hasProvider) => {
+    const unsubProviderState = subscribeMediaProviderState((hasProvider, providerId) => {
       batchUiUpdates(() => {
         setHasMediaProvider(hasProvider);
+        setActiveProviderId(providerId);
+        const snap = getExtensionManagerSnapshot();
+        setExtensionImportAuthHosts(
+          snap.installed?.enabled ? (snap.installed.manifest.importAuthHosts ?? []) : []
+        );
         if (hasProvider) {
           setIsExtensionHydrated(true);
           setExtensionRuntimeStatus('active');
         } else {
-          const snap = getExtensionManagerSnapshot();
           setExtensionRuntimeStatus(snap.status === 'active' ? 'not_installed' : snap.status);
         }
       });
@@ -1783,6 +1809,9 @@ export default function App() {
         if (snap.hydrated) {
           setIsExtensionHydrated(true);
         }
+        setExtensionImportAuthHosts(
+          snap.installed?.enabled ? (snap.installed.manifest.importAuthHosts ?? []) : []
+        );
         if (snap.status === 'active' || hasRegisteredMediaProvider()) {
           setHasMediaProvider(true);
           setExtensionRuntimeStatus('active');
@@ -2001,6 +2030,12 @@ export default function App() {
           hasHydratedQueueRef.current = true;
         });
 
+      void hydrateExternalImportJob({
+        isOffline: isCurrentlyOffline(),
+        hasMediaProvider: isMediaProviderAvailable(),
+        onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
+      }).catch(() => {});
+
       if (hasDiscoverySeeds && !isCurrentlyOffline()) {
         void loadDiscoveryHome();
       }
@@ -2084,6 +2119,9 @@ export default function App() {
           setRecentSearchQueries(recentSearches);
           setHasMediaProvider(providerActiveNow);
           setExtensionRuntimeStatus(providerActiveNow ? 'active' : extSnap.status);
+          setExtensionImportAuthHosts(
+            extSnap.installed?.enabled ? (extSnap.installed.manifest.importAuthHosts ?? []) : []
+          );
           setIsExtensionHydrated(true);
           if (localEpoch === discoveryLocalEpochRef.current) {
             setRecentHistoryTracks(recent);
@@ -2124,6 +2162,11 @@ export default function App() {
       setGenjutsuAppActive(nextState === 'active');
       if (nextState === 'active') {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
+        void hydrateExternalImportJob({
+          isOffline: isCurrentlyOffline(),
+          hasMediaProvider: isMediaProviderAvailable(),
+          onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
+        }).catch(() => {});
         if (!isFastTestBoot && cameFromBackground) {
           void syncSessionOnResume();
         }
@@ -2135,9 +2178,28 @@ export default function App() {
       requestNotificationPermission();
     }, 1200);
 
+    const unsubscribeExternalImport = subscribeExternalImportJob((snap) => {
+      if (isMounted) {
+        setExternalImportJob(snap);
+      }
+    });
+
     const unsubscribeUpdateDownload = subscribeUpdateDownload((state) => {
       applyUpdateDownloadState(state);
     });
+
+    const handleImportStatusDeepLink = (url: string | null | undefined) => {
+      if (!isMounted || !url || !url.startsWith('com.sonarypro.app://import-status')) return;
+      setSelectedPlaylistId(null);
+      setPendingTab(null);
+      setActiveTab('playlists');
+      setIsExternalImportVisible(true);
+      void hydrateExternalImportJob({
+        isOffline: isCurrentlyOffline(),
+        hasMediaProvider: isMediaProviderAvailable(),
+        onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
+      }).catch(() => {});
+    };
 
     const handleUpdateDeepLink = (url: string | null | undefined) => {
       if (!isMounted || !url || !url.startsWith('com.sonarypro.app://update')) return;
@@ -2166,7 +2228,10 @@ export default function App() {
 
     try {
       Linking.getInitialURL?.()
-        .then((url) => handleUpdateDeepLink(url))
+        .then((url) => {
+          handleUpdateDeepLink(url);
+          handleImportStatusDeepLink(url);
+        })
         .catch(() => {});
     } catch {
       // ignore
@@ -2177,6 +2242,7 @@ export default function App() {
       updateLinkSub =
         Linking.addEventListener?.('url', (event) => {
           handleUpdateDeepLink(event?.url);
+          handleImportStatusDeepLink(event?.url);
         }) ?? null;
     } catch {
       updateLinkSub = null;
@@ -2194,6 +2260,7 @@ export default function App() {
         clearTimeout(t);
       }
       clearPostPlayQueueTimer();
+      unsubscribeExternalImport();
       unsubscribeUpdateDownload();
       unsubProviderState();
       unsubExtManager();
@@ -2735,6 +2802,52 @@ export default function App() {
     [availableUpdate, isCheckingUpdates, showToast]
   );
 
+  refreshExternalImportPlaylistsRef.current = () => {
+    void (async () => {
+      await loadPlaylists();
+      const favDetail = await getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null);
+      const nextFavIds = new Set<string>(
+        favDetail ? favDetail.tracks.map((t) => t.trackId) : []
+      );
+      setFavoriteTrackIds(nextFavIds);
+      if (activeTrack?.id) {
+        setIsCurrentFavorite(nextFavIds.has(activeTrack.id));
+      }
+    })();
+  };
+
+  useEffect(() => {
+    void hydrateExternalImportJob({
+      isOffline: isNetworkOffline,
+      hasMediaProvider,
+      onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
+    }).catch(() => {});
+  }, [hasMediaProvider, isNetworkOffline]);
+
+  const extensionImportAuthHostsKey = extensionImportAuthHosts.join(',');
+
+  useEffect(() => {
+    if (!hasMediaProvider || extensionImportAuthHosts.length === 0) {
+      setExternalImportSources([]);
+      return;
+    }
+    let cancelled = false;
+    void getExternalImportSources()
+      .then((rawSources) => {
+        if (cancelled) return;
+        const valid = (rawSources || [])
+          .map((item) => validateExternalImportSource(item, extensionImportAuthHosts))
+          .filter((item): item is ExternalImportSource => item !== null);
+        setExternalImportSources(valid);
+      })
+      .catch(() => {
+        if (!cancelled) setExternalImportSources([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasMediaProvider, activeProviderId, extensionImportAuthHostsKey]);
+
   const hasOtherModalOpen = Boolean(
     (isNowPlayingVisible && activeTrack) ||
     isAddToPlaylistVisible ||
@@ -2742,6 +2855,7 @@ export default function App() {
     isSettingsModalVisible ||
     isBackupModalVisible ||
     isExtensionModalVisible ||
+    isExternalImportVisible ||
     editingLocalTrack ||
     pickedPlaylistImport ||
     (isDevMode && isDevMenuVisible) ||
@@ -2769,6 +2883,7 @@ export default function App() {
     isDownloadQueueVisible ||
     isSettingsModalVisible ||
     isUpdateModalVisible ||
+    isExternalImportVisible ||
     (isDevMode && isDevMenuVisible) ||
     isDrawerVisible
   );
@@ -4955,6 +5070,27 @@ export default function App() {
                           }
                         }}
                         isImportingPlaylist={isPickingPlaylistImport}
+                        externalImportSources={externalImportSources}
+                        externalImportJob={externalImportJob}
+                        onOpenExternalImportStatus={() => setIsExternalImportVisible(true)}
+                        onDismissExternalImportBanner={() => void dismissExternalImportJob()}
+                        onImportExternalService={() => {
+                          if (isNetworkOffline) {
+                            showToast(
+                              'Sem conexão com a internet. Conecte-se para importar de um serviço.',
+                              'warning'
+                            );
+                            return;
+                          }
+                          if (!hasMediaProvider) {
+                            showToast(
+                              'Conecte uma fonte de músicas para importar playlists externas.',
+                              'warning'
+                            );
+                            return;
+                          }
+                          setIsExternalImportVisible(true);
+                        }}
                       />
                     </View>
                   )}
@@ -5446,6 +5582,19 @@ export default function App() {
               'success'
             );
           }}
+        />
+
+        {/* Modal de Importação Agnóstica de Playlists Externas */}
+        <ExternalImportModal
+          visible={isExternalImportVisible}
+          sources={externalImportSources}
+          importAuthHosts={extensionImportAuthHosts}
+          hasMediaProvider={hasMediaProvider}
+          isOffline={isNetworkOffline}
+          jobState={externalImportJob}
+          onClose={() => setIsExternalImportVisible(false)}
+          onPlaylistsUpdated={() => refreshExternalImportPlaylistsRef.current()}
+          onShowToast={showToast}
         />
 
         {/* Modal de Fila de Downloads */}

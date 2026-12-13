@@ -6,6 +6,7 @@
 import * as FileSystem from 'expo-file-system';
 import { getAppSetting, setAppSetting } from './database';
 import {
+  ExternalImportSource,
   resetMediaProvider,
   setInstalledExtensionLetterboxSubstrings,
   setInstalledExtensionRangeParamHosts,
@@ -25,6 +26,8 @@ const MAX_MANIFEST_BYTES = 128 * 1024; // 128 KB
 const MAX_BUNDLE_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_FETCH_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MB
 const MAX_ALLOWED_HOSTS = 50;
+export const MAX_IMPORT_AUTH_HOSTS = 20;
+export const MAX_EXTERNAL_IMPORT_SCRIPT_BYTES = 512 * 1024; // 512 KB
 const DEFAULT_EXTENSION_FETCH_TIMEOUT_MS = 10_000;
 
 const ALLOWED_GITHUB_ORIGIN_HOSTS = new Set([
@@ -62,6 +65,7 @@ export interface ExtensionManifest {
   entry: string;
   sha256: string;
   allowedHosts: string[];
+  importAuthHosts?: string[];
   syncRules?: ExtensionSyncRules;
 }
 
@@ -169,6 +173,9 @@ export function getExtensionManagerSnapshot(): ExtensionManagerSnapshot {
           manifest: {
             ...currentState.installed.manifest,
             allowedHosts: [...currentState.installed.manifest.allowedHosts],
+            ...(currentState.installed.manifest.importAuthHosts
+              ? { importAuthHosts: [...currentState.installed.manifest.importAuthHosts] }
+              : {}),
           },
         }
       : null,
@@ -286,6 +293,74 @@ export function isHostAllowedByAllowlist(
 }
 
 /**
+ * Valida se uma URL de navegação/login da WebView interativa de importação usa HTTPS
+ * e pertence a um domínio público declarado em `manifest.importAuthHosts`.
+ */
+export function isImportUrlAllowed(
+  url: string,
+  importAuthHosts?: readonly string[] | null
+): boolean {
+  if (!url || typeof url !== 'string') return false;
+  if (!Array.isArray(importAuthHosts) || importAuthHosts.length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  return isHostAllowedByAllowlist(parsed.hostname, importAuthHosts);
+}
+
+/**
+ * Valida uma fonte de importação externa declarada pela extensão contra `manifest.importAuthHosts`.
+ * Rejeita fontes com `loginUrl` ou qualquer prefixo de `readyUrlPrefixes` fora da allowlist HTTPS.
+ */
+export function validateExternalImportSource(
+  raw: unknown,
+  importAuthHosts?: readonly string[] | null
+): ExternalImportSource | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Array.isArray(importAuthHosts) || importAuthHosts.length === 0) return null;
+
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  const loginUrl = typeof obj.loginUrl === 'string' ? obj.loginUrl.trim() : '';
+  if (!id || id.length > 64 || !name || name.length > 80) return null;
+  if (!isImportUrlAllowed(loginUrl, importAuthHosts)) return null;
+
+  if (!Array.isArray(obj.readyUrlPrefixes) || obj.readyUrlPrefixes.length === 0) {
+    return null;
+  }
+  const readyUrlPrefixes: string[] = [];
+  for (const rawPrefix of obj.readyUrlPrefixes) {
+    if (typeof rawPrefix !== 'string') return null;
+    const prefix = rawPrefix.trim();
+    if (!isImportUrlAllowed(prefix, importAuthHosts)) return null;
+    readyUrlPrefixes.push(prefix);
+    if (readyUrlPrefixes.length >= 20) break;
+  }
+  if (readyUrlPrefixes.length === 0) return null;
+
+  const description =
+    typeof obj.description === 'string' && obj.description.trim()
+      ? obj.description.trim().slice(0, 200)
+      : undefined;
+  const rawUa = typeof obj.userAgent === 'string' ? obj.userAgent.replace(/[\r\n]+/g, ' ').trim() : '';
+  const userAgent = rawUa ? rawUa.slice(0, 300) : undefined;
+
+  return {
+    id,
+    name,
+    ...(description ? { description } : {}),
+    loginUrl,
+    readyUrlPrefixes,
+    ...(userAgent ? { userAgent } : {}),
+  };
+}
+
+/**
  * Valida e normaliza uma URL pública do GitHub para o `manifest.json` da extensão.
  */
 export function normalizeGitHubManifestUrl(rawInput: string): string {
@@ -394,6 +469,47 @@ function sanitizeStringArray(value: unknown, maxItems: number, maxLen: number): 
   return result;
 }
 
+function validatePublicHostList(
+  rawList: unknown,
+  fieldName: string,
+  maxItems: number,
+  required: boolean
+): string[] | undefined {
+  if (rawList === undefined) {
+    if (required) {
+      throw new Error(`Manifesto inválido: "${fieldName}" deve listar ao menos 1 domínio público.`);
+    }
+    return undefined;
+  }
+  if (!Array.isArray(rawList)) {
+    throw new Error(`Manifesto inválido: "${fieldName}" deve ser uma lista de domínios públicos.`);
+  }
+  if (required && rawList.length === 0) {
+    throw new Error(`Manifesto inválido: "${fieldName}" deve listar ao menos 1 domínio público.`);
+  }
+  if (rawList.length > maxItems) {
+    throw new Error(`Manifesto inválido: limite máximo de ${maxItems} domínios em ${fieldName}.`);
+  }
+
+  const hosts: string[] = [];
+  const seen = new Set<string>();
+  for (const h of rawList) {
+    if (typeof h !== 'string') {
+      throw new Error(`Manifesto inválido: cada item de ${fieldName} deve ser texto.`);
+    }
+    const normalized = h.trim().toLowerCase();
+    const hostToCheck = normalized.startsWith('*.') ? normalized.slice(2) : normalized;
+    if (!SAFE_HOST_PATTERN_REGEX.test(normalized) || isPrivateOrLocalHost(hostToCheck)) {
+      throw new Error(`Domínio não permitido em ${fieldName}: "${h}".`);
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      hosts.push(normalized);
+    }
+  }
+  return hosts;
+}
+
 export function validateExtensionManifest(raw: unknown): ExtensionManifest {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Manifesto da extensão inválido (esperado objeto JSON).');
@@ -434,29 +550,13 @@ export function validateExtensionManifest(raw: unknown): ExtensionManifest {
     throw new Error('Manifesto inválido: "sha256" deve ser um hash SHA-256 hexadecimal de 64 caracteres.');
   }
 
-  if (!Array.isArray(obj.allowedHosts) || obj.allowedHosts.length === 0) {
-    throw new Error('Manifesto inválido: "allowedHosts" deve listar ao menos 1 domínio público.');
-  }
-  if (obj.allowedHosts.length > MAX_ALLOWED_HOSTS) {
-    throw new Error(`Manifesto inválido: limite máximo de ${MAX_ALLOWED_HOSTS} domínios em allowedHosts.`);
-  }
-
-  const allowedHosts: string[] = [];
-  const seenHosts = new Set<string>();
-  for (const h of obj.allowedHosts) {
-    if (typeof h !== 'string') {
-      throw new Error('Manifesto inválido: cada item de allowedHosts deve ser texto.');
-    }
-    const normalized = h.trim().toLowerCase();
-    const hostToCheck = normalized.startsWith('*.') ? normalized.slice(2) : normalized;
-    if (!SAFE_HOST_PATTERN_REGEX.test(normalized) || isPrivateOrLocalHost(hostToCheck)) {
-      throw new Error(`Domínio não permitido em allowedHosts: "${h}".`);
-    }
-    if (!seenHosts.has(normalized)) {
-      seenHosts.add(normalized);
-      allowedHosts.push(normalized);
-    }
-  }
+  const allowedHosts = validatePublicHostList(obj.allowedHosts, 'allowedHosts', MAX_ALLOWED_HOSTS, true)!;
+  const importAuthHosts = validatePublicHostList(
+    obj.importAuthHosts,
+    'importAuthHosts',
+    MAX_IMPORT_AUTH_HOSTS,
+    false
+  );
 
   let syncRules: ExtensionSyncRules | undefined;
   if (obj.syncRules && typeof obj.syncRules === 'object' && !Array.isArray(obj.syncRules)) {
@@ -495,6 +595,7 @@ export function validateExtensionManifest(raw: unknown): ExtensionManifest {
     entry,
     sha256,
     allowedHosts,
+    ...(importAuthHosts && importAuthHosts.length > 0 ? { importAuthHosts } : {}),
     syncRules,
   };
 }

@@ -304,64 +304,89 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
     repo: string,
     sha256: string,
     allowedHosts: string[],
+    importAuthHosts?: string[],
     inline = false
-  ) => (
-    <View style={inline ? styles.inlineAccordionWrap : styles.accordionBox}>
-      <TouchableOpacity
-        style={inline ? styles.inlineAccordionHeader : styles.accordionHeader}
-        onPress={() => setShowTechDetails((prev) => !prev)}
-        activeOpacity={0.75}
-        accessibilityRole="button"
-        accessibilityLabel="Ver detalhes técnicos e endereços"
-        testID="extension-tech-details-toggle"
-      >
-        <Text style={inline ? styles.inlineAccordionTitle : styles.accordionTitle}>
-          Detalhes técnicos ({allowedHosts.length}{' '}
-          {allowedHosts.length === 1 ? 'endereço' : 'endereços'})
-        </Text>
-        {showTechDetails ? (
-          <ChevronUp color="#AAAAAA" size={15} />
-        ) : (
-          <ChevronDown color="#AAAAAA" size={15} />
-        )}
-      </TouchableOpacity>
-
-      {showTechDetails ? (
-        <View
-          style={inline ? styles.inlineAccordionBody : styles.accordionBody}
-          testID="extension-tech-details-body"
+  ) => {
+    const authHosts = importAuthHosts ?? [];
+    const totalHosts = allowedHosts.length + authHosts.length;
+    return (
+      <View style={inline ? styles.inlineAccordionWrap : styles.accordionBox}>
+        <TouchableOpacity
+          style={inline ? styles.inlineAccordionHeader : styles.accordionHeader}
+          onPress={() => setShowTechDetails((prev) => !prev)}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="Ver detalhes técnicos e endereços"
+          testID="extension-tech-details-toggle"
         >
-          <TouchableOpacity
-            style={styles.repoLinkRow}
-            onPress={() => void Linking.openURL(repo)}
-            activeOpacity={0.75}
-            accessibilityRole="link"
-            accessibilityLabel="Abrir código no GitHub"
+          <Text style={inline ? styles.inlineAccordionTitle : styles.accordionTitle}>
+            Detalhes técnicos ({totalHosts}{' '}
+            {totalHosts === 1 ? 'endereço' : 'endereços'})
+          </Text>
+          {showTechDetails ? (
+            <ChevronUp color="#AAAAAA" size={15} />
+          ) : (
+            <ChevronDown color="#AAAAAA" size={15} />
+          )}
+        </TouchableOpacity>
+
+        {showTechDetails ? (
+          <View
+            style={inline ? styles.inlineAccordionBody : styles.accordionBody}
+            testID="extension-tech-details-body"
           >
-            <ExternalLink color="#AAAAAA" size={13} />
-            <Text style={styles.repoLinkText} numberOfLines={1}>
-              {repo}
-            </Text>
-          </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.repoLinkRow}
+              onPress={() => void Linking.openURL(repo)}
+              activeOpacity={0.75}
+              accessibilityRole="link"
+              accessibilityLabel="Abrir código no GitHub"
+            >
+              <ExternalLink color="#AAAAAA" size={13} />
+              <Text style={styles.repoLinkText} numberOfLines={1}>
+                {repo}
+              </Text>
+            </TouchableOpacity>
 
-          <View style={styles.hashRow}>
-            <ShieldCheck color={theme.colors.success} size={14} />
-            <Text style={styles.hashText}>SHA-256: {sha256.slice(0, 18)}…</Text>
-          </View>
+            <View style={styles.hashRow}>
+              <ShieldCheck color={theme.colors.success} size={14} />
+              <Text style={styles.hashText}>SHA-256: {sha256.slice(0, 18)}…</Text>
+            </View>
 
-          <Text style={styles.hostsCaption}>Endereços autorizados:</Text>
-          <View style={styles.hostsWrap}>
-            {allowedHosts.map((host) => (
-              <View key={host} style={styles.hostChip}>
-                <Globe color="#AAAAAA" size={11} />
-                <Text style={styles.hostChipText}>{host}</Text>
+            <Text style={styles.hostsCaption}>Endereços autorizados:</Text>
+            <View style={styles.hostsWrap}>
+              {allowedHosts.map((host) => (
+                <View key={host} style={styles.hostChip}>
+                  <Globe color="#AAAAAA" size={11} />
+                  <Text style={styles.hostChipText}>{host}</Text>
+                </View>
+              ))}
+            </View>
+
+            {authHosts.length > 0 ? (
+              <View style={styles.importHostsSection} testID="extension-import-auth-hosts">
+                <Text style={styles.hostsCaption}>
+                  Domínios para janela de login/importação:
+                </Text>
+                <Text style={styles.importHostsNote}>
+                  Esta extensão pode abrir uma janela de login anônima nos domínios abaixo para
+                  importar suas playlists.
+                </Text>
+                <View style={styles.hostsWrap}>
+                  {authHosts.map((host) => (
+                    <View key={`auth_${host}`} style={styles.hostChip}>
+                      <Globe color="#4ADE80" size={11} />
+                      <Text style={styles.hostChipText}>{host}</Text>
+                    </View>
+                  ))}
+                </View>
               </View>
-            ))}
+            ) : null}
           </View>
-        </View>
-      ) : null}
-    </View>
-  );
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <Modal
@@ -499,12 +524,32 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                       autorizados por esta fonte
                     </Text>
                   </View>
+                  {pendingReview.manifest.importAuthHosts &&
+                  pendingReview.manifest.importAuthHosts.length > 0 ? (
+                    <View
+                      style={styles.reviewImportHostsBox}
+                      testID="extension-review-import-hosts"
+                    >
+                      <Text style={styles.reviewImportHostsTitle}>
+                        Pode abrir janela de login para importar playlists em:
+                      </Text>
+                      <View style={styles.hostsWrap}>
+                        {pendingReview.manifest.importAuthHosts.map((host) => (
+                          <View key={`rev_auth_${host}`} style={styles.hostChip}>
+                            <Globe color="#4ADE80" size={11} />
+                            <Text style={styles.hostChipText}>{host}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  ) : null}
                 </View>
 
                 {renderTechnicalAccordion(
                   pendingReview.manifest.repo,
                   pendingReview.manifest.sha256,
-                  pendingReview.manifest.allowedHosts
+                  pendingReview.manifest.allowedHosts,
+                  pendingReview.manifest.importAuthHosts
                 )}
 
                 <Text style={styles.calmDisclaimer}>
@@ -568,10 +613,31 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
                   <Text style={styles.installedDesc}>{installed.manifest.description}</Text>
                 ) : null}
 
+                {installed.manifest.importAuthHosts &&
+                installed.manifest.importAuthHosts.length > 0 ? (
+                  <View
+                    style={styles.installedImportHostsBox}
+                    testID="extension-installed-import-hosts"
+                  >
+                    <Text style={styles.reviewImportHostsTitle}>
+                      Janela de login/importação autorizada para:
+                    </Text>
+                    <View style={styles.hostsWrap}>
+                      {installed.manifest.importAuthHosts.map((host) => (
+                        <View key={`inst_auth_${host}`} style={styles.hostChip}>
+                          <Globe color="#4ADE80" size={11} />
+                          <Text style={styles.hostChipText}>{host}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                ) : null}
+
                 {renderTechnicalAccordion(
                   installed.manifest.repo,
                   installed.manifest.sha256,
                   installed.manifest.allowedHosts,
+                  installed.manifest.importAuthHosts,
                   true
                 )}
 
@@ -1254,6 +1320,39 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     lineHeight: 18,
     flex: 1,
+  },
+  reviewImportHostsBox: {
+    marginTop: 4,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.06)',
+    gap: 6,
+  },
+  installedImportHostsBox: {
+    backgroundColor: '#161619',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+    padding: 12,
+    gap: 6,
+  },
+  reviewImportHostsTitle: {
+    color: '#D4D4D8',
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '500',
+  },
+  importHostsSection: {
+    marginTop: 6,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.06)',
+    gap: 4,
+  },
+  importHostsNote: {
+    color: '#AAAAAA',
+    fontSize: 11.5,
+    lineHeight: 16,
   },
   accordionBox: {
     backgroundColor: '#161619',

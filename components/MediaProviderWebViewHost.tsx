@@ -14,11 +14,15 @@ import {
   ExtensionManagerSnapshot,
   ExtensionManifest,
   getExtensionManagerSnapshot,
+  MAX_EXTERNAL_IMPORT_SCRIPT_BYTES,
   reportExtensionRuntimeError,
   reportExtensionRuntimeReady,
   subscribeExtensionManager,
+  validateExternalImportSource,
 } from '../services/mediaExtensionManager';
 import {
+  ExternalImportScriptPayload,
+  ExternalImportSource,
   InvalidMediaResponseError,
   MediaProvider,
   MediaProviderUnavailableError,
@@ -271,6 +275,11 @@ function reconstructRpcError(raw: {
   return err;
 }
 
+function isUnsupportedRpcMethodError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /m[ée]todo n[ãa]o suportado/i.test(msg);
+}
+
 /**
  * Cria a ponte RPC + MediaProvider isolado sobre um canal `sendToSandbox` (usado pela WebView e pelos testes).
  */
@@ -453,6 +462,58 @@ export function createWebViewProviderBridge(options: {
     clearArtistAndAlbumCaches: () => {
       if (isReady && !disposed) {
         void callMethod('clearArtistAndAlbumCaches', []).catch(() => {});
+      }
+    },
+    getExternalImportSources: async () => {
+      if (!manifest.importAuthHosts || manifest.importAuthHosts.length === 0) {
+        return [];
+      }
+      try {
+        const raw = await callMethod<ExternalImportSource[] | null>(
+          'getExternalImportSources',
+          []
+        );
+        if (!Array.isArray(raw)) return [];
+        return raw
+          .map((item) => validateExternalImportSource(item, manifest.importAuthHosts))
+          .filter((item): item is ExternalImportSource => item !== null);
+      } catch (err) {
+        if (isUnsupportedRpcMethodError(err)) return [];
+        throw err;
+      }
+    },
+    getExternalImportScript: async (sourceId: string) => {
+      if (!manifest.importAuthHosts || manifest.importAuthHosts.length === 0 || !sourceId) {
+        return null;
+      }
+      try {
+        const raw = await callMethod<ExternalImportScriptPayload | null>(
+          'getExternalImportScript',
+          [sourceId]
+        );
+        if (
+          !raw ||
+          typeof raw !== 'object' ||
+          typeof raw.sourceId !== 'string' ||
+          typeof raw.scriptCode !== 'string' ||
+          !raw.scriptCode.trim()
+        ) {
+          return null;
+        }
+        if (raw.scriptCode.length > MAX_EXTERNAL_IMPORT_SCRIPT_BYTES) {
+          throw new Error(
+            `Script de importação excede o limite de segurança (${Math.round(
+              MAX_EXTERNAL_IMPORT_SCRIPT_BYTES / 1024
+            )} KB).`
+          );
+        }
+        return {
+          sourceId: raw.sourceId.trim(),
+          scriptCode: raw.scriptCode,
+        };
+      } catch (err) {
+        if (isUnsupportedRpcMethodError(err)) return null;
+        throw err;
       }
     },
   };

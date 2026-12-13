@@ -60,6 +60,7 @@
       "./plugins/withTrackPlayerFGS",
       "./plugins/withAndroidStartupFix",
       "./plugins/withBackgroundDownloads",
+      "./plugins/withPlaylistImportFGS",
       "./plugins/withReleaseSigning",
       "./plugins/withAppUpdater",
       "./plugins/withLocalMediaLibrary",

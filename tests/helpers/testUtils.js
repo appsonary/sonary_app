@@ -4,7 +4,7 @@ const renderer = require('react-test-renderer');
 const { mockPlayer } = require('../mocks/trackPlayerMock');
 const { dbInstance } = require('../mocks/sqliteMock');
 const { resetFileSystem } = require('../mocks/fileSystemMock');
-const { BackHandler, Clipboard, Keyboard, Linking } = require('../mocks/reactNativeMock');
+const { BackHandler, Clipboard, Keyboard, Linking, NativeEventEmitter, NativeModules } = require('../mocks/reactNativeMock');
 const notificationsMock = require('../mocks/notificationsMock');
 const netInfoMock = require('../mocks/netInfoMock');
 const secureStoreMock = require('../mocks/secureStoreMock');
@@ -22,6 +22,7 @@ const { resetExtensionManagerForTest } = require('../../services/mediaExtensionM
 const { resetDetectedLetterboxCacheForTest } = require('../../services/mediaProvider');
 const { resetAuthForTest } = require('../../services/auth');
 const { setAuthApiBaseUrlForTest, setAuthEnabledForTest } = require('../../services/authApi');
+const { resetExternalImportQueueForTests } = require('../../services/externalImportQueue');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -192,6 +193,9 @@ function resetAllMocks() {
   setAuthApiBaseUrlForTest(null);
   setAuthEnabledForTest(null);
   resetAuthForTest();
+  resetExternalImportQueueForTests();
+  NativeEventEmitter.__reset();
+  delete NativeModules.SonaryPlaylistImportService;
 }
 
 module.exports = {

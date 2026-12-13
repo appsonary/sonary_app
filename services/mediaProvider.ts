@@ -190,6 +190,38 @@ export interface ReconciledStreamMetadata {
   titleChanged: boolean;
 }
 
+export interface ExternalImportSource {
+  id: string;
+  name: string;
+  description?: string;
+  loginUrl: string;
+  readyUrlPrefixes: string[];
+  userAgent?: string;
+}
+
+export interface ExternalPlaylistSummary {
+  id: string;
+  name: string;
+  description?: string | null;
+  trackCount: number;
+  coverUrl?: string | null;
+  isLikedSongs?: boolean;
+}
+
+export interface ExternalTrackCandidate {
+  title: string;
+  artist: string;
+  artists?: string[];
+  album?: string;
+  durationSec?: number;
+  isrc?: string;
+}
+
+export interface ExternalImportScriptPayload {
+  sourceId: string;
+  scriptCode: string;
+}
+
 export interface MediaProvider {
   readonly id: string;
   extractDirectMediaId(input: string): string | null;
@@ -244,6 +276,8 @@ export interface MediaProvider {
     fallbackMeta?: Partial<ArtistAlbumSummary> & { artist?: string }
   ): Promise<AlbumDetail>;
   clearArtistAndAlbumCaches(): void;
+  getExternalImportSources?(): Promise<ExternalImportSource[]>;
+  getExternalImportScript?(sourceId: string): Promise<ExternalImportScriptPayload | null>;
 }
 
 export interface MediaProviderHooks {
@@ -352,6 +386,38 @@ function ensureProviderBootstrapped(): MediaProvider | null {
 export function extractDirectMediaIdSafe(input: string): string | null {
   if (!input) return null;
   return ensureProviderBootstrapped()?.extractDirectMediaId?.(input) ?? null;
+}
+
+export async function getExternalImportSources(): Promise<ExternalImportSource[]> {
+  const provider = ensureProviderBootstrapped();
+  if (!provider?.getExternalImportSources) {
+    return [];
+  }
+  try {
+    const sources = await provider.getExternalImportSources();
+    return Array.isArray(sources) ? sources : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function getExternalImportScript(
+  sourceId: string
+): Promise<ExternalImportScriptPayload | null> {
+  if (!sourceId) return null;
+  const provider = ensureProviderBootstrapped();
+  if (!provider?.getExternalImportScript) {
+    return null;
+  }
+  try {
+    const payload = await provider.getExternalImportScript(sourceId);
+    if (!payload || typeof payload.scriptCode !== 'string' || !payload.scriptCode.trim()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 /**
