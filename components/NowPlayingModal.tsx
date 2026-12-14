@@ -83,6 +83,11 @@ import {
   TrackLyricsPayload,
   TrackSummary,
 } from '../services/api';
+import {
+  getCachedArtistAvatars,
+  normalizeArtistKey,
+  resolveFavoriteArtistAvatars,
+} from '../services/searchDiscovery';
 import { LyricsViewer } from './LyricsViewer';
 import { ArtistProfileModal } from './ArtistProfileModal';
 import { TrackRowSkeleton } from './TrackRowSkeleton';
@@ -119,6 +124,25 @@ const QUEUE_ROW_HEIGHT = 60;
 const STICKY_HEADER_BAR_HEIGHT = 64;
 const STICKY_THUMB_SIZE = 48;
 const SMOOTH_CURVE_SAMPLES = [0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 1];
+
+/** Foto do artista no seletor; usa o ícone genérico enquanto carrega, sem foto ou se a imagem falhar. */
+function ArtistPickerAvatar({ avatarUrl }: { avatarUrl?: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  return (
+    <View style={styles.artistPickerAvatar}>
+      {avatarUrl && avatarUrl !== failedUrl ? (
+        <Image
+          source={{ uri: avatarUrl }}
+          style={styles.artistPickerAvatarImg}
+          resizeMode="cover"
+          onError={() => setFailedUrl(avatarUrl)}
+        />
+      ) : (
+        <User color="#FFFFFF" size={20} />
+      )}
+    </View>
+  );
+}
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = typeof hex === 'string' ? hex.replace('#', '').trim() : '';
@@ -3268,6 +3292,42 @@ export default function NowPlayingModal({
     setIsArtistBioExpanded(false);
   }, [track?.id, effectiveModalActive]);
 
+  // Fotos do seletor: mesmo cache e resolvedor dos "Artistas favoritos" da tela Buscar
+  const [pickerAvatars, setPickerAvatars] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!isArtistPickerVisible || selectableArtists.length < 2) return;
+    let isCancelled = false;
+    const targets = selectableArtists.map((credit) => ({
+      key: normalizeArtistKey(credit.name),
+      name: credit.name,
+      channelId: credit.id,
+      avatarUrl: '',
+      score: 0,
+    }));
+    const apply = (items: { key: string; avatarUrl?: string }[]) => {
+      if (isCancelled) return;
+      const found = items.filter((item) => item.avatarUrl);
+      if (found.length === 0) return;
+      setPickerAvatars((prev) => ({
+        ...prev,
+        ...Object.fromEntries(found.map((item) => [item.key, item.avatarUrl as string])),
+      }));
+    };
+    (async () => {
+      try {
+        const cache = await getCachedArtistAvatars();
+        if (isCancelled) return;
+        apply(targets.map(({ key }) => ({ key, avatarUrl: cache[key]?.avatarUrl })));
+        apply(await resolveFavoriteArtistAvatars(targets));
+      } catch {
+        // Sem foto: mantém o ícone genérico
+      }
+    })();
+    return () => {
+      isCancelled = true;
+    };
+  }, [isArtistPickerVisible, selectableArtists]);
+
   const openArtistCredit = useCallback(
     (credit: TrackArtistCredit) => {
       const targetName = (credit.name || '').trim();
@@ -5626,7 +5686,9 @@ export default function NowPlayingModal({
                             accessibilityRole="button"
                             accessibilityLabel={`Abrir perfil de ${credit.name}`}
                           >
-                            <User color="#FFFFFF" size={20} />
+                            <ArtistPickerAvatar
+                              avatarUrl={pickerAvatars[normalizeArtistKey(credit.name)]}
+                            />
                             <Text style={[styles.sheetActionText, { flex: 1 }]} numberOfLines={1}>
                               {credit.name}
                             </Text>
@@ -6954,5 +7016,19 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 15,
     fontWeight: '500',
+  },
+  artistPickerAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  artistPickerAvatarImg: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 22,
   },
 });

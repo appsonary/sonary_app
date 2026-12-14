@@ -599,6 +599,7 @@ export async function resolveFavoriteArtistAvatars(
         if (!Array.isArray(results) || results.length === 0) continue;
         const targetKey = target.key;
         const exact =
+          (target.channelId && results.find((r) => r.id === target.channelId)) ||
           results.find((r) => normalizeArtistKey(r.name) === targetKey) ||
           results.find((r) => artistCandidateMatchesTarget(r.name, target.name));
         if (exact?.thumbnailUrl) {

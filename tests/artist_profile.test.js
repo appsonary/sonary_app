@@ -1610,9 +1610,21 @@ test('Multi-Artist Collab Picker: Kehlani e Studio Sessions shows artist picker 
   const originalGetArtistProfile = api.getArtistProfile;
   const originalGetTrackLyrics = api.getTrackLyrics;
 
+  const originalSearchArtists = api.searchArtists;
   const profileCalls = [];
 
   try {
+    api.searchArtists = async (name) =>
+      name === 'Kehlani'
+        ? [
+            { id: 'UC_homonimo', name: 'Kehlani', thumbnailUrl: 'https://cdn.example.com/homonimo.jpg' },
+            {
+              id: 'UCONwFIjhxe4MR2sY3Cv0adA',
+              name: 'Kehlani',
+              thumbnailUrl: 'https://cdn.example.com/kehlani-real.jpg',
+            },
+          ]
+        : [];
     api.searchTracksPage = async (query) => {
       if (query === 'henrique e juliano') {
         return {
@@ -1742,6 +1754,32 @@ test('Multi-Artist Collab Picker: Kehlani e Studio Sessions shows artist picker 
     assert.ok(pickerSheet, 'Multi-artist collab must open artist picker sheet');
     assert.ok(getAllText(pickerSheet).includes('Kehlani'));
     assert.ok(getAllText(pickerSheet).includes('Studio Sessions'));
+    const pickerOption = (name) =>
+      root.find(
+        (n) =>
+          n.type === 'TouchableOpacity' &&
+          n.props.accessibilityLabel === `Abrir perfil de ${name}`
+      );
+    const kehlaniPhotos = pickerOption('Kehlani').findAllByType('Image');
+    assert.strictEqual(kehlaniPhotos.length, 1, 'Picker must render the real artist photo');
+    assert.strictEqual(
+      kehlaniPhotos[0].props.source.uri,
+      'https://cdn.example.com/kehlani-real.jpg',
+      'Photo must come from the credited channel, not from a homonym'
+    );
+    assert.strictEqual(
+      pickerOption('Studio Sessions').findAllByType('Image').length,
+      0,
+      'Artist without photo keeps the generic icon'
+    );
+    await actAsync(async () => {
+      kehlaniPhotos[0].props.onError();
+    });
+    assert.strictEqual(
+      pickerOption('Kehlani').findAllByType('Image').length,
+      0,
+      'Broken photo falls back to the generic icon'
+    );
     const dismissPanWhilePickerOpen = root.findByProps({ testID: 'player-dismiss-pan' });
     assert.strictEqual(
       dismissPanWhilePickerOpen.props.enabled,
@@ -1882,6 +1920,7 @@ test('Multi-Artist Collab Picker: Kehlani e Studio Sessions shows artist picker 
       legacyModalTree.unmount();
     });
   } finally {
+    api.searchArtists = originalSearchArtists;
     api.searchTracksPage = originalSearchTracksPage;
     api.getAudioStream = originalGetAudioStream;
     api.getTrackRadio = originalGetTrackRadio;
