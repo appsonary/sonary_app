@@ -1,6 +1,6 @@
 {
   "name": "sonary-pro",
-  "version": "1.0.33",
+  "version": "1.0.34",
   "license": "GPL-3.0",
   "main": "index.ts",
   "scripts": {
