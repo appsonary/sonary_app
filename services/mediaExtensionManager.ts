@@ -28,6 +28,8 @@ const MAX_FETCH_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MB
 const MAX_ALLOWED_HOSTS = 50;
 export const MAX_IMPORT_AUTH_HOSTS = 20;
 export const MAX_EXTERNAL_IMPORT_SCRIPT_BYTES = 512 * 1024; // 512 KB
+const MAX_IMPORT_ICON_BASE64_CHARS = 32 * 1024; // ~24 KB binário
+const PNG_BASE64_REGEX = /^iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/;
 const DEFAULT_EXTENSION_FETCH_TIMEOUT_MS = 10_000;
 
 const ALLOWED_GITHUB_ORIGIN_HOSTS = new Set([
@@ -312,6 +314,13 @@ export function isImportUrlAllowed(
   return isHostAllowedByAllowlist(parsed.hostname, importAuthHosts);
 }
 
+/** Ícone inválido é descartado sem rejeitar a fonte: a UI usa o ícone genérico. */
+function sanitizeImportIconBase64(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length > MAX_IMPORT_ICON_BASE64_CHARS) return undefined;
+  const icon = raw.trim();
+  return icon.length % 4 === 0 && PNG_BASE64_REGEX.test(icon) ? icon : undefined;
+}
+
 /**
  * Valida uma fonte de importação externa declarada pela extensão contra `manifest.importAuthHosts`.
  * Rejeita fontes com `loginUrl` ou qualquer prefixo de `readyUrlPrefixes` fora da allowlist HTTPS.
@@ -349,6 +358,7 @@ export function validateExternalImportSource(
       : undefined;
   const rawUa = typeof obj.userAgent === 'string' ? obj.userAgent.replace(/[\r\n]+/g, ' ').trim() : '';
   const userAgent = rawUa ? rawUa.slice(0, 300) : undefined;
+  const iconBase64 = sanitizeImportIconBase64(obj.iconBase64);
 
   return {
     id,
@@ -357,6 +367,7 @@ export function validateExternalImportSource(
     loginUrl,
     readyUrlPrefixes,
     ...(userAgent ? { userAgent } : {}),
+    ...(iconBase64 ? { iconBase64 } : {}),
   };
 }
 

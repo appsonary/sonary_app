@@ -17,7 +17,6 @@ import {
   ChevronRight,
   FileDown,
   FileJson,
-  Globe,
   Heart,
   ListMusic,
   Plus,
@@ -33,6 +32,7 @@ import {
 import { MaterialTextInput } from './MaterialTextInput';
 import { SearchPillInput } from './SearchBarSection';
 import { PlaylistCover } from './PlaylistCover';
+import { ImportSourceIcon } from './ImportSourceIcon';
 import { useBottomSheetController } from './sheetMotion';
 import { theme } from '../theme';
 import { BACK_PRIORITY, useBackHandler, useBackModalLock } from '../services/backNavigation';
@@ -552,7 +552,15 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
                   accessibilityLabel="Importar de serviço"
                   testID="library-import-option-service"
                 >
-                  <Globe color="#E4E4E7" size={20} />
+                  {/* Com várias fontes, o ícone de uma só seria enganoso: mantém o genérico */}
+                  <ImportSourceIcon
+                    iconBase64={
+                      externalImportSources.length === 1
+                        ? externalImportSources[0].iconBase64
+                        : undefined
+                    }
+                    fallbackColor="#E4E4E7"
+                  />
                   <View style={styles.importSheetOptionTextCol}>
                     <Text style={styles.importSheetOptionTitle}>Importar de serviço</Text>
                     <Text style={styles.importSheetOptionSubtitle} numberOfLines={1}>

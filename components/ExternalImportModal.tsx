@@ -25,7 +25,6 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Globe,
   ListMusic,
   Lock,
   Music2,
@@ -62,12 +61,14 @@ import {
 import { MatchExternalTracksOptions } from '../services/trackMatcher';
 import { useBackModalLock } from '../services/backNavigation';
 import { AtmosphericGradient } from './AtmosphericGradient';
+import { ImportSourceIcon } from './ImportSourceIcon';
 import { FAVORITES_SURFACE_COLORS, FavoritesRubyBadge } from './LibrarySection';
 import { theme } from '../theme';
 
 export const MAX_EXTERNAL_PLAYLISTS = 500;
 export const MAX_TRACKS_PER_IMPORT = 5000;
 const WEBVIEW_REQUEST_TIMEOUT_MS = 60_000;
+const MAX_RATE_LIMIT_COOLDOWN_SEC = 24 * 60 * 60;
 
 export type ExternalImportStep =
   | 'source_select'
@@ -94,6 +95,8 @@ export type ExternalImportWebViewMessage =
       requestId?: string;
       code?: ExternalImportErrorCode;
       message: string;
+      /** Espera mínima pedida pelo serviço; presente apenas em RATE_LIMITED. */
+      retryAfterSec?: number;
     };
 
 export type ExternalImportHostMessage =
@@ -110,6 +113,17 @@ interface ImportSummaryState {
   notFoundItems: ReviewTrackItem[];
   wasCancelled: boolean;
   warnings: string[];
+}
+
+class ExternalImportRequestError extends Error {
+  readonly code?: ExternalImportErrorCode;
+
+  constructor(message: string, code?: ExternalImportErrorCode) {
+    super(message);
+    this.name = 'ExternalImportRequestError';
+    this.code = code;
+    Object.setPrototypeOf(this, ExternalImportRequestError.prototype);
+  }
 }
 
 interface PendingWebViewRequest {
@@ -206,6 +220,29 @@ function sanitizeTrackCandidate(raw: unknown): ExternalTrackCandidate | null {
     ...(durationSec !== undefined ? { durationSec } : {}),
     ...(isrc ? { isrc } : {}),
   };
+}
+
+/**
+ * Extrai a espera pedida pelo serviço: campo `retryAfterSec` ou, em extensões que só enviam
+ * o diagnóstico textual, o trecho `retry-after=29s` da mensagem.
+ */
+function parseRetryAfterSec(rawField: unknown, rawMessage: unknown): number | undefined {
+  let seconds = typeof rawField === 'number' ? rawField : NaN;
+  if (!Number.isFinite(seconds) && typeof rawMessage === 'string') {
+    const match = rawMessage.match(/retry-after=(\d+)s\b/i);
+    seconds = match ? Number(match[1]) : NaN;
+  }
+  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+  return Math.min(MAX_RATE_LIMIT_COOLDOWN_SEC, Math.ceil(seconds));
+}
+
+function formatCooldown(totalSec: number): string {
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) {
+    return `${Math.floor(totalSec / 60)}min ${String(totalSec % 60).padStart(2, '0')}s`;
+  }
+  const totalMin = Math.ceil(totalSec / 60);
+  return `${Math.floor(totalMin / 60)}h ${String(totalMin % 60).padStart(2, '0')}min`;
 }
 
 /**
@@ -312,11 +349,14 @@ export function parseExternalImportWebViewMessage(
       typeof msg.requestId === 'string' && msg.requestId.trim()
         ? msg.requestId.trim()
         : undefined;
+    const retryAfterSec =
+      code === 'RATE_LIMITED' ? parseRetryAfterSec(msg.retryAfterSec, msg.message) : undefined;
     return {
       type: 'import_error',
       ...(requestId ? { requestId } : {}),
       ...(code ? { code } : {}),
       message,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
     };
   }
 
@@ -422,6 +462,8 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
 
   const [localSummary, setLocalSummary] = useState<ImportSummaryState | null>(null);
   const [addingAltKey, setAddingAltKey] = useState<string | null>(null);
+  const [rateLimitedUntil, setRateLimitedUntil] = useState(0);
+  const [cooldownSec, setCooldownSec] = useState(0);
 
   const webViewRef = useRef<WebView | null>(null);
   const webViewLoadedRef = useRef(false);
@@ -432,6 +474,8 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   const activeReadingRequestIdRef = useRef<string | null>(null);
   const hasRequestedPlaylistsRef = useRef(false);
   const cancelledRef = useRef(false);
+  // Ref espelha `rateLimitedUntil` para os handlers bloquearem toques antes do próximo render
+  const rateLimitedUntilRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -440,6 +484,30 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  const applyRateLimitCooldown = useCallback((retryAfterSec: number) => {
+    const until = Math.max(rateLimitedUntilRef.current, Date.now() + retryAfterSec * 1000);
+    rateLimitedUntilRef.current = until;
+    setRateLimitedUntil(until);
+    setCooldownSec(Math.ceil((until - Date.now()) / 1000));
+  }, []);
+
+  const clearRateLimitCooldown = useCallback(() => {
+    rateLimitedUntilRef.current = 0;
+    setRateLimitedUntil(0);
+    setCooldownSec(0);
+  }, []);
+
+  useEffect(() => {
+    if (rateLimitedUntil <= 0) return;
+    const timer = setInterval(() => {
+      const remaining = Math.max(0, Math.ceil((rateLimitedUntil - Date.now()) / 1000));
+      setCooldownSec(remaining);
+      if (remaining === 0) clearInterval(timer);
+    }, 1000);
+    (timer as { unref?: () => void }).unref?.();
+    return () => clearInterval(timer);
+  }, [rateLimitedUntil]);
 
   const clearPendingRequest = useCallback((rejectReason?: string) => {
     const pending = pendingRequestRef.current;
@@ -491,8 +559,9 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     setReadingTotal(undefined);
     setLocalSummary(null);
     setAddingAltKey(null);
+    clearRateLimitCooldown();
     setStep('source_select');
-  }, [clearPendingRequest, sendHostMessage]);
+  }, [clearPendingRequest, clearRateLimitCooldown, sendHostMessage]);
 
   const startSourceLogin = useCallback((source: ExternalImportSource) => {
     cancelledRef.current = false;
@@ -743,12 +812,15 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
       }
 
       if (msg.type === 'import_error') {
+        if (msg.retryAfterSec !== undefined) {
+          applyRateLimitCooldown(msg.retryAfterSec);
+        }
         const pending = pendingRequestRef.current;
         if (pending && (!msg.requestId || pending.requestId === msg.requestId)) {
           pendingRequestRef.current = null;
           activeReadingRequestIdRef.current = null;
           clearTimeout(pending.timer);
-          pending.reject(new Error(msg.message));
+          pending.reject(new ExternalImportRequestError(msg.message, msg.code));
         } else {
           setErrorMessage(msg.message);
         }
@@ -762,7 +834,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
         }
       }
     },
-    [requestPlaylistsFromWebView, selectedSource, step]
+    [applyRateLimitCooldown, requestPlaylistsFromWebView, selectedSource, step]
   );
 
   const handleTogglePlaylist = (playlistId: string) => {
@@ -799,7 +871,13 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     clearPendingRequest('Importação cancelada pelo usuário.');
   };
 
+  const handleRetryPlaylists = () => {
+    if (Date.now() < rateLimitedUntilRef.current) return;
+    void requestPlaylistsFromWebView();
+  };
+
   const handleStartImport = async () => {
+    if (Date.now() < rateLimitedUntilRef.current) return;
     const selectedList = playlists.filter((p) => selectedPlaylistIds.has(p.id));
     if (selectedList.length === 0) return;
 
@@ -842,6 +920,18 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
             err instanceof Error ? err.message : 'erro inesperado'
           }`
         );
+        if (err instanceof ExternalImportRequestError && err.code === 'RATE_LIMITED') {
+          // Insistir nas próximas playlists só prolongaria o bloqueio; importa o que já foi lido
+          const skipped = selectedList.length - i - 1;
+          if (skipped > 0) {
+            extractionWarnings.push(
+              skipped === 1
+                ? '1 playlist não foi lida por causa do limite do serviço. Importe-a novamente mais tarde.'
+                : `${skipped} playlists não foram lidas por causa do limite do serviço. Importe-as novamente mais tarde.`
+            );
+          }
+          break;
+        }
         continue;
       }
 
@@ -1316,7 +1406,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         testID={`external-import-source-${src.id}`}
                       >
                         <View style={styles.sourceIconWrap}>
-                          <Globe color="#FFFFFF" size={20} />
+                          <ImportSourceIcon iconBase64={src.iconBase64} size={24} />
                         </View>
                         <View style={styles.sourceInfo}>
                           <Text style={styles.sourceName}>{src.name}</Text>
@@ -1370,14 +1460,23 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         </View>
                         {isSessionReady && !isFetchingPlaylists && !isLoadingScript && (
                           <TouchableOpacity
-                            style={styles.retryPlaylistsBtn}
-                            onPress={() => void requestPlaylistsFromWebView()}
+                            style={[
+                              styles.retryPlaylistsBtn,
+                              cooldownSec > 0 && styles.btnDisabled,
+                            ]}
+                            onPress={handleRetryPlaylists}
+                            disabled={cooldownSec > 0}
+                            accessibilityState={{ disabled: cooldownSec > 0 }}
                             activeOpacity={0.75}
                             accessibilityRole="button"
                             accessibilityLabel="Tentar carregar playlists novamente"
                             testID="external-import-retry-playlists-btn"
                           >
-                            <Text style={styles.retryPlaylistsBtnText}>Tentar novamente</Text>
+                            <Text style={styles.retryPlaylistsBtnText}>
+                              {cooldownSec > 0
+                                ? `Tentar novamente em ${formatCooldown(cooldownSec)}`
+                                : 'Tentar novamente'}
+                            </Text>
                           </TouchableOpacity>
                         )}
                       </View>
@@ -1620,19 +1719,22 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                       <TouchableOpacity
                         style={[
                           styles.primaryBtn,
-                          selectedPlaylistIds.size === 0 && styles.btnDisabled,
+                          (selectedPlaylistIds.size === 0 || cooldownSec > 0) &&
+                            styles.btnDisabled,
                         ]}
                         onPress={() => void handleStartImport()}
-                        disabled={selectedPlaylistIds.size === 0}
+                        disabled={selectedPlaylistIds.size === 0 || cooldownSec > 0}
                         activeOpacity={0.8}
                         accessibilityRole="button"
                         accessibilityLabel="Importar selecionadas"
                         testID="external-import-start-btn"
                       >
                         <Text style={styles.primaryBtnText}>
-                          {selectedPlaylistIds.size > 0
-                            ? `Importar selecionadas (${selectedPlaylistIds.size})`
-                            : 'Selecione ao menos uma playlist'}
+                          {cooldownSec > 0
+                            ? `Aguarde ${formatCooldown(cooldownSec)} para importar`
+                            : selectedPlaylistIds.size > 0
+                              ? `Importar selecionadas (${selectedPlaylistIds.size})`
+                              : 'Selecione ao menos uma playlist'}
                         </Text>
                       </TouchableOpacity>
                     </View>

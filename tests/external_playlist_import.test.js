@@ -1393,6 +1393,116 @@ test('ExternalImportModal: RATE_LIMITED on list_playlists clears loading banner 
   }
 });
 
+test('ExternalImportModal: RATE_LIMITED cooldown blocks retry until Retry-After and stops reading remaining playlists', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const externalSource = {
+    id: 'example-music',
+    name: 'Example Music',
+    loginUrl: 'https://auth.example-music.com/login',
+    readyUrlPrefixes: ['https://open.example-music.com/'],
+  };
+  const importAuthHosts = ['auth.example-music.com', 'open.example-music.com'];
+  const sent = [];
+  global.__sonaryWebViewMock = {
+    onInjectJavaScript: (code) => {
+      const match = String(code).match(
+        /window\.__SONARY_IMPORT_ON_HOST_MESSAGE__\((\{[\s\S]*\})\);/
+      );
+      if (match) sent.push(JSON.parse(match[1]));
+    },
+  };
+  registerMediaProvider({
+    ...prevProvider,
+    id: 'cooldown-provider',
+    async getExternalImportSources() {
+      return [externalSource];
+    },
+    async getExternalImportScript(sourceId) {
+      return { sourceId, scriptCode: 'window.__ok = true;' };
+    },
+  });
+
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(ExternalImportModal, {
+          visible: true,
+          sources: [externalSource],
+          importAuthHosts,
+          hasMediaProvider: true,
+          onClose: () => {},
+          onPlaylistsUpdated: () => {},
+        })
+      );
+    });
+    const byId = (testID) => tree.root.findByProps({ testID });
+    const webView = byId('external-import-webview');
+    const emit = (payload) =>
+      actAsync(async () => {
+        webView.props.onMessage({ nativeEvent: { data: JSON.stringify(payload) } });
+      });
+    const press = (testID) =>
+      actAsync(async () => {
+        void byId(testID).props.onPress();
+      });
+    const ofType = (type) => sent.filter((m) => m.type === type);
+
+    await emit({ type: 'import_ready', sourceId: 'example-music' });
+    await emit({
+      type: 'import_error',
+      requestId: ofType('list_playlists')[0].requestId,
+      code: 'RATE_LIMITED',
+      message: 'Limite atingido [429 /v1/me/playlists retry-after=29s]',
+    });
+
+    const retryId = 'external-import-retry-playlists-btn';
+    assert.strictEqual(byId(retryId).props.disabled, true);
+    assert.match(getAllText(byId(retryId)), /Tentar novamente em (29|28)s/);
+    await press(retryId);
+    assert.strictEqual(ofType('list_playlists').length, 1, 'Não deve reenviar durante o cooldown');
+
+    offsetMs = 30_000;
+    await press(retryId);
+    assert.strictEqual(ofType('list_playlists').length, 2, 'Deve reenviar após o Retry-After');
+
+    await emit({
+      type: 'import_playlists_result',
+      requestId: ofType('list_playlists')[1].requestId,
+      playlists: ['a', 'b', 'c'].map((id) => ({ id, name: `Lista ${id}`, trackCount: 3 })),
+    });
+    for (const id of ['a', 'b', 'c']) await press(`external-import-playlist-${id}`);
+    await press('external-import-start-btn');
+    await emit({
+      type: 'import_error',
+      requestId: ofType('fetch_playlist_tracks')[0].requestId,
+      code: 'RATE_LIMITED',
+      retryAfterSec: 59,
+      message: 'Limite atingido',
+    });
+
+    assert.strictEqual(
+      ofType('fetch_playlist_tracks').length,
+      1,
+      'Não deve pedir as demais playlists após um 429'
+    );
+    const summary = getAllText(byId('external-import-summary'));
+    assert.ok(summary.includes('2 playlists não foram lidas'));
+
+    await press('external-import-back-to-playlists-btn');
+    assert.strictEqual(byId('external-import-start-btn').props.disabled, true);
+    await press('external-import-start-btn');
+    assert.strictEqual(ofType('fetch_playlist_tracks').length, 1);
+  } finally {
+    Date.now = realNow;
+    if (tree) await actAsync(async () => tree.unmount());
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
 test('ExternalImportModal: post-login overlay hides WebView on readyUrlPrefixes, keeps full viewport behind surface, renders real covers without fake 0 músicas, and supports error retry back to playlists', async () => {
   const { StyleSheet } = require('react-native');
   const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
@@ -1572,11 +1682,17 @@ test('ExternalImportModal: post-login overlay hides WebView on readyUrlPrefixes,
 
     // 5. Se a extensão retornar tracks: [] (0 faixas extraídas), não deve criar playlist fantasma vazia no SQLite
     let emptyImportPromise;
-    await actAsync(async () => {
-      emptyImportPromise = tree.root
-        .findByProps({ testID: 'external-import-start-btn' })
-        .props.onPress();
-    });
+    const realNow = Date.now;
+    Date.now = () => realNow() + 6_000; // passa o cooldown de 5s do 429 anterior
+    try {
+      await actAsync(async () => {
+        emptyImportPromise = tree.root
+          .findByProps({ testID: 'external-import-start-btn' })
+          .props.onPress();
+      });
+    } finally {
+      Date.now = realNow;
+    }
     const fetchReqsAfterBack = hostMessagesSent.filter(
       (m) => m.type === 'fetch_playlist_tracks' && m.playlistId === 'ext_pl_1'
     );
@@ -2425,6 +2541,67 @@ test('Background import: automatic periodic checkpoint (every 3 tracks), runtime
   }
 });
 
+test('Import source icon: comes from the extension, drops invalid payloads without rejecting the source, and falls back to generic icon', async () => {
+  const { LibrarySection } = require('../components/LibrarySection');
+  const hosts = ['auth.example-music.com', 'open.example-music.com'];
+  const png =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const build = (iconBase64, id = 'example-music') =>
+    validateExternalImportSource(
+      {
+        id,
+        name: 'Example Music',
+        loginUrl: 'https://auth.example-music.com/login',
+        readyUrlPrefixes: ['https://open.example-music.com/'],
+        iconBase64,
+      },
+      hosts
+    );
+
+  assert.strictEqual(build(png).iconBase64, png);
+  for (const bad of [
+    undefined,
+    42,
+    'https://evil.example.com/icon.png',
+    `data:image/png;base64,${png}`,
+    '/9j/4AAQSkZJRgABAQAAAQAB',
+    `iVBORw0KGgo${'A'.repeat(33 * 1024)}`,
+  ]) {
+    const source = build(bad);
+    assert.ok(source, 'Ícone inválido não pode derrubar a fonte');
+    assert.strictEqual('iconBase64' in source, false);
+  }
+
+  const renderMenu = async (sources) => {
+    let tree;
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(LibrarySection, {
+          playlists: [],
+          onSelectPlaylist: () => {},
+          onCreatePlaylist: () => {},
+          onImportPlaylist: () => {},
+          externalImportSources: sources,
+          onImportExternalService: () => {},
+        })
+      );
+    });
+    await actAsync(async () => {
+      tree.root.findByProps({ testID: 'library-import-playlist-button' }).props.onPress();
+    });
+    return tree.root.findByProps({ testID: 'library-import-option-service' });
+  };
+  const iconsIn = (row) => row.findAllByType('Image');
+
+  const row = await renderMenu([build(png)]);
+  assert.strictEqual(iconsIn(row)[0].props.source.uri, `data:image/png;base64,${png}`);
+  await actAsync(async () => iconsIn(row)[0].props.onError());
+  assert.strictEqual(iconsIn(row).length, 0, 'Falha ao decodificar volta ao ícone genérico');
+
+  assert.strictEqual(iconsIn(await renderMenu([build(undefined)])).length, 0);
+  assert.strictEqual(iconsIn(await renderMenu([build(png), build(png, 'other')])).length, 0);
+});
+
 test('Decoupling invariant: production files contain zero hardcoded third-party streaming platform names', () => {
   const productionFiles = [
     'services/mediaExtensionManager.ts',
@@ -2438,6 +2615,7 @@ test('Decoupling invariant: production files contain zero hardcoded third-party 
     'components/MediaProviderExtensionModal.tsx',
     'components/ExternalImportModal.tsx',
     'components/LibrarySection.tsx',
+    'components/ImportSourceIcon.tsx',
     'App.tsx',
   ];
 

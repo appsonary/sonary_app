@@ -197,6 +197,8 @@ export interface ExternalImportSource {
   loginUrl: string;
   readyUrlPrefixes: string[];
   userAgent?: string;
+  /** Ícone PNG quadrado em base64 puro (sem prefixo `data:`), exibido nos menus de importação. */
+  iconBase64?: string;
 }
 
 export interface ExternalPlaylistSummary {
