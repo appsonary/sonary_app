@@ -21,6 +21,7 @@ import {
   ArrowUpRight,
   BarChart2,
   Code2,
+  Compass,
   HardDriveDownload,
   Heart,
   LogOut,
@@ -76,6 +77,7 @@ export interface SideDrawerMenuProps {
   onOpenMediaProvider?: () => void;
   mediaProviderStatus?: ExtensionRuntimeStatus;
   onOpenSettings: () => void;
+  onOpenOnboarding?: () => void;
   onOpenDevMenu?: () => void;
   onOpenSupport: () => void;
   onShowToast?: (message: string, variant?: ToastVariant) => void;
@@ -113,6 +115,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   onOpenMediaProvider,
   mediaProviderStatus,
   onOpenSettings,
+  onOpenOnboarding,
   onOpenDevMenu,
   onOpenSupport,
   onShowToast,
@@ -453,6 +456,16 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
       icon: <Settings color="#D4D4D8" size={20} strokeWidth={1.6} />,
       onPress: () => dismissDrawer(onOpenSettings),
     },
+    ...(typeof onOpenOnboarding === 'function'
+      ? [
+          {
+            id: 'onboarding',
+            label: 'Conhecer o Sonary',
+            icon: <Compass color="#D4D4D8" size={20} strokeWidth={1.6} />,
+            onPress: () => dismissDrawer(onOpenOnboarding),
+          },
+        ]
+      : []),
   ];
 
   return (

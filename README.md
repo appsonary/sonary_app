@@ -136,6 +136,7 @@ A pasta `android/` é propositalmente ignorada no [`.gitignore`](./.gitignore) e
 | [`services/auth.ts`](./services/auth.ts) & [`services/authApi.ts`](./services/authApi.ts) | Login com Google (opcional por env), tokens em `expo-secure-store`, refresh *single-flight* e check-in diário (DAU). |
 | [`services/networkStatus.ts`](./services/networkStatus.ts) | Monitoramento de conectividade (`online` / `weak` / `offline`) com debounce e detecção de buffering/timeout. |
 | [`components/LoginScreen.tsx`](./components/LoginScreen.tsx) | Tela de entrada Dark OLED com Login com Google (exibida apenas quando `EXPO_PUBLIC_AUTH_ENABLED=true`). |
+| [`components/OnboardingFlow.tsx`](./components/OnboardingFlow.tsx) & [`services/onboarding.ts`](./services/onboarding.ts) | Apresentação exibida na primeira instalação (ou em **Menu → Conhecer o Sonary**), com conexão de fonte e importação de playlists opcionais no final. |
 | [`components/MediaProviderWebViewHost.tsx`](./components/MediaProviderWebViewHost.tsx) | Host WebView isolado com CSP e ponte RPC bidirecional para a extensão ativa. |
 | [`components/MediaProviderExtensionModal.tsx`](./components/MediaProviderExtensionModal.tsx) | Bottom sheet para instalar, gerenciar, atualizar, trocar e remover fontes de músicas. |
 | [`components/BackupModal.tsx`](./components/BackupModal.tsx) | Interface de exportação, preview e restauração de backups JSON. |

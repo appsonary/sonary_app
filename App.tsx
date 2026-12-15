@@ -294,6 +294,12 @@ import {
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
 import {
+  completeOnboarding,
+  ONBOARDING_STATE_KEY,
+  OnboardingMode,
+  prepareOnboarding,
+} from './services/onboarding';
+import {
   DEV_MODE_SETTING_KEY,
   hydrateDevMode,
   isDevModeEnabled,
@@ -347,6 +353,7 @@ import {
   subscribeExternalImportJob,
 } from './services/externalImportQueue';
 import { UpdateModal } from './components/UpdateModal';
+import { OnboardingFlow } from './components/OnboardingFlow';
 import {
   checkForAppUpdate,
   cleanupCachedUpdateApks,
@@ -558,6 +565,7 @@ export default function App() {
   const [isPlaylistDetailOfflineOnly, setIsPlaylistDetailOfflineOnly] = useState(false);
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [isBootHydrated, setIsBootHydrated] = useState(false);
+  const [onboardingMode, setOnboardingMode] = useState<OnboardingMode | null>(null);
   const [isExtensionHydrated, setIsExtensionHydrated] = useState<boolean>(
     () => getExtensionManagerSnapshot().hydrated || hasRegisteredMediaProvider()
   );
@@ -708,6 +716,8 @@ export default function App() {
         setIsDrawerVisible(false);
         setIsNowPlayingVisible(false);
         setIsDevMenuVisible(false);
+        // Na primeira execução continua pendente e reaparece após o próximo login
+        setOnboardingMode((mode) => (mode === 'replay' ? null : mode));
         setPendingAutoUpdatePrompt(false);
         setOptimisticTrack(null);
         setRestoredSession(null);
@@ -873,7 +883,9 @@ export default function App() {
     : isOfflineBannerVisible || isNoProviderBannerVisible
       ? 'offline'
       : 'success';
-  const isMainToastVisible = !isNowPlayingVisible && !isMiniDragging && Boolean(effectiveToastMessage);
+  // O onboarding mostra os próprios avisos; a faixa cobriria os botões dele
+  const isMainToastVisible =
+    !isNowPlayingVisible && !isMiniDragging && !onboardingMode && Boolean(effectiveToastMessage);
 
   const handleDismissToast = useCallback(() => {
     if (toastMessage) {
@@ -1775,6 +1787,10 @@ export default function App() {
       (globalThis as { __SONARY_SKIP_BOOT_WARMUP__?: boolean }).__SONARY_SKIP_BOOT_WARMUP__
     );
     const bootTimers: Array<ReturnType<typeof setTimeout>> = [];
+    let resolveOnboardingDecision: (willShow: boolean) => void = () => {};
+    const onboardingDecision = new Promise<boolean>((resolve) => {
+      resolveOnboardingDecision = resolve;
+    });
     const scheduleBootTimer = (fn: () => void, delayMs: number) => {
       if (delayMs <= 0) {
         fn();
@@ -1839,6 +1855,7 @@ export default function App() {
       PLAYBACK_SESSION_KEY,
       AUTH_CACHED_USER_KEY,
       AUTH_LAST_CHECKIN_DATE_KEY,
+      ONBOARDING_STATE_KEY,
     ];
 
     let installedSnapshot: InstalledAppVersion | null = null;
@@ -2080,17 +2097,27 @@ export default function App() {
     void (async () => {
       const localEpoch = ++discoveryLocalEpochRef.current;
       try {
-        const [settingsBatch, initialPlaylists, history, favDetail, localTracks] =
+        const [savedSettings, initialPlaylists, history, favDetail, localTracks] =
           await Promise.all([
-            getAppSettingsBatch(bootSettingsKeys).catch(
-              () => ({} as Record<string, string | null>)
-            ),
+            getAppSettingsBatch(bootSettingsKeys).catch(() => null),
             getPlaylists().catch(() => [] as PlaylistSummary[]),
             getPlaybackHistory(500).catch(() => []),
             getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
             getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
           ]);
         if (!isMounted) return;
+        const settingsBatch: Record<string, string | null> = savedSettings ?? {};
+
+        // Decidido antes da sessão: assim o onboarding já está pronto quando a tela principal abrir
+        const willShowOnboarding = await prepareOnboarding({
+          settings: savedSettings,
+          playlists: initialPlaylists,
+          historyCount: history.length,
+          localTrackCount: localTracks.length,
+        });
+        resolveOnboardingDecision(willShowOnboarding);
+        if (!isMounted) return;
+        if (willShowOnboarding) setOnboardingMode('first_run');
 
         // Hidratação rápida (0 ms I/O de disco, 0 ms SHA-256) a partir do batch único
         await Promise.all([
@@ -2158,6 +2185,7 @@ export default function App() {
           });
         }
       } catch {
+        resolveOnboardingDecision(false);
         if (!isMounted) return;
         await hydrateAuthSession().catch(() => {});
         batchUiUpdates(() => {
@@ -2187,8 +2215,11 @@ export default function App() {
     });
 
     // Solicita permissão de notificação após o frame inicial estabilizar para evitar race condition na janela do Android 14+
+    // (na primeira execução, o onboarding pede ao importar ou ao terminar)
     scheduleBootTimer(() => {
-      requestNotificationPermission();
+      void onboardingDecision.then((willShow) => {
+        if (isMounted && !willShow) void requestNotificationPermission();
+      });
     }, 1200);
 
     const unsubscribeExternalImport = subscribeExternalImportJob((snap) => {
@@ -2861,7 +2892,38 @@ export default function App() {
     };
   }, [hasMediaProvider, activeProviderId, extensionImportAuthHostsKey]);
 
+  const handleOpenExternalImport = () => {
+    if (isNetworkOffline) {
+      showToast(
+        'Sem conexão com a internet. Conecte-se para importar de um serviço.',
+        'warning'
+      );
+      return;
+    }
+    if (!hasMediaProvider) {
+      showToast('Conecte uma fonte de músicas para importar playlists externas.', 'warning');
+      return;
+    }
+    setIsExternalImportVisible(true);
+  };
+
+  const handleOnboardingOpenImport = async () => {
+    // A importação mostra o andamento na notificação, então a permissão vem antes dela
+    if (onboardingMode === 'first_run') await requestNotificationPermission();
+    setIsExternalImportVisible(true);
+  };
+
+  const handleOnboardingFinish = ({ imported }: { imported: boolean }) => {
+    if (onboardingMode === 'first_run') {
+      void completeOnboarding().catch(() => {});
+      void requestNotificationPermission();
+    }
+    setOnboardingMode(null);
+    handleTabChange(imported ? 'playlists' : 'search', { skipHistory: true });
+  };
+
   const hasOtherModalOpen = Boolean(
+    onboardingMode ||
     (isNowPlayingVisible && activeTrack) ||
     isAddToPlaylistVisible ||
     isDownloadQueueVisible ||
@@ -2891,6 +2953,7 @@ export default function App() {
   }, [pendingAutoUpdatePrompt, hasOtherModalOpen, availableUpdate, isUpdateModalVisible]);
 
   const hasBlockingModalOpen = Boolean(
+    onboardingMode ||
     (isNowPlayingVisible && activeTrack) ||
     isAddToPlaylistVisible ||
     isDownloadQueueVisible ||
@@ -4688,6 +4751,7 @@ export default function App() {
         <Animated.View
           testID="app-shell-perspective-layer"
           pointerEvents={isDrawerVisible ? 'none' : 'auto'}
+          importantForAccessibility={onboardingMode ? 'no-hide-descendants' : 'auto'}
           style={[
             styles.appShell,
             {
@@ -5087,23 +5151,7 @@ export default function App() {
                         externalImportJob={externalImportJob}
                         onOpenExternalImportStatus={() => setIsExternalImportVisible(true)}
                         onDismissExternalImportBanner={() => void dismissExternalImportJob()}
-                        onImportExternalService={() => {
-                          if (isNetworkOffline) {
-                            showToast(
-                              'Sem conexão com a internet. Conecte-se para importar de um serviço.',
-                              'warning'
-                            );
-                            return;
-                          }
-                          if (!hasMediaProvider) {
-                            showToast(
-                              'Conecte uma fonte de músicas para importar playlists externas.',
-                              'warning'
-                            );
-                            return;
-                          }
-                          setIsExternalImportVisible(true);
-                        }}
+                        onImportExternalService={handleOpenExternalImport}
                       />
                     </View>
                   )}
@@ -5509,6 +5557,7 @@ export default function App() {
           onOpenMediaProvider={() => setIsExtensionModalVisible(true)}
           mediaProviderStatus={extensionRuntimeStatus}
           onOpenSettings={() => setIsSettingsModalVisible(true)}
+          onOpenOnboarding={() => setOnboardingMode('replay')}
           onOpenDevMenu={isDevMode ? () => setIsDevMenuVisible(true) : undefined}
           onOpenSupport={() => handleTabChange('support')}
           onShowToast={showToast}
@@ -5674,6 +5723,22 @@ export default function App() {
             onClose={() => setIsDevMenuVisible(false)}
             onShowToast={showToast}
             onNavigateToSupport={openSupportFromNotification}
+          />
+        )}
+
+        {/* Apresentação do app (primeira instalação ou pelo menu) */}
+        {onboardingMode && (
+          <OnboardingFlow
+            mode={onboardingMode}
+            sourceStatus={extensionRuntimeStatus}
+            isOffline={isNetworkOffline}
+            importSources={externalImportSources}
+            supportsImport={extensionImportAuthHosts.length > 0}
+            importJob={externalImportJob}
+            onOpenSource={() => setIsExtensionModalVisible(true)}
+            onOpenImport={() => void handleOnboardingOpenImport()}
+            onFinish={handleOnboardingFinish}
+            onClose={() => setOnboardingMode(null)}
           />
         )}
 

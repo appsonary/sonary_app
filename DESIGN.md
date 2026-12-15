@@ -222,6 +222,12 @@ This document formalizes the visual language and layout architecture for the `so
 - Inactive tab: `#AAAAAA` icon and text (`11px`).
 - Active tab: `#FFFFFF` icon and text with high contrast.
 
+### 3.9 Onboarding
+- Full-screen inline layer (never a `<Modal>`, so source and import sheets open above it): 4 feature slides plus one optional setup step.
+- Header: logo, progress dots (active dot `20x6px` white) and `"Pular"`. One white pill CTA (`52px`) per step; optional exits are text buttons (`48px`).
+- Previews are native miniatures of the real screens (Home, player lyrics, Downloads, Queue) inside a phone frame, with fictional tracks and covers, never screenshots or real artwork. Update them when those screens change.
+- Each slide has its own top glow, cross-faded with the swipe: red `#8F0011`, purple `#5B21B6`, blue `#1D4ED8`, green `#047857`; setup returns to red. Motion is tied to the swipe and disabled under reduced motion.
+
 ---
 
 ## 4. Layout & Responsive Grid

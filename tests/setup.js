@@ -335,6 +335,8 @@ Module._load = function (request, parent, isMain) {
 
 // Global test flags & helper: flush microtasks and timeouts
 global.__SONARY_SKIP_BOOT_WARMUP__ = true;
+// Banco vazio é instalação nova: sem isto o onboarding cobriria o App em todos os testes
+global.__SONARY_SKIP_ONBOARDING__ = true;
 global.__SONARY_POST_PLAY_DELAY_MS__ = 0;
 global.flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
 

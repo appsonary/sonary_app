@@ -6,6 +6,7 @@ export const BACK_PRIORITY = {
   SUBSCREEN: 30,
   SUBSCREEN_MODE: 40,
   INLINE_OVERLAY: 50,
+  ONBOARDING: 60,
 } as const;
 
 export type BackHandlerCallback = () => boolean | void;
