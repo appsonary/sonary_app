@@ -456,14 +456,34 @@ function buildProgressNotificationParams(job: ExternalImportJobState): {
   };
 }
 
+/** Contagens do que NÃO entrou na playlist, usadas no resumo, no banner e na notificação. */
+export function getExternalImportPendingCounts(
+  job: Pick<ExternalImportJobState, 'lowConfidenceItems' | 'notFoundItems'>
+): { toConfirm: number; notFound: number } {
+  return {
+    toConfirm: job.lowConfidenceItems.filter((item) => !item.resolvedTrackId).length,
+    notFound: job.notFoundItems.filter((item) => !item.resolvedTrackId).length,
+  };
+}
+
+/** Ex.: "2 não encontradas • 1 para confirmar". Vazio quando tudo foi importado. */
+export function formatExternalImportPending(
+  job: Pick<ExternalImportJobState, 'lowConfidenceItems' | 'notFoundItems'>
+): string {
+  const { toConfirm, notFound } = getExternalImportPendingCounts(job);
+  const parts: string[] = [];
+  if (notFound > 0) {
+    parts.push(`${notFound} ${notFound === 1 ? 'não encontrada' : 'não encontradas'}`);
+  }
+  if (toConfirm > 0) parts.push(`${toConfirm} para confirmar`);
+  return parts.join(' • ');
+}
+
 function buildCompletionNotificationSubtitle(job: ExternalImportJobState): string {
   const plLabel = `${job.playlistsImported} ${job.playlistsImported === 1 ? 'playlist' : 'playlists'}`;
   const trkLabel = `${job.tracksImported} ${job.tracksImported === 1 ? 'música' : 'músicas'}`;
-  const pendingConfirm = job.lowConfidenceItems.filter((item) => !item.resolvedTrackId).length;
-  if (pendingConfirm > 0) {
-    return `${plLabel} • ${trkLabel} • ${pendingConfirm} para confirmar`;
-  }
-  return `${plLabel} • ${trkLabel}`;
+  const pending = formatExternalImportPending(job);
+  return pending ? `${plLabel} • ${trkLabel} • ${pending}` : `${plLabel} • ${trkLabel}`;
 }
 
 function notifyNativeProgress(job: ExternalImportJobState, force: boolean = false): void {
@@ -1041,7 +1061,10 @@ export async function resolveExternalImportAlternative(
   if (!currentJob) {
     return { ok: false, error: 'Nenhuma importação ativa para atualizar.' };
   }
-  const item = currentJob.lowConfidenceItems.find((i) => i.key === itemKey);
+  // Vale para sugestões de baixa confiança e para faixas não encontradas buscadas manualmente
+  const item =
+    currentJob.lowConfidenceItems.find((i) => i.key === itemKey) ??
+    currentJob.notFoundItems.find((i) => i.key === itemKey);
   if (!item) {
     return { ok: false, error: 'Item de revisão não encontrado.' };
   }

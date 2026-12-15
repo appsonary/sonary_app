@@ -24,7 +24,11 @@ import {
 } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { ExternalImportSource } from '../services/api';
-import { ExternalImportJobState } from '../services/externalImportQueue';
+import {
+  ExternalImportJobState,
+  formatExternalImportPending,
+  getExternalImportPendingCounts,
+} from '../services/externalImportQueue';
 import {
   FAVORITES_PLAYLIST_ID,
   PlaylistSummary,
@@ -263,9 +267,8 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
         const doneCount = activePl?.resolvedIndices.length ?? 0;
         const totalCount = activePl?.tracks.length ?? 0;
         const pct = totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0;
-        const pendingConfirmCount = externalImportJob.lowConfidenceItems.filter(
-          (i) => !i.resolvedTrackId
-        ).length;
+        const pendingLabel = formatExternalImportPending(externalImportJob);
+        const hasNotFound = isFinished && getExternalImportPendingCounts(externalImportJob).notFound > 0;
 
         const bannerTitle = isRunning
           ? `Sincronizando ${activePl?.name || 'playlist'}`
@@ -279,10 +282,8 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
           ? `${doneCount} de ${totalCount} ${totalCount === 1 ? 'música' : 'músicas'} • Em segundo plano`
           : isPaused
             ? 'Retoma automaticamente ao reconectar'
-            : pendingConfirmCount > 0
-              ? `${pendingConfirmCount} ${
-                  pendingConfirmCount === 1 ? 'música para confirmar' : 'músicas para confirmar'
-                }`
+            : pendingLabel
+              ? `${pendingLabel} • Toque para ver`
               : `${externalImportJob.playlistsImported} ${
                   externalImportJob.playlistsImported === 1
                     ? 'playlist importada'
@@ -303,13 +304,13 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
                   onPress={() => onOpenExternalImportStatus?.()}
                   activeOpacity={0.78}
                   accessibilityRole="button"
-                  accessibilityLabel={bannerTitle}
+                  accessibilityLabel={`${bannerTitle}. ${bannerSubtitle}`}
                   testID="library-external-import-banner-press"
                 >
                   <View style={styles.importBannerIconWrap}>
                     {isRunning ? (
                       <ActivityIndicator size="small" color={theme.colors.brandPrimary} />
-                    ) : isPaused || isCancelled ? (
+                    ) : isPaused || isCancelled || hasNotFound ? (
                       <AlertTriangle color={theme.colors.warning} size={18} />
                     ) : (
                       <CheckCircle2 color="#4ADE80" size={18} />

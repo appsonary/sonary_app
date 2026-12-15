@@ -11,7 +11,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Image,
+  Keyboard,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -29,6 +31,7 @@ import {
   Lock,
   Music2,
   Plus,
+  Search,
   ShieldCheck,
   WifiOff,
   X,
@@ -44,6 +47,7 @@ import {
 import {
   cancelExternalImportJob,
   dismissExternalImportJob,
+  getExternalImportPendingCounts,
   ExternalImportJobState,
   getExternalImportJobSnapshot,
   resolveExternalImportAlternative,
@@ -62,6 +66,7 @@ import { MatchExternalTracksOptions } from '../services/trackMatcher';
 import { useBackModalLock } from '../services/backNavigation';
 import { AtmosphericGradient } from './AtmosphericGradient';
 import { ImportSourceIcon } from './ImportSourceIcon';
+import { ManualTrackSearch } from './ManualTrackSearch';
 import { FAVORITES_SURFACE_COLORS, FavoritesRubyBadge } from './LibrarySection';
 import { theme } from '../theme';
 
@@ -461,7 +466,13 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   const [readingTotal, setReadingTotal] = useState<number | undefined>(undefined);
 
   const [localSummary, setLocalSummary] = useState<ImportSummaryState | null>(null);
+  const summaryScrollRef = useRef<ScrollView>(null);
+  const notFoundOffsetRef = useRef(0);
   const [addingAltKey, setAddingAltKey] = useState<string | null>(null);
+  // O toast do app fica atrás deste Modal; a falha precisa aparecer na própria linha
+  const [failedAltKey, setFailedAltKey] = useState<string | null>(null);
+  const [openSearchKey, setOpenSearchKey] = useState<string | null>(null);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [rateLimitedUntil, setRateLimitedUntil] = useState(0);
   const [cooldownSec, setCooldownSec] = useState(0);
 
@@ -484,6 +495,23 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  // Mantém a busca manual visível acima do teclado (o Modal não é redimensionado pelo sistema)
+  useEffect(() => {
+    if (!visible) return;
+    const isIos = Platform.OS === 'ios';
+    const showSub = Keyboard.addListener(isIos ? 'keyboardWillShow' : 'keyboardDidShow', (e) =>
+      setKeyboardHeight(e.endCoordinates?.height ?? 0)
+    );
+    const hideSub = Keyboard.addListener(isIos ? 'keyboardWillHide' : 'keyboardDidHide', () =>
+      setKeyboardHeight(0)
+    );
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+      setKeyboardHeight(0);
+    };
+  }, [visible]);
 
   const applyRateLimitCooldown = useCallback((retryAfterSec: number) => {
     const until = Math.max(rateLimitedUntilRef.current, Date.now() + retryAfterSec * 1000);
@@ -559,6 +587,8 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     setReadingTotal(undefined);
     setLocalSummary(null);
     setAddingAltKey(null);
+    setFailedAltKey(null);
+    setOpenSearchKey(null);
     clearRateLimitCooldown();
     setStep('source_select');
   }, [clearPendingRequest, clearRateLimitCooldown, sendHostMessage]);
@@ -1009,30 +1039,100 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     const busyKey = `${reviewItem.key}:${alt.id}`;
     if (addingAltKey) return;
     setAddingAltKey(busyKey);
+    setFailedAltKey(null);
     try {
       const outcome = await resolveExternalImportAlternative(reviewItem.key, alt);
       if (outcome.ok) {
+        setOpenSearchKey((prev) => (prev === reviewItem.key ? null : prev));
         onShowToast?.(
           `"${alt.title}" adicionada em ${outcome.targetPlaylistName || reviewItem.targetPlaylistName}`,
           'success'
         );
       } else {
+        setFailedAltKey(busyKey);
         onShowToast?.(
           outcome.error || 'Não foi possível adicionar a faixa selecionada.',
           'error'
         );
       }
     } catch {
+      setFailedAltKey(busyKey);
       onShowToast?.('Não foi possível adicionar a faixa selecionada.', 'error');
     } finally {
       setAddingAltKey(null);
     }
   };
 
+  const renderTrackOption = (item: ReviewTrackItem, alt: TrackSummary, testID: string) => {
+    const isAdded = item.resolvedTrackId === alt.id;
+    const isBusy = addingAltKey === `${item.key}:${alt.id}`;
+    return (
+      <TouchableOpacity
+        key={alt.id}
+        style={[
+          styles.altRowBtn,
+          isAdded && styles.altRowBtnAdded,
+        ]}
+        onPress={() => void handleSelectAlternative(item, alt)}
+        disabled={Boolean(addingAltKey) || isAdded}
+        activeOpacity={0.75}
+        accessibilityRole="button"
+        accessibilityLabel={`Adicionar sugestão ${alt.title}`}
+        testID={testID}
+      >
+        {alt.thumbnailUrl ? (
+          <Image
+            source={{ uri: alt.thumbnailUrl }}
+            style={styles.altThumb}
+          />
+        ) : (
+          <View style={styles.altThumbFallback}>
+            <Music2 color={theme.colors.textMuted} size={16} />
+          </View>
+        )}
+        <View style={styles.altInfo}>
+          <Text style={styles.altTitle} numberOfLines={1}>
+            {alt.title}
+          </Text>
+          <Text style={styles.altMeta} numberOfLines={1}>
+            {alt.artist}
+            {alt.duration > 0
+              ? ` • ${formatDurationSeconds(alt.duration)}`
+              : ''}
+          </Text>
+          {failedAltKey === `${item.key}:${alt.id}` && (
+            <Text style={styles.altErrorText} accessibilityLiveRegion="polite">
+              Não foi possível adicionar. Toque para tentar de novo.
+            </Text>
+          )}
+        </View>
+        <View style={styles.altActionPill}>
+          {isBusy ? (
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          ) : isAdded ? (
+            <>
+              <Check color="#4ADE80" size={14} />
+              <Text style={styles.altAddedText}>Adicionada</Text>
+            </>
+          ) : (
+            <>
+              <Plus color="#FFFFFF" size={14} />
+              <Text style={styles.altAddText}>Adicionar</Text>
+            </>
+          )}
+        </View>
+      </TouchableOpacity>
+    );
+  };
+
   const handleBackToPlaylists = () => {
     setErrorMessage(null);
     setLocalSummary(null);
     setStep('playlist_select');
+  };
+
+  const handleShowNotFound = () => {
+    summaryScrollRef.current?.scrollTo?.({ y: notFoundOffsetRef.current, animated: true });
   };
 
   const handleFinishSummary = () => {
@@ -1070,6 +1170,10 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     }
     return null;
   }, [localSummary, activeJob]);
+
+  const { toConfirm: toConfirmCount, notFound: notFoundCount } = effectiveSummary
+    ? getExternalImportPendingCounts(effectiveSummary)
+    : { toConfirm: 0, notFound: 0 };
 
   const isPhase1Reading = step === 'syncing' && syncPhase === 'reading';
   const isPhase2Matching = step === 'syncing' && syncPhase === 'matching';
@@ -1849,8 +1953,13 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
 
                 {/* PASSO 5: Resumo e Revisão Final */}
                 {step === 'summary_review' && effectiveSummary && (
-                  <View style={styles.stepFill} testID="external-import-summary">
+                  <View
+                    style={[styles.stepFill, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+                    testID="external-import-summary"
+                  >
                     <ScrollView
+                      keyboardShouldPersistTaps="handled"
+                      ref={summaryScrollRef}
                       style={styles.scroll}
                       contentContainerStyle={styles.scrollContent}
                       showsVerticalScrollIndicator={false}
@@ -1864,7 +1973,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         <View style={styles.summaryIconRow}>
                           {isSummaryTotalFailure ? (
                             <AlertTriangle color={theme.colors.danger} size={24} />
-                          ) : effectiveSummary.wasCancelled ? (
+                          ) : effectiveSummary.wasCancelled || notFoundCount > 0 ? (
                             <AlertTriangle color={theme.colors.warning} size={24} />
                           ) : (
                             <CheckCircle2 color="#4ADE80" size={24} />
@@ -1874,7 +1983,9 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                               ? 'Não foi possível importar'
                               : effectiveSummary.wasCancelled
                                 ? 'Importação cancelada'
-                                : 'Importação concluída'}
+                                : notFoundCount > 0
+                                  ? 'Concluída, mas faltaram músicas'
+                                  : 'Importação concluída'}
                           </Text>
                         </View>
                         <Text style={styles.summaryStats}>
@@ -1886,6 +1997,37 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                               : 'músicas importadas'
                           }`}
                         </Text>
+                        {notFoundCount > 0 && (
+                          <View
+                            style={styles.summaryMissingBox}
+                            testID="external-import-missing-notice"
+                          >
+                            <Text style={styles.summaryMissingText}>
+                              {notFoundCount === 1
+                                ? '1 música não foi encontrada e ficou de fora.'
+                                : `${notFoundCount} músicas não foram encontradas e ficaram de fora.`}
+                            </Text>
+                            <TouchableOpacity
+                              style={styles.summaryMissingBtn}
+                              onPress={handleShowNotFound}
+                              activeOpacity={0.75}
+                              accessibilityRole="button"
+                              accessibilityLabel="Ver músicas não encontradas"
+                              testID="external-import-show-not-found-btn"
+                            >
+                              <Text style={styles.summaryMissingBtnText}>
+                                {notFoundCount === 1 ? 'Ver qual' : 'Ver quais'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
+                        )}
+                        {toConfirmCount > 0 && (
+                          <Text style={styles.summaryStats}>
+                            {toConfirmCount === 1
+                              ? '1 música espera a sua confirmação.'
+                              : `${toConfirmCount} músicas esperam a sua confirmação.`}
+                          </Text>
+                        )}
                         {effectiveSummary.wasCancelled && (
                           <Text style={styles.summaryCancelNote}>
                             {effectiveSummary.tracksImported > 0
@@ -1932,62 +2074,13 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                                   : ''}
                               </Text>
                               <View style={styles.alternativesList}>
-                                {item.alternatives.map((alt) => {
-                                  const isAdded = item.resolvedTrackId === alt.id;
-                                  const isBusy = addingAltKey === `${item.key}:${alt.id}`;
-                                  return (
-                                    <TouchableOpacity
-                                      key={alt.id}
-                                      style={[
-                                        styles.altRowBtn,
-                                        isAdded && styles.altRowBtnAdded,
-                                      ]}
-                                      onPress={() => void handleSelectAlternative(item, alt)}
-                                      disabled={Boolean(addingAltKey) || isAdded}
-                                      activeOpacity={0.75}
-                                      accessibilityRole="button"
-                                      accessibilityLabel={`Adicionar sugestão ${alt.title}`}
-                                      testID={`external-import-alt-${idx}-${alt.id}`}
-                                    >
-                                      {alt.thumbnailUrl ? (
-                                        <Image
-                                          source={{ uri: alt.thumbnailUrl }}
-                                          style={styles.altThumb}
-                                        />
-                                      ) : (
-                                        <View style={styles.altThumbFallback}>
-                                          <Music2 color={theme.colors.textMuted} size={16} />
-                                        </View>
-                                      )}
-                                      <View style={styles.altInfo}>
-                                        <Text style={styles.altTitle} numberOfLines={1}>
-                                          {alt.title}
-                                        </Text>
-                                        <Text style={styles.altMeta} numberOfLines={1}>
-                                          {alt.artist}
-                                          {alt.duration > 0
-                                            ? ` • ${formatDurationSeconds(alt.duration)}`
-                                            : ''}
-                                        </Text>
-                                      </View>
-                                      <View style={styles.altActionPill}>
-                                        {isBusy ? (
-                                          <ActivityIndicator size="small" color="#FFFFFF" />
-                                        ) : isAdded ? (
-                                          <>
-                                            <Check color="#4ADE80" size={14} />
-                                            <Text style={styles.altAddedText}>Adicionada</Text>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Plus color="#FFFFFF" size={14} />
-                                            <Text style={styles.altAddText}>Adicionar</Text>
-                                          </>
-                                        )}
-                                      </View>
-                                    </TouchableOpacity>
-                                  );
-                                })}
+                                {item.alternatives.map((alt) =>
+                                  renderTrackOption(
+                                    item,
+                                    alt,
+                                    `external-import-alt-${idx}-${alt.id}`
+                                  )
+                                )}
                               </View>
                             </View>
                           ))}
@@ -1995,24 +2088,91 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                       )}
 
                       {effectiveSummary.notFoundItems.length > 0 && (
-                        <View style={styles.reviewSection} testID="external-import-not-found">
+                        <View
+                          style={styles.reviewSection}
+                          testID="external-import-not-found"
+                          onLayout={(event) => {
+                            notFoundOffsetRef.current = event.nativeEvent.layout.y;
+                          }}
+                        >
                           <Text style={styles.reviewSectionEyebrow}>
-                            {`NÃO ENCONTRADAS (${effectiveSummary.notFoundItems.length})`}
+                            {notFoundCount > 0
+                              ? `NÃO ENCONTRADAS (${notFoundCount})`
+                              : 'ADICIONADAS POR VOCÊ'}
                           </Text>
-                          <Text style={styles.reviewSectionSubtitle}>
-                            Estas músicas não apareceram na busca automática. Você pode procurá-las
-                            manualmente depois na aba Buscar.
-                          </Text>
-                          {effectiveSummary.notFoundItems.map((item) => (
-                            <View key={item.key} style={styles.notFoundRow}>
-                              <Text style={styles.notFoundTitle} numberOfLines={1}>
-                                {item.source.title}
-                              </Text>
-                              <Text style={styles.notFoundArtist} numberOfLines={1}>
-                                {item.source.artist || 'Artista desconhecido'}
-                              </Text>
-                            </View>
-                          ))}
+                          {notFoundCount > 0 && (
+                            <Text style={styles.reviewSectionSubtitle}>
+                              Não encontramos estas músicas nem versões parecidas, por isso elas
+                              não entraram na playlist. Toque em Buscar para escolher cada uma. A
+                              lista some ao tocar em Concluir; para continuar depois, feche no X e
+                              reabra pela Biblioteca.
+                            </Text>
+                          )}
+                          {effectiveSummary.notFoundItems.map((item, idx) => {
+                            const isSearchOpen = openSearchKey === item.key;
+                            return (
+                              <View key={item.key} style={styles.notFoundRow}>
+                                <View style={styles.notFoundHeader}>
+                                  <View style={styles.altInfo}>
+                                    <Text style={styles.notFoundTitle} numberOfLines={1}>
+                                      {item.source.title}
+                                    </Text>
+                                    <Text style={styles.notFoundArtist} numberOfLines={1}>
+                                      {[
+                                        item.source.artist || 'Artista desconhecido',
+                                        item.targetPlaylistName,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' • ')}
+                                    </Text>
+                                  </View>
+                                  {item.resolvedTrackId ? (
+                                    <View style={styles.notFoundAdded}>
+                                      <Check color="#4ADE80" size={14} />
+                                      <Text style={styles.altAddedText}>Adicionada</Text>
+                                    </View>
+                                  ) : (
+                                    <TouchableOpacity
+                                      style={styles.notFoundSearchBtn}
+                                      onPress={() => setOpenSearchKey(isSearchOpen ? null : item.key)}
+                                      disabled={Boolean(addingAltKey)}
+                                      activeOpacity={0.75}
+                                      accessibilityRole="button"
+                                      accessibilityLabel={
+                                        isSearchOpen
+                                          ? `Fechar busca de ${item.source.title}`
+                                          : `Buscar ${item.source.title}`
+                                      }
+                                      accessibilityState={{ expanded: isSearchOpen }}
+                                      testID={`external-import-search-${idx}`}
+                                    >
+                                      {isSearchOpen ? (
+                                        <X color="#FFFFFF" size={14} />
+                                      ) : (
+                                        <Search color="#FFFFFF" size={14} />
+                                      )}
+                                      <Text style={styles.altAddText}>
+                                        {isSearchOpen ? 'Fechar' : 'Buscar'}
+                                      </Text>
+                                    </TouchableOpacity>
+                                  )}
+                                </View>
+                                {isSearchOpen && !item.resolvedTrackId && (
+                                  <ManualTrackSearch
+                                    initialQuery={`${item.source.title} ${item.source.artist}`.trim()}
+                                    canSearch={hasMediaProvider && !isOffline}
+                                    renderResult={(track) =>
+                                      renderTrackOption(
+                                        item,
+                                        track,
+                                        `external-import-found-${idx}-${track.id}`
+                                      )
+                                    }
+                                  />
+                                )}
+                              </View>
+                            );
+                          })}
                         </View>
                       )}
                     </ScrollView>
@@ -2648,6 +2808,31 @@ const styles = StyleSheet.create({
     color: theme.colors.textSecondary,
     fontSize: 14,
   },
+  summaryMissingBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  summaryMissingText: {
+    flex: 1,
+    color: theme.colors.warning,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '600',
+  },
+  summaryMissingBtn: {
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+  },
+  summaryMissingBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+  },
   summaryCancelNote: {
     color: '#FFC107',
     fontSize: 12.5,
@@ -2760,6 +2945,11 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     marginTop: 2,
   },
+  altErrorText: {
+    color: '#FF9E99',
+    fontSize: 11.5,
+    marginTop: 2,
+  },
   altActionPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2783,6 +2973,26 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: 'rgba(255, 255, 255, 0.05)',
+  },
+  notFoundHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  notFoundSearchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255, 255, 255, 0.09)',
+  },
+  notFoundAdded: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minHeight: 44,
   },
   notFoundTitle: {
     color: '#FFFFFF',

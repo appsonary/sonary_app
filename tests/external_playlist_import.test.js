@@ -937,6 +937,12 @@ test('ExternalImportModal: trust-boundary sanitization, WebView navigation firew
     assert.ok(summaryText.includes('2 músicas importadas'));
     assert.ok(tree.root.findByProps({ testID: 'external-import-low-confidence' }));
     assert.ok(tree.root.findByProps({ testID: 'external-import-not-found' }));
+    // O topo do resumo avisa o que faltou, sem depender de rolar até o fim
+    assert.ok(summaryText.includes('Concluída, mas faltaram músicas'));
+    assert.ok(!summaryText.includes('Importação concluída'));
+    assert.ok(summaryText.includes('1 música não foi encontrada e ficou de fora.'));
+    assert.ok(summaryText.includes('1 música espera a sua confirmação.'));
+    assert.ok(summaryText.includes('Unknown Ghost • Road Trip'));
     assert.ok(playlistsUpdatedCount >= 1);
 
     // Verifica persistência no SQLite: Músicas Curtidas + Road Trip deduplicada
@@ -959,6 +965,9 @@ test('ExternalImportModal: trust-boundary sanitization, WebView navigation firew
     const roadDetailAfter = await getPlaylistById(roadPlaylist.id);
     assert.strictEqual(roadDetailAfter.tracks.length, 2);
     assert.ok(roadDetailAfter.tracks.some((t) => t.trackId === 'trk_amber_live'));
+    const textAfterConfirm = getAllText(tree.root.findByProps({ testID: 'external-import-summary' }));
+    assert.ok(!textAfterConfirm.includes('espera a sua confirmação'));
+    assert.ok(textAfterConfirm.includes('1 música não foi encontrada e ficou de fora.'));
   } finally {
     if (prevProvider) registerMediaProvider(prevProvider);
   }
@@ -2161,7 +2170,11 @@ test('Background import: Android native bridge calls startOrUpdate/finish/stop a
             externalId: 'pl_ok',
             name: 'Sucessos',
             likedSongsMode: 'favorites',
-            tracks: [{ title: 'Instant Hit', artist: 'Solo', durationSec: 190 }],
+            tracks: [
+              { title: 'Instant Hit', artist: 'Solo', durationSec: 190 },
+              { title: 'Vanished One', artist: 'Ghost', durationSec: 180 },
+              { title: 'Vanished Two', artist: 'Ghost', durationSec: 180 },
+            ],
           },
         ],
       },
@@ -2177,7 +2190,7 @@ test('Background import: Android native bridge calls startOrUpdate/finish/stop a
     const finishCall = nativeCalls.find((c) => c.method === 'finish');
     assert.ok(finishCall, 'Deve chamar finish ao concluir');
     assert.strictEqual(finishCall.showDoneNotification, true);
-    assert.ok(finishCall.subtitle.includes('1 playlist'));
+    assert.strictEqual(finishCall.subtitle, '1 playlist • 1 música • 2 não encontradas');
 
     await dismissExternalImportJob();
     nativeCalls.length = 0;
@@ -2534,9 +2547,180 @@ test('Background import: automatic periodic checkpoint (every 3 tracks), runtime
     });
     assert.strictEqual(dismissedBannerCount, 1);
     assert.strictEqual(openedStatusCount, 0);
+    assert.ok(getAllText(mainBannerPress).includes('1 playlist importada'));
+
+    // 6. Com faixas não encontradas, o banner informa a quantidade em vez de só "importada"
+    await actAsync(async () => {
+      libTree.update(
+        React.createElement(LibrarySection, {
+          ...libTree.root.findByType(LibrarySection).props,
+          externalImportJob: {
+            ...persistedCompletedJob,
+            notFoundItems: [
+              {
+                key: 'pl_cold:nf:0:1:Lost',
+                playlistExternalId: 'pl_cold',
+                targetPlaylistId: 'pl_local_cold',
+                targetPlaylistName: 'Cold Start Mix',
+                source: { title: 'Lost', artist: 'Frost', durationSec: 180 },
+                status: 'not_found',
+                alternatives: [],
+              },
+            ],
+          },
+        })
+      );
+    });
+    const missingBanner = libTree.root.findByProps({ testID: 'library-external-import-banner-press' });
+    assert.ok(getAllText(missingBanner).includes('1 não encontrada • Toque para ver'));
   } finally {
     releaseTrack4?.();
     netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true });
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
+test('Resumo: Buscar em faixa não encontrada pesquisa, adiciona na playlist de destino e atualiza as contagens', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const queries = [];
+  let failSearch = false;
+  registerMediaProvider({
+    ...prevProvider,
+    id: 'manual-search-provider',
+    async searchTracks(query) {
+      queries.push(query);
+      if (failSearch) throw new Error('sem resposta');
+      if (query === 'Perdida') {
+        return [makeTrack({ id: 'manual_1', title: 'Perdida (Oficial)', artist: 'Banda', duration: 200 })];
+      }
+      return [];
+    },
+  });
+  let tree;
+  try {
+    const job = await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [
+          {
+            externalId: 'pl_manual',
+            name: 'Busca Manual',
+            likedSongsMode: 'favorites',
+            tracks: [{ title: 'Faixa Perdida', artist: 'Banda', durationSec: 200 }],
+          },
+        ],
+      },
+      {
+        isOffline: false,
+        hasMediaProvider: true,
+        matchOptionsOverride: { concurrency: 1, requestDelayMs: 0, retryBackoffMs: 0 },
+      }
+    );
+    const done = await job.completion;
+    assert.strictEqual(done.notFoundItems.length, 1);
+    assert.strictEqual(done.playlistsImported, 0);
+
+    const modalProps = {
+      visible: true,
+      sources: [],
+      importAuthHosts: [],
+      hasMediaProvider: true,
+      onClose: () => {},
+      onPlaylistsUpdated: () => {},
+    };
+    await actAsync(async () => {
+      tree = renderer.create(React.createElement(ExternalImportModal, modalProps));
+    });
+    const summaryText = () =>
+      getAllText(tree.root.findByProps({ testID: 'external-import-summary' }));
+    const input = () => tree.root.findByProps({ testID: 'manual-track-search-input' });
+
+    // Abre já pesquisando por título + artista; sem resultado, orienta o usuário
+    queries.length = 0;
+    await actAsync(async () => {
+      tree.root.findByProps({ testID: 'external-import-search-0' }).props.onPress();
+    });
+    assert.deepStrictEqual(queries, ['Faixa Perdida Banda']);
+    assert.ok(summaryText().includes('Nenhum resultado.'));
+
+    // Falha de busca é informada, sem travar a tela
+    failSearch = true;
+    await actAsync(async () => {
+      tree.root.findByProps({ testID: 'manual-track-search-submit' }).props.onPress();
+    });
+    assert.ok(summaryText().includes('Não foi possível buscar agora.'));
+    failSearch = false;
+
+    // Offline não pesquisa; ao reconectar refaz a busca do texto digitado
+    await actAsync(async () => {
+      input().props.onChangeText('Perdida');
+    });
+    queries.length = 0;
+    await actAsync(async () => {
+      tree.update(React.createElement(ExternalImportModal, { ...modalProps, isOffline: true }));
+    });
+    assert.deepStrictEqual(queries, []);
+    assert.ok(summaryText().includes('Conecte-se à internet'));
+    await actAsync(async () => {
+      tree.update(React.createElement(ExternalImportModal, modalProps));
+    });
+    assert.deepStrictEqual(queries, ['Perdida']);
+
+    // Falha ao adicionar aparece na própria linha (o toast fica atrás do Modal)
+    const persisted = await getAppSetting(EXTERNAL_IMPORT_JOB_KEY);
+    await actAsync(async () => {
+      tree.update(
+        React.createElement(ExternalImportModal, { ...modalProps, jobState: JSON.parse(persisted) })
+      );
+    });
+    resetExternalImportMemoryOnlyForTests();
+    await actAsync(async () => {
+      await tree.root.findByProps({ testID: 'external-import-found-0-manual_1' }).props.onPress();
+    });
+    assert.ok(summaryText().includes('Não foi possível adicionar.'));
+    await actAsync(async () => {
+      await hydrateExternalImportJob({ isOffline: false, hasMediaProvider: true });
+      tree.update(
+        React.createElement(ExternalImportModal, {
+          ...modalProps,
+          jobState: getExternalImportJobSnapshot(),
+        })
+      );
+    });
+
+    // Escolher cria a playlist sob demanda, grava a faixa e zera a pendência
+    await actAsync(async () => {
+      await tree.root.findByProps({ testID: 'external-import-found-0-manual_1' }).props.onPress();
+    });
+    await actAsync(async () => {
+      tree.update(
+        React.createElement(ExternalImportModal, {
+          ...modalProps,
+          jobState: getExternalImportJobSnapshot(),
+        })
+      );
+    });
+    const created = (await getPlaylists()).find((p) => p.name === 'Busca Manual');
+    assert.ok(created, 'Playlist deve ser criada ao adicionar a primeira faixa');
+    const detail = await getPlaylistById(created.id);
+    assert.deepStrictEqual(detail.tracks.map((t) => t.trackId), ['manual_1']);
+    assert.ok(summaryText().includes('Importação concluída'));
+    assert.ok(summaryText().includes('1 playlist • 1 música importada'));
+    assert.ok(summaryText().includes('Adicionada'));
+    assert.strictEqual(tree.root.findAllByProps({ testID: 'manual-track-search' }).length, 0);
+    assert.strictEqual(tree.root.findAllByProps({ testID: 'external-import-search-0' }).length, 0);
+
+    // A escolha sobrevive ao app ser fechado e reaberto
+    resetExternalImportMemoryOnlyForTests();
+    const reopened = await hydrateExternalImportJob({ isOffline: false, hasMediaProvider: true });
+    assert.strictEqual(reopened.notFoundItems[0].resolvedTrackId, 'manual_1');
+  } finally {
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
     if (prevProvider) registerMediaProvider(prevProvider);
   }
 });
