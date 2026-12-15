@@ -628,3 +628,110 @@ test('Player Scroll Morph: interrupting upward fling never hijacks dismissPan an
     });
   }
 });
+
+test('Player no cold start: sugestões e artista carregam quando a fonte fica pronta depois da faixa restaurada', async () => {
+  const api = require('../services/api');
+  const provider = require('../services/mediaProvider');
+  const { setMediaProviderBootstrap } = provider;
+  const { getAllText } = require('./helpers/testUtils');
+  const originals = {
+    getRelatedTracks: api.getRelatedTracks,
+    getArtistProfile: api.getArtistProfile,
+  };
+  const prevProvider = provider.getMediaProvider();
+  const calls = { related: 0, artist: 0 };
+  let tree;
+  try {
+    // Como no app real: sem bootstrap, a fonte só existe depois que a WebView avisa que está pronta
+    setMediaProviderBootstrap(null);
+    provider.resetMediaProvider();
+    provider.setMediaProviderBooting(true);
+    api.getRelatedTracks = async () => {
+      calls.related += 1;
+      provider.getMediaProvider();
+      return [
+        { id: 'sug_1', title: 'Sugestão Um', artist: 'Outra Artista', duration: 120, formattedDuration: '2:00', thumbnailUrl: '' },
+      ];
+    };
+    api.getArtistProfile = async (name) => {
+      calls.artist += 1;
+      provider.getMediaProvider();
+      return { channelId: 'UC_restaurado', name, subscriberCount: '3 mil inscritos', topTracks: [], albums: [], singles: [], relatedArtists: [] };
+    };
+
+    const element = () =>
+      React.createElement(NowPlayingModal, {
+        visible: true,
+        onClose: () => {},
+        track: { id: 'restaurada', title: 'Faixa Restaurada', artist: 'Artista Restaurado', duration: 200 },
+        isPlaying: false,
+        isBuffering: false,
+        onTogglePlay: () => {},
+      });
+    await actAsync(async () => {
+      tree = renderer.create(element());
+    });
+    assert.deepStrictEqual(calls, { related: 0, artist: 0 }, 'não busca antes de a fonte estar pronta');
+    const { TrackRowSkeleton } = require('../components/TrackRowSkeleton');
+    assert.ok(tree.root.findAllByType(TrackRowSkeleton).length > 0, 'mostra carregando enquanto a fonte inicia');
+
+    await actAsync(async () => {
+      provider.registerMediaProvider(prevProvider);
+    });
+    assert.deepStrictEqual(calls, { related: 1, artist: 1 });
+    assert.ok(getAllText(tree.root).includes('Sugestão Um'));
+
+    // Nova notificação da fonte para a mesma faixa não repete a busca
+    await actAsync(async () => {
+      provider.resetMediaProvider();
+    });
+    await actAsync(async () => {
+      provider.registerMediaProvider(prevProvider);
+    });
+    assert.deepStrictEqual(calls, { related: 1, artist: 1 });
+    assert.ok(getAllText(tree.root).includes('Sugestão Um'));
+  } finally {
+    if (tree) await actAsync(async () => tree.unmount());
+    Object.assign(api, originals);
+    provider.setMediaProviderBooting(false);
+    provider.registerMediaProvider(prevProvider);
+  }
+});
+
+test('Player Scroll Morph: sem sugestões, o conteúdo ainda permite rolar até o fim do recolhimento', async () => {
+  const api = require('../services/api');
+  const originalRelated = api.getRelatedTracks;
+  api.getRelatedTracks = async () => [];
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          onClose: () => {},
+          track: { id: 'curta', title: 'Faixa Curta', artist: 'Artista', duration: 200 },
+          isPlaying: false,
+          isBuffering: false,
+          onTogglePlay: () => {},
+        })
+      );
+    });
+    const scroll = tree.root.findAll((n) => Array.isArray(n.props.snapToOffsets) && n.props.onMomentumScrollEnd)[0];
+    const collapse = scroll.props.snapToOffsets[scroll.props.snapToOffsets.length - 1];
+    const scrollHeight = 900;
+    await actAsync(async () => {
+      scroll.props.onLayout({ nativeEvent: { layout: { height: scrollHeight } } });
+    });
+    const updated = tree.root.findAll((n) => Array.isArray(n.props.snapToOffsets) && n.props.onMomentumScrollEnd)[0];
+    const finalCollapse = updated.props.snapToOffsets[updated.props.snapToOffsets.length - 1];
+    const { minHeight } = flattenStyle(updated.props.contentContainerStyle);
+    assert.ok(collapse > 0);
+    assert.ok(
+      minHeight - scrollHeight >= finalCollapse,
+      `rolagem máxima ${minHeight - scrollHeight} precisa alcançar ${finalCollapse}`
+    );
+  } finally {
+    if (tree) await actAsync(async () => tree.unmount());
+    api.getRelatedTracks = originalRelated;
+  }
+});

@@ -114,6 +114,7 @@ import {
   OFFLINE_UNAVAILABLE_OPACITY,
   useIsOffline,
   useIsOnlinePlaybackUnavailable,
+  useOnlineContentStatus,
 } from '../services/networkStatus';
 import { usePlayerButtonStyle } from '../services/playerButtonStyle';
 
@@ -1092,6 +1093,7 @@ export default function NowPlayingModal({
 }: NowPlayingModalProps) {
   const isOffline = useIsOffline();
   const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+  const onlineContentStatus = useOnlineContentStatus();
   const isOutlineButtons = usePlayerButtonStyle() === 'outline';
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [activePlayerTab, setActivePlayerTab] = useState<'cover' | 'upnext' | 'lyrics' | 'related'>('cover');
@@ -1562,6 +1564,11 @@ export default function NowPlayingModal({
     380,
     Math.round(resolvedLyricsY - (stickyHeaderTotalHeight + 8))
   );
+  // Com pouco conteúdo (sem sugestões, offline), a rolagem pararia antes do fim do recolhimento e a
+  // capa ficaria no meio do caminho: garante sempre espaço para chegar até o Sticky Header.
+  // A folga cobre a tolerância de 10px com que viewportHeight é atualizado no onLayout.
+  const minScrollContentHeight =
+    headerLayoutHeight + viewportHeight + collapseScrollDistance + 10;
   const scrollYAnim = useRef(new Animated.Value(0)).current;
   // Deltas nativos para minimizar direto a partir do estágio do meio (ou S) sem teleporte da capa
   const dismissDeltaTx = useRef(new Animated.Value(0)).current;
@@ -3366,6 +3373,12 @@ export default function NowPlayingModal({
     if (!trackId || relatedTracks || lastFetchedRelatedTrackIdRef.current === trackId) {
       return;
     }
+    // Sem fonte pronta a busca falharia; o efeito roda de novo quando ela conectar
+    if (onlineContentStatus !== 'ready') {
+      setFetchedRelatedTracks([]);
+      setIsFetchingRelated(onlineContentStatus === 'loading');
+      return;
+    }
 
     let isCancelled = false;
     let completed = false;
@@ -3393,7 +3406,7 @@ export default function NowPlayingModal({
         lastFetchedRelatedTrackIdRef.current = null;
       }
     };
-  }, [track?.id, track?.title, track?.artist, relatedTracks]);
+  }, [track?.id, track?.title, track?.artist, relatedTracks, onlineContentStatus]);
 
   // Pré-carregamento e resolução estrita do perfil do artista (cacheado por trackKey)
   useEffect(() => {
@@ -3405,6 +3418,9 @@ export default function NowPlayingModal({
     }
 
     if (lastFetchedArtistTrackKeyRef.current === currentTrackArtistKey) {
+      return;
+    }
+    if (onlineContentStatus !== 'ready') {
       return;
     }
 
@@ -3498,7 +3514,13 @@ export default function NowPlayingModal({
         lastFetchedArtistTrackKeyRef.current = null;
       }
     };
-  }, [currentTrackArtistKey, artistCandidates, primaryTrackArtistCredit, track?.artist]);
+  }, [
+    currentTrackArtistKey,
+    artistCandidates,
+    primaryTrackArtistCredit,
+    track?.artist,
+    onlineContentStatus,
+  ]);
 
   const effectiveRelatedTracks = useMemo(() => {
     if (relatedTracks && relatedTracks.length > 0) return relatedTracks;
@@ -4060,7 +4082,7 @@ export default function NowPlayingModal({
                       snapToEnd={false}
                       disableIntervalMomentum={!isStickyHeaderActive}
                       style={styles.mainScrollView}
-                      contentContainerStyle={styles.mainScrollContent}
+                      contentContainerStyle={[styles.mainScrollContent, { minHeight: minScrollContentHeight }]}
                       showsVerticalScrollIndicator={false}
                       scrollEventThrottle={16}
                       onScroll={mainScrollOnEvent}

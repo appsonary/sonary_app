@@ -362,6 +362,30 @@ export function useIsOnlinePlaybackUnavailable(): boolean {
   return isOffline || providerUnavailable;
 }
 
+export type OnlineContentStatus = 'ready' | 'loading' | 'unavailable';
+
+function getProviderContentStatus(): OnlineContentStatus {
+  if (isMediaProviderAvailable()) return 'ready';
+  return isMediaProviderBooting() ? 'loading' : 'unavailable';
+}
+
+/**
+ * Diz se já dá para buscar conteúdo da fonte. Quem busca uma única vez por faixa deve depender deste
+ * valor: no cold start a faixa restaurada pode aparecer antes de a fonte ficar pronta.
+ */
+export function useOnlineContentStatus(): OnlineContentStatus {
+  const isOffline = useIsOffline();
+  const [providerStatus, setProviderStatus] = useState<OnlineContentStatus>(getProviderContentStatus);
+
+  useEffect(() => {
+    const sync = () => setProviderStatus(getProviderContentStatus());
+    sync();
+    return subscribeMediaProviderState(sync);
+  }, []);
+
+  return isOffline ? 'unavailable' : providerStatus;
+}
+
 /**
  * Reset determinístico exclusivo para testes automatizados.
  */
