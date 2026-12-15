@@ -14,9 +14,12 @@ import {
 } from './mediaProvider';
 import { isCurrentlyOffline, reportNetworkSample } from './networkStatus';
 import { sha256Hex } from './sha256';
+import { compareSemver } from './updater';
 
 export const EXTENSION_SETTINGS_KEY = 'media_provider_extension_v1';
 export const DEFAULT_PROVIDER_SEEDED_KEY = 'media_provider_default_seeded_v1';
+/** Versão do app para a qual a fonte instalada já foi sincronizada. */
+export const EXTENSION_SYNCED_APP_VERSION_KEY = 'media_provider_synced_app_version_v1';
 
 const EXTENSIONS_DIR = `${FileSystem.documentDirectory}extensions/active/`;
 const BUNDLE_FILE_URI = `${EXTENSIONS_DIR}bundle.js`;
@@ -134,6 +137,7 @@ const listeners = new Set<ExtensionSnapshotListener>();
 let defaultProviderUrlOverrideForTest: string | null = null;
 let defaultProviderBootstrapPromise: Promise<boolean> | null = null;
 let defaultProviderBootstrapEpoch = 0;
+let appUpdateSyncPromise: Promise<ExtensionAppUpdateSyncResult> | null = null;
 
 /**
  * Lê a URL de fonte padrão injetada em tempo de build (`EXPO_PUBLIC_DEFAULT_PROVIDER_URL`).
@@ -196,6 +200,7 @@ export function subscribeExtensionManager(
 export function resetExtensionManagerForTest(): void {
   defaultProviderBootstrapEpoch += 1;
   defaultProviderBootstrapPromise = null;
+  appUpdateSyncPromise = null;
   defaultProviderUrlOverrideForTest = null;
   setInstalledExtensionLetterboxSubstrings(null);
   setInstalledExtensionRangeParamHosts(null);
@@ -684,7 +689,9 @@ async function ensureExtensionsDir(): Promise<void> {
  * grava atomicamente em armazenamento privado e ativa o runtime.
  */
 export async function installReviewedExtension(
-  review: PendingExtensionReview
+  review: PendingExtensionReview,
+  /** Reavaliado após o download, antes de tocar no disco: `false` cancela sem alterar a fonte atual. */
+  canCommit?: () => boolean
 ): Promise<InstalledExtensionRecord> {
   const bundleCode = await fetchTextWithLimit(review.bundleUrl, MAX_BUNDLE_BYTES, 15_000);
   if (!bundleCode.trim()) {
@@ -696,6 +703,10 @@ export async function installReviewedExtension(
     throw new Error(
       `Falha de integridade SHA-256: esperado ${review.manifest.sha256.slice(0, 12)}…, obtido ${actualSha256.slice(0, 12)}…. Instalação cancelada.`
     );
+  }
+
+  if (canCommit && !canCommit()) {
+    throw new Error('Instalação cancelada: a fonte instalada mudou durante o download.');
   }
 
   await ensureExtensionsDir();
@@ -941,6 +952,93 @@ export async function checkForExtensionUpdate(): Promise<{
   return { hasUpdate, review };
 }
 
+export type ExtensionAppUpdateSyncResult = 'updated' | 'needs_review' | 'unchanged';
+
+function declaresNewHosts(next: ExtensionManifest, current: ExtensionManifest): boolean {
+  const addsHost = (after: string[] = [], before: string[] = []) =>
+    after.some((host) => !before.includes(host));
+  return (
+    addsHost(next.allowedHosts, current.allowedHosts) ||
+    addsHost(next.importAuthHosts, current.importAuthHosts)
+  );
+}
+
+function isDefaultProviderManifest(manifestUrl: string): boolean {
+  const defaultUrl = getDefaultProviderManifestUrl();
+  if (!defaultUrl) return false;
+  try {
+    return normalizeGitHubManifestUrl(defaultUrl) === manifestUrl;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Atualiza a fonte instalada na primeira abertura após cada atualização do app, sem ação do usuário.
+ * A fonte atual só é trocada depois que a nova foi baixada e validada. Falhas de rede não marcam a
+ * versão como sincronizada, permitindo retentativa na próxima abertura. Fonte que não seja a padrão
+ * do build e peça domínios novos não é instalada: esses domínios exigem revisão do usuário.
+ */
+export async function syncExtensionAfterAppUpdate(
+  appVersion: string
+): Promise<ExtensionAppUpdateSyncResult> {
+  if (appUpdateSyncPromise) {
+    return appUpdateSyncPromise;
+  }
+
+  const run = (async (): Promise<ExtensionAppUpdateSyncResult> => {
+    try {
+      const current = currentState.installed;
+      // Fonte pausada é atualizada na primeira abertura depois de reativada
+      if (!appVersion || !current?.enabled || isCurrentlyOffline()) {
+        return 'unchanged';
+      }
+      if ((await getAppSetting(EXTENSION_SYNCED_APP_VERSION_KEY)) === appVersion) {
+        return 'unchanged';
+      }
+
+      const { hasUpdate, review } = await checkForExtensionUpdate();
+      const isSameInstall = () =>
+        Boolean(currentState.installed?.enabled) &&
+        currentState.installed?.manifestUrl === current.manifestUrl &&
+        currentState.installed?.manifest.sha256 === current.manifest.sha256;
+      if (!isSameInstall()) {
+        return 'unchanged';
+      }
+
+      let result: ExtensionAppUpdateSyncResult = 'unchanged';
+      if (
+        hasUpdate &&
+        review.manifest.id === current.manifest.id &&
+        compareSemver(review.manifest.version, current.manifest.version) >= 0
+      ) {
+        if (
+          declaresNewHosts(review.manifest, current.manifest) &&
+          !isDefaultProviderManifest(current.manifestUrl)
+        ) {
+          result = 'needs_review';
+        } else {
+          await installReviewedExtension(review, isSameInstall);
+          result = 'updated';
+        }
+      }
+      await setAppSetting(EXTENSION_SYNCED_APP_VERSION_KEY, appVersion);
+      return result;
+    } catch {
+      return 'unchanged';
+    }
+  })();
+
+  appUpdateSyncPromise = run;
+  try {
+    return await run;
+  } finally {
+    if (appUpdateSyncPromise === run) {
+      appUpdateSyncPromise = null;
+    }
+  }
+}
+
 export async function uninstallExtension(): Promise<void> {
   defaultProviderBootstrapEpoch += 1;
   defaultProviderBootstrapPromise = null;
@@ -1013,7 +1111,11 @@ export async function ensureDefaultExtensionInstalledIfNeeded(
         return false;
       }
 
-      await installReviewedExtension(review);
+      // Fonte que o usuário instalar durante o download prevalece sobre a padrão
+      await installReviewedExtension(
+        review,
+        () => startedEpoch === defaultProviderBootstrapEpoch && !currentState.installed
+      );
       return true;
     } catch {
       if (startedEpoch === defaultProviderBootstrapEpoch && !currentState.installed) {

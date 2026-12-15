@@ -151,6 +151,7 @@ import {
   hydrateExtensionBundleAndVerify,
   hydrateExtensionMetadataFast,
   subscribeExtensionManager,
+  syncExtensionAfterAppUpdate,
   validateExternalImportSource,
 } from './services/mediaExtensionManager';
 import {
@@ -1996,6 +1997,18 @@ export default function App() {
             return ensureDefaultExtensionInstalledIfNeeded(rawDefaultProviderSeeded);
           }
           return false;
+        })
+        .then(async () => {
+          // Após atualizar o app, a fonte instalada é atualizada junto, sem ação do usuário
+          const { versionName, versionCode } = await getInstalledAppVersion();
+          if (!isMounted) return;
+          const result = await syncExtensionAfterAppUpdate(`${versionName}+${versionCode}`);
+          if (isMounted && result === 'needs_review') {
+            showToast(
+              'Sua fonte tem uma atualização que precisa da sua revisão em Fonte de músicas',
+              'info'
+            );
+          }
         })
         .catch(() => {});
 
