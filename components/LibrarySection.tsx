@@ -116,6 +116,7 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
     translateY: importSheetTranslateY,
     backdropOpacity: importSheetBackdropOpacity,
     onModalShow: onImportSheetShow,
+    onSheetLayout: onImportSheetLayout,
     dismissSheet: dismissImportSheet,
     panResponder: importSheetPanResponder,
   } = useBottomSheetController({
@@ -492,6 +493,7 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
             accessibilityLabel="Fechar opções de importação"
           />
           <Animated.View
+            onLayout={onImportSheetLayout}
             style={[
               styles.importSheetContainer,
               { transform: [{ translateY: importSheetTranslateY }] },

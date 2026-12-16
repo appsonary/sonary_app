@@ -98,7 +98,12 @@ import {
   DRAWER_SHELL_TRANSLATE_RATIO,
   SideDrawerMenu,
 } from './components/SideDrawerMenu';
-import { getEaseOutCubic, getPlayerMorphEasing, PLAYER_OPEN_MS, theme } from './theme';
+import { getEaseOutCubic, theme } from './theme';
+import {
+  PLAYER_GESTURE_STIFFNESS,
+  PLAYER_OPEN_STIFFNESS,
+  settle,
+} from './components/springMotion';
 import {
   AlertCircle,
   Download,
@@ -2355,11 +2360,10 @@ export default function App() {
       }
       if (isPersistentPlayerEnv && !fromDrag && typeof requestAnimationFrame === 'function') {
         isNowPlayingVisibleRef.current = true;
-        const anim = Animated.timing(modalTranslateY, {
+        const anim = settle(modalTranslateY, {
           toValue: 0,
-          duration: PLAYER_OPEN_MS,
-          easing: getPlayerMorphEasing(Easing),
-          useNativeDriver: true,
+          from: collapseDistance,
+          stiffness: PLAYER_OPEN_STIFFNESS,
         });
         activeMorphAnimRef.current = anim;
         anim.start(({ finished }) => {
@@ -2421,12 +2425,13 @@ export default function App() {
     ]
   );
 
-  const handleMiniDragCancel = useCallback(() => {
+  const handleMiniDragCancel = useCallback((dy = 0, vy = 0) => {
     activeMorphAnimRef.current?.stop();
-    const anim = Animated.spring(modalTranslateY, {
+    const anim = settle(modalTranslateY, {
       toValue: collapseDistance,
-      bounciness: 4,
-      useNativeDriver: true,
+      from: Math.max(0, Math.min(collapseDistance, collapseDistance + dy)),
+      velocity: vy * 1000,
+      stiffness: PLAYER_GESTURE_STIFFNESS,
     });
     activeMorphAnimRef.current = anim;
     anim.start(({ finished }) => {
@@ -2446,11 +2451,12 @@ export default function App() {
         const currentY = Math.max(0, Math.min(collapseDistance, collapseDistance + dy));
         modalTranslateY.setValue(currentY);
         activeMorphAnimRef.current?.stop();
-        const anim = Animated.timing(modalTranslateY, {
+        const anim = settle(modalTranslateY, {
           toValue: 0,
-          duration: 240,
-          easing: getEaseOutCubic(Easing),
-          useNativeDriver: true,
+          from: currentY,
+          velocity: vy * 1000,
+          stiffness: PLAYER_GESTURE_STIFFNESS,
+          rest: 1,
         });
         activeMorphAnimRef.current = anim;
         anim.start(({ finished }) => {
@@ -2462,7 +2468,7 @@ export default function App() {
           }
         });
       } else {
-        handleMiniDragCancel();
+        handleMiniDragCancel(dy, vy);
       }
     },
     [collapseDistance, handleMiniDragCancel, modalTranslateY, openNowPlayingPlayer]
@@ -5222,7 +5228,7 @@ export default function App() {
                     </View>
                   )}
 
-                  {/* Aba Apoiar (Contribuição Voluntária via Pix) */}
+                  {/* Aba Apoiar (apoio mensal pelo site) */}
                   {activeTab === 'support' && (
                     <View style={styles.tabContent}>
                       <SupportSection onShowToast={setToastMessage} />

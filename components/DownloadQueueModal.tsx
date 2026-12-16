@@ -53,6 +53,7 @@ export const DownloadQueueModal: React.FC<DownloadQueueModalProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -202,6 +203,7 @@ export const DownloadQueueModal: React.FC<DownloadQueueModalProps> = ({
           onPress={() => dismissSheet()}
         >
           <Animated.View
+            onLayout={onSheetLayout}
             renderToHardwareTextureAndroid
             style={[styles.container, { transform: [{ translateY }] }]}
             onStartShouldSetResponder={() => true}

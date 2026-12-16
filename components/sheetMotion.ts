@@ -1,12 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { Animated, Easing, PanResponder, PanResponderInstance } from 'react-native';
-import { getEaseOutCubic } from '../theme';
+import {
+  Animated,
+  Dimensions,
+  LayoutChangeEvent,
+  PanResponder,
+  PanResponderInstance,
+} from 'react-native';
+import {
+  animateSheetIn,
+  animateSheetOut,
+  getSheetDragOffset,
+  getSheetGesture,
+  getSheetTravel,
+  settleSheetBack,
+  SheetGesture,
+} from './springMotion';
 
 export const SHEET_ENTER_MS = 220;
-export const SHEET_EXIT_MS = 160;
 const INITIAL_SHEET_OFFSET = 320;
 const DISMISS_SHEET_OFFSET = 560;
 const MODAL_SHOW_FALLBACK_MS = 180;
+/** Quadros de espera pela primeira medida da folha antes de usar a distância padrão. */
+const MAX_MEASURE_FRAMES = 4;
 
 /**
  * Agenda execução no próximo frame de UI quando `requestAnimationFrame` está disponível
@@ -22,10 +37,30 @@ export function scheduleNextFrame(callback: () => void): () => void {
   return () => {};
 }
 
+/**
+ * Espera alguns quadros pela altura da folha (o `onLayout` chega depois da montagem) para ela partir
+ * da borda da tela, e não de uma altura fixa.
+ */
+export function whenSheetMeasured(
+  heightRef: { current: number },
+  callback: () => void
+): () => void {
+  let cancel = () => {};
+  const attempt = (framesLeft: number) => {
+    if (heightRef.current > 0 || framesLeft <= 0) {
+      callback();
+      return;
+    }
+    cancel = scheduleNextFrame(() => attempt(framesLeft - 1));
+  };
+  attempt(MAX_MEASURE_FRAMES);
+  return () => cancel();
+}
+
 export interface UseModalEnterOptions {
   visible: boolean;
   onReset: () => void;
-  onAnimateIn: () => Animated.CompositeAnimation | void;
+  onAnimateIn: () => { stop: () => void } | void;
 }
 
 /**
@@ -42,7 +77,7 @@ export function useModalEnterAnimation({
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
 
-  const animRef = useRef<Animated.CompositeAnimation | null>(null);
+  const animRef = useRef<{ stop: () => void } | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelFrameRef = useRef<(() => void) | null>(null);
 
@@ -106,16 +141,16 @@ export function useModalEnterAnimation({
 export interface UseBottomSheetOptions {
   visible: boolean;
   onClose: () => void;
+  /** Distâncias usadas só enquanto a folha não foi medida por `onSheetLayout`. */
   initialOffset?: number;
   dismissOffset?: number;
-  enterDurationMs?: number;
-  exitDurationMs?: number;
 }
 
 export interface BottomSheetController {
   translateY: Animated.Value;
   backdropOpacity: Animated.Value;
   onModalShow: () => void;
+  onSheetLayout: (event: LayoutChangeEvent) => void;
   dismissSheet: (afterDismiss?: () => void) => void;
   panResponder: PanResponderInstance;
 }
@@ -129,13 +164,12 @@ export function useBottomSheetController({
   onClose,
   initialOffset = INITIAL_SHEET_OFFSET,
   dismissOffset = DISMISS_SHEET_OFFSET,
-  enterDurationMs = SHEET_ENTER_MS,
-  exitDurationMs = SHEET_EXIT_MS,
 }: UseBottomSheetOptions): BottomSheetController {
   const translateY = useRef(new Animated.Value(initialOffset)).current;
   const backdropOpacity = useRef(new Animated.Value(0)).current;
   const isDismissingRef = useRef(false);
   const exitAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const heightRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -152,50 +186,46 @@ export function useBottomSheetController({
     visible,
     onReset: () => {
       isDismissingRef.current = false;
-      translateY.setValue(initialOffset);
+      heightRef.current = 0;
+      // Fora da tela até a entrada começar: uma folha alta apareceria pela metade
+      translateY.setValue(Math.max(initialOffset, Dimensions.get('window').height));
       backdropOpacity.setValue(0);
     },
     onAnimateIn: () => {
-      const easeOut = getEaseOutCubic(Easing);
-      const anim = Animated.parallel([
-        Animated.timing(translateY, {
-          toValue: 0,
-          duration: enterDurationMs,
-          easing: easeOut,
-          useNativeDriver: true,
-        }),
-        Animated.timing(backdropOpacity, {
-          toValue: 1,
-          duration: enterDurationMs,
-          easing: easeOut,
-          useNativeDriver: true,
-        }),
-      ]);
-      anim.start();
-      return anim;
+      let anim: Animated.CompositeAnimation | null = null;
+      const cancelWait = whenSheetMeasured(heightRef, () => {
+        if (isDismissingRef.current) return;
+        anim = animateSheetIn(
+          translateY,
+          backdropOpacity,
+          getSheetTravel(heightRef.current, initialOffset)
+        );
+        anim.start();
+      });
+      return {
+        stop: () => {
+          cancelWait();
+          anim?.stop();
+        },
+      };
     },
   });
 
-  const dismissSheet = useCallback(
-    (afterDismiss?: () => void) => {
+  const onSheetLayout = useCallback((event: LayoutChangeEvent) => {
+    heightRef.current = event.nativeEvent.layout.height;
+  }, []);
+
+  const runDismiss = useCallback(
+    (afterDismiss?: () => void, gesture?: SheetGesture) => {
       if (isDismissingRef.current) return;
       isDismissingRef.current = true;
-      const easeOut = getEaseOutCubic(Easing);
       exitAnimRef.current?.stop();
-      const anim = Animated.parallel([
-        Animated.timing(translateY, {
-          toValue: dismissOffset,
-          duration: exitDurationMs,
-          easing: easeOut,
-          useNativeDriver: true,
-        }),
-        Animated.timing(backdropOpacity, {
-          toValue: 0,
-          duration: exitDurationMs,
-          easing: easeOut,
-          useNativeDriver: true,
-        }),
-      ]);
+      const anim = animateSheetOut(
+        translateY,
+        backdropOpacity,
+        getSheetTravel(heightRef.current, dismissOffset),
+        gesture
+      );
       exitAnimRef.current = anim;
       anim.start(({ finished }) => {
         if (finished) {
@@ -206,11 +236,16 @@ export function useBottomSheetController({
         }
       });
     },
-    [translateY, backdropOpacity, dismissOffset, exitDurationMs]
+    [translateY, backdropOpacity, dismissOffset]
   );
 
-  const dismissRef = useRef(dismissSheet);
-  dismissRef.current = dismissSheet;
+  const dismissSheet = useCallback(
+    (afterDismiss?: () => void) => runDismiss(afterDismiss),
+    [runDismiss]
+  );
+
+  const dismissRef = useRef(runDismiss);
+  dismissRef.current = runDismiss;
 
   const panResponder = useMemo(
     () =>
@@ -219,28 +254,20 @@ export function useBottomSheetController({
         onMoveShouldSetPanResponder: (_, gs) =>
           Math.abs(gs.dy) > 3 && Math.abs(gs.dy) > Math.abs(gs.dx),
         onPanResponderMove: (_, gs) => {
-          translateY.setValue(
-            gs.dy > 0 ? gs.dy : Math.max(-56, gs.dy * 0.15)
-          );
+          translateY.setValue(getSheetDragOffset(gs.dy));
         },
         onPanResponderRelease: (_, gs) => {
+          const gesture = getSheetGesture(gs);
           if (gs.dy > 70 || gs.vy > 0.5) {
-            dismissRef.current();
+            dismissRef.current(undefined, gesture);
           } else {
-            Animated.spring(translateY, {
-              toValue: 0,
-              damping: 20,
-              stiffness: 240,
-              useNativeDriver: true,
-            }).start();
+            settleSheetBack(translateY, gesture).start();
           }
         },
-        onPanResponderTerminate: () => {
-          Animated.spring(translateY, {
-            toValue: 0,
-            damping: 20,
-            stiffness: 240,
-            useNativeDriver: true,
+        onPanResponderTerminate: (_, gs) => {
+          settleSheetBack(translateY, {
+            from: getSheetDragOffset(gs?.dy ?? 0),
+            velocity: 0,
           }).start();
         },
       }),
@@ -251,6 +278,7 @@ export function useBottomSheetController({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   };

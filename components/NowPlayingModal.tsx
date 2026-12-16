@@ -97,15 +97,25 @@ import { MarqueeText, TrackMetaRow } from './MarqueeText';
 import { getDominantTrackColor, useGatedProgress } from './PersistentMiniPlayer';
 import { ToastBanner, ToastVariant } from './ToastBanner';
 import {
-  SHEET_ENTER_MS,
-  SHEET_EXIT_MS,
   scheduleNextFrame,
   useModalEnterAnimation,
+  whenSheetMeasured,
 } from './sheetMotion';
 import {
+  animateSheetIn,
+  animateSheetOut,
+  getSheetDragOffset,
+  getSheetGesture,
+  getSheetTravel,
+  PLAYER_CLOSE_STIFFNESS,
+  PLAYER_GESTURE_STIFFNESS,
+  PLAYER_OPEN_STIFFNESS,
+  settle,
+  settleSheetBack,
+  SheetGesture,
+} from './springMotion';
+import {
   getEaseOutCubic,
-  getPlayerMorphEasing,
-  PLAYER_CLOSE_MS,
   PLAYER_OPEN_MS,
   theme,
 } from '../theme';
@@ -121,6 +131,8 @@ import { usePlayerButtonStyle } from '../services/playerButtonStyle';
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ARTWORK_SIZE = Math.min(SCREEN_WIDTH - 64, 340);
 const ARTWORK_BOX_SIZE = Math.min(Math.round(SCREEN_WIDTH * 0.76), 300);
+/** Trecho final em que o corpo do player some e revela a folga entre a barra recolhida e o menu. */
+const MORPH_SURFACE_FADE_DISTANCE = 12;
 const QUEUE_ROW_HEIGHT = 60;
 const STICKY_HEADER_BAR_HEIGHT = 64;
 const STICKY_THUMB_SIZE = 48;
@@ -1150,10 +1162,13 @@ export default function NowPlayingModal({
   const [selectedPickerArtist, setSelectedPickerArtist] = useState<TrackArtistCredit | null>(null);
   const [showContextMenu, setShowContextMenu] = useState(false);
   const sheetTranslateY = useRef(new Animated.Value(360)).current;
+  const menuSheetHeightRef = useRef(0);
   const sheetBackdropOpacity = useRef(new Animated.Value(0)).current;
   const queueSheetTranslateY = useRef(new Animated.Value(400)).current;
+  const queueSheetHeightRef = useRef(0);
   const queueBackdropOpacity = useRef(new Animated.Value(0)).current;
   const artistPickerTranslateY = useRef(new Animated.Value(360)).current;
+  const artistPickerHeightRef = useRef(0);
   const artistPickerBackdropOpacity = useRef(new Animated.Value(0)).current;
   const isDismissingArtistPickerRef = useRef(false);
   const lyricsOverlayAnim = useRef(new Animated.Value(0)).current;
@@ -1636,7 +1651,6 @@ export default function NowPlayingModal({
   }, []);
 
   const sheetEaseOut = useMemo(() => getEaseOutCubic(Easing), []);
-  const playerMorphEasing = useMemo(() => getPlayerMorphEasing(Easing), []);
 
   const openQueueSheet = () => {
     setActivePlayerTab('upnext');
@@ -1644,7 +1658,7 @@ export default function NowPlayingModal({
     isDismissingQueueRef.current = false;
     queueScrollOffsetRef.current = 0;
     resetQueueDrag();
-    queueSheetTranslateY.setValue(400);
+    queueSheetTranslateY.setValue(SCREEN_HEIGHT);
     queueBackdropOpacity.setValue(0);
     setIsQueueSheetVisible(true);
     onOpenQueue?.();
@@ -1652,24 +1666,15 @@ export default function NowPlayingModal({
 
   useEffect(() => {
     if (!isQueueSheetVisible) return;
-    queueSheetTranslateY.setValue(400);
+    queueSheetTranslateY.setValue(SCREEN_HEIGHT);
     queueBackdropOpacity.setValue(0);
     let anim: Animated.CompositeAnimation | null = null;
-    const cancel = scheduleNextFrame(() => {
-      anim = Animated.parallel([
-        Animated.timing(queueSheetTranslateY, {
-          toValue: 0,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-        Animated.timing(queueBackdropOpacity, {
-          toValue: 1,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-      ]);
+    const cancel = whenSheetMeasured(queueSheetHeightRef, () => {
+      anim = animateSheetIn(
+        queueSheetTranslateY,
+        queueBackdropOpacity,
+        getSheetTravel(queueSheetHeightRef.current, 400)
+      );
       anim.start();
     });
     return () => {
@@ -1678,24 +1683,16 @@ export default function NowPlayingModal({
     };
   }, [isQueueSheetVisible, queueSheetTranslateY, queueBackdropOpacity]);
 
-  const dismissQueueSheet = () => {
+  const dismissQueueSheet = (gesture?: SheetGesture) => {
     if (isDismissingQueueRef.current) return;
     isDismissingQueueRef.current = true;
     resetQueueDrag();
-    Animated.parallel([
-      Animated.timing(queueSheetTranslateY, {
-        toValue: 600,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-      Animated.timing(queueBackdropOpacity, {
-        toValue: 0,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-    ]).start(({ finished }) => {
+    animateSheetOut(
+      queueSheetTranslateY,
+      queueBackdropOpacity,
+      getSheetTravel(queueSheetHeightRef.current, 600),
+      gesture
+    ).start(({ finished }) => {
       isDismissingQueueRef.current = false;
       if (finished) {
         setIsQueueSheetVisible(false);
@@ -1708,31 +1705,22 @@ export default function NowPlayingModal({
 
   const openMenuSheet = () => {
     isDismissingMenuRef.current = false;
-    sheetTranslateY.setValue(360);
+    sheetTranslateY.setValue(SCREEN_HEIGHT);
     sheetBackdropOpacity.setValue(0);
     setShowContextMenu(true);
   };
 
   useEffect(() => {
     if (!showContextMenu) return;
-    sheetTranslateY.setValue(360);
+    sheetTranslateY.setValue(SCREEN_HEIGHT);
     sheetBackdropOpacity.setValue(0);
     let anim: Animated.CompositeAnimation | null = null;
-    const cancel = scheduleNextFrame(() => {
-      anim = Animated.parallel([
-        Animated.timing(sheetTranslateY, {
-          toValue: 0,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-        Animated.timing(sheetBackdropOpacity, {
-          toValue: 1,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-      ]);
+    const cancel = whenSheetMeasured(menuSheetHeightRef, () => {
+      anim = animateSheetIn(
+        sheetTranslateY,
+        sheetBackdropOpacity,
+        getSheetTravel(menuSheetHeightRef.current, 360)
+      );
       anim.start();
     });
     return () => {
@@ -1741,23 +1729,15 @@ export default function NowPlayingModal({
     };
   }, [showContextMenu, sheetTranslateY, sheetBackdropOpacity]);
 
-  const dismissMenuSheet = (afterDismiss?: () => void) => {
+  const dismissMenuSheet = (afterDismiss?: () => void, gesture?: SheetGesture) => {
     if (isDismissingMenuRef.current) return;
     isDismissingMenuRef.current = true;
-    Animated.parallel([
-      Animated.timing(sheetTranslateY, {
-        toValue: 600,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-      Animated.timing(sheetBackdropOpacity, {
-        toValue: 0,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-    ]).start(({ finished }) => {
+    animateSheetOut(
+      sheetTranslateY,
+      sheetBackdropOpacity,
+      getSheetTravel(menuSheetHeightRef.current, 600),
+      gesture
+    ).start(({ finished }) => {
       isDismissingMenuRef.current = false;
       if (finished) {
         setShowContextMenu(false);
@@ -1769,62 +1749,50 @@ export default function NowPlayingModal({
     });
   };
 
-  const createSheetPanResponder = (translateY: Animated.Value, onDismiss: () => void) =>
+  const createSheetPanResponder = (
+    translateY: Animated.Value,
+    onDismiss: (gesture: SheetGesture) => void
+  ) =>
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, gestureState) => gestureState.dy > 2,
       onPanResponderMove: (_, gestureState) => {
-        translateY.setValue(
-          gestureState.dy > 0 ? gestureState.dy : Math.max(-56, gestureState.dy * 0.15)
-        );
+        translateY.setValue(getSheetDragOffset(gestureState.dy));
       },
       onPanResponderRelease: (_, gestureState) => {
+        const gesture = getSheetGesture(gestureState);
         if (gestureState.dy > 70 || gestureState.vy > 0.5) {
-          onDismiss();
+          onDismiss(gesture);
         } else {
-          Animated.spring(translateY, {
-            toValue: 0,
-            bounciness: 4,
-            useNativeDriver: true,
-          }).start();
+          settleSheetBack(translateY, gesture).start();
         }
       },
-      onPanResponderTerminate: () => {
-        Animated.spring(translateY, {
-          toValue: 0,
-          bounciness: 4,
-          useNativeDriver: true,
+      onPanResponderTerminate: (_, gestureState) => {
+        settleSheetBack(translateY, {
+          from: getSheetDragOffset(gestureState?.dy ?? 0),
+          velocity: 0,
         }).start();
       },
     });
 
   const openArtistPickerSheet = () => {
     isDismissingArtistPickerRef.current = false;
-    artistPickerTranslateY.setValue(360);
+    artistPickerTranslateY.setValue(SCREEN_HEIGHT);
     artistPickerBackdropOpacity.setValue(0);
     setIsArtistPickerVisible(true);
   };
 
   useEffect(() => {
     if (!isArtistPickerVisible) return;
-    artistPickerTranslateY.setValue(360);
+    artistPickerTranslateY.setValue(SCREEN_HEIGHT);
     artistPickerBackdropOpacity.setValue(0);
     let anim: Animated.CompositeAnimation | null = null;
-    const cancel = scheduleNextFrame(() => {
-      anim = Animated.parallel([
-        Animated.timing(artistPickerTranslateY, {
-          toValue: 0,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-        Animated.timing(artistPickerBackdropOpacity, {
-          toValue: 1,
-          duration: SHEET_ENTER_MS,
-          easing: sheetEaseOut,
-          useNativeDriver: true,
-        }),
-      ]);
+    const cancel = whenSheetMeasured(artistPickerHeightRef, () => {
+      anim = animateSheetIn(
+        artistPickerTranslateY,
+        artistPickerBackdropOpacity,
+        getSheetTravel(artistPickerHeightRef.current, 360)
+      );
       anim.start();
     });
     return () => {
@@ -1833,23 +1801,15 @@ export default function NowPlayingModal({
     };
   }, [isArtistPickerVisible, artistPickerTranslateY, artistPickerBackdropOpacity]);
 
-  const dismissArtistPickerSheet = () => {
+  const dismissArtistPickerSheet = (gesture?: SheetGesture) => {
     if (isDismissingArtistPickerRef.current) return;
     isDismissingArtistPickerRef.current = true;
-    Animated.parallel([
-      Animated.timing(artistPickerTranslateY, {
-        toValue: 600,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-      Animated.timing(artistPickerBackdropOpacity, {
-        toValue: 0,
-        duration: SHEET_EXIT_MS,
-        easing: sheetEaseOut,
-        useNativeDriver: true,
-      }),
-    ]).start(({ finished }) => {
+    animateSheetOut(
+      artistPickerTranslateY,
+      artistPickerBackdropOpacity,
+      getSheetTravel(artistPickerHeightRef.current, 600),
+      gesture
+    ).start(({ finished }) => {
       isDismissingArtistPickerRef.current = false;
       if (finished) {
         setIsArtistPickerVisible(false);
@@ -1859,7 +1819,7 @@ export default function NowPlayingModal({
   };
 
   const sheetPanResponder = useMemo(
-    () => createSheetPanResponder(sheetTranslateY, dismissMenuSheet),
+    () => createSheetPanResponder(sheetTranslateY, (gesture) => dismissMenuSheet(undefined, gesture)),
     []
   );
   const queueSheetPanResponder = useMemo(
@@ -2001,11 +1961,10 @@ export default function NowPlayingModal({
 
   const animateToExpanded = useCallback(() => {
     const token = stopModalAnim();
-    const anim = Animated.timing(modalTranslateY, {
+    const anim = settle(modalTranslateY, {
       toValue: 0,
-      duration: PLAYER_OPEN_MS,
-      easing: playerMorphEasing,
-      useNativeDriver: true,
+      from: effectiveCollapseDistance,
+      stiffness: PLAYER_OPEN_STIFFNESS,
     });
     trackModalAnim(anim);
     anim.start((result) => {
@@ -2018,9 +1977,9 @@ export default function NowPlayingModal({
     });
     return anim;
   }, [
+    effectiveCollapseDistance,
     modalTranslateY,
     morphAnimRef,
-    playerMorphEasing,
     stopModalAnim,
     trackModalAnim,
   ]);
@@ -2680,14 +2639,27 @@ export default function NowPlayingModal({
         outputRange: [1, 0],
         extrapolate: 'clamp',
       }),
+      // Sempre há uma camada opaca atrás da barra: o corpo só some sob a superfície já opaca, e ela só
+      // some nos últimos pontos, com o fundo da barra já opaco. Senão a lista aparece através do player
       sheetBodyOpacity: modalTranslateY.interpolate({
-        inputRange: [0, D * 0.92, D],
+        inputRange: [0, D * 0.8, D * 0.9],
         outputRange: [1, 1, 0],
         extrapolate: 'clamp',
       }),
       morphSurfaceOpacity: modalTranslateY.interpolate({
-        inputRange: [D * 0.15, D * 0.75, D * 0.92, D],
+        inputRange: [D * 0.15, D * 0.75, D - MORPH_SURFACE_FADE_DISTANCE, D],
         outputRange: [0, 1, 1, 0],
+        extrapolate: 'clamp',
+      }),
+      miniBarSurfaceOpacity: modalTranslateY.interpolate({
+        inputRange: [D * 0.8, D * 0.9],
+        outputRange: [0, 1],
+        extrapolate: 'clamp',
+      }),
+      // O contorno só aparece quando a barra se separa do corpo
+      miniBarOutlineOpacity: modalTranslateY.interpolate({
+        inputRange: [D - MORPH_SURFACE_FADE_DISTANCE, D],
+        outputRange: [0, 1],
         extrapolate: 'clamp',
       }),
       miniBarOpacity: modalTranslateY.interpolate({
@@ -2780,16 +2752,17 @@ export default function NowPlayingModal({
     [modalTranslateY, stopModalAnim]
   );
 
-  const resetDragTranslate = React.useCallback(() => {
+  const resetDragTranslate = React.useCallback((gesture?: SheetGesture) => {
     isClosingRef.current = false;
     const token = stopModalAnim();
     dismissDeltaTx.setValue(0);
     dismissDeltaTy.setValue(0);
     dismissDeltaScale.setValue(0);
-    const anim = Animated.spring(modalTranslateY, {
+    const anim = settle(modalTranslateY, {
       toValue: 0,
-      bounciness: 4,
-      useNativeDriver: true,
+      from: gesture?.from ?? 0,
+      velocity: gesture?.velocity,
+      stiffness: PLAYER_GESTURE_STIFFNESS,
     });
     trackModalAnim(anim);
     anim.start(() => {
@@ -2799,55 +2772,51 @@ export default function NowPlayingModal({
     });
   }, [modalTranslateY, morphAnimRef, stopModalAnim, trackModalAnim]);
 
-  const closeWithSlide = React.useCallback((fromDrag?: boolean | unknown) => {
+  // O 1º argumento é ignorado: este callback também é passado direto a `onPress`
+  const closeWithSlide = React.useCallback((_event?: unknown, gesture?: SheetGesture) => {
     if (isClosingRef.current) return;
     isClosingRef.current = true;
-    const isFromDrag = fromDrag === true;
-    const closeDuration = isFromDrag ? 260 : PLAYER_CLOSE_MS;
-    const closeEasing = isFromDrag ? sheetEaseOut : playerMorphEasing;
+    const stiffness = gesture ? PLAYER_GESTURE_STIFFNESS : PLAYER_CLOSE_STIFFNESS;
     const token = stopModalAnim();
     const startEpoch = morphEpochRef.current;
     const targetY = morphTranslateY ? effectiveCollapseDistance : SCREEN_HEIGHT;
     const hasScrollOffset = scrollYRef.current > 2;
+    const from = gesture?.from ?? 0;
+    const velocity = gesture?.velocity ?? 0;
+    // Os desvios da capa percorrem a própria distância na mesma proporção do player
+    const settleDelta = (value: Animated.Value, delta: number, rest: number) =>
+      settle(value, {
+        toValue: 0,
+        from: delta,
+        velocity: -delta * (velocity / Math.max(1, targetY - from)),
+        stiffness,
+        rest,
+      });
+    const deltaAnims: Animated.CompositeAnimation[] = [];
     if (hasScrollOffset) {
       const pose = scrollCollapseInterpolations.evaluateCoverPoseAtScroll(scrollYRef.current);
       dismissDeltaTx.setValue(pose.tx);
       dismissDeltaTy.setValue(pose.ty);
-      dismissDeltaScale.setValue(pose.scale - expandedArtworkScale);
+      const deltaScale = pose.scale - expandedArtworkScale;
+      dismissDeltaScale.setValue(deltaScale);
+      deltaAnims.push(
+        settleDelta(dismissDeltaTx, pose.tx, 0.5),
+        settleDelta(dismissDeltaTy, pose.ty, 0.5),
+        settleDelta(dismissDeltaScale, deltaScale, 0.002)
+      );
     } else {
       dismissDeltaTx.setValue(0);
       dismissDeltaTy.setValue(0);
       dismissDeltaScale.setValue(0);
     }
-    const baseTiming = Animated.timing(modalTranslateY, {
+    const baseAnim = settle(modalTranslateY, {
       toValue: targetY,
-      duration: closeDuration,
-      easing: closeEasing,
-      useNativeDriver: true,
+      from,
+      velocity,
+      stiffness,
+      rest: 1,
     });
-    const anim = hasScrollOffset
-      ? Animated.parallel([
-          baseTiming,
-          Animated.timing(dismissDeltaTx, {
-            toValue: 0,
-            duration: closeDuration,
-            easing: closeEasing,
-            useNativeDriver: true,
-          }),
-          Animated.timing(dismissDeltaTy, {
-            toValue: 0,
-            duration: closeDuration,
-            easing: closeEasing,
-            useNativeDriver: true,
-          }),
-          Animated.timing(dismissDeltaScale, {
-            toValue: 0,
-            duration: closeDuration,
-            easing: closeEasing,
-            useNativeDriver: true,
-          }),
-        ])
-      : baseTiming;
+    const anim = hasScrollOffset ? Animated.parallel([baseAnim, ...deltaAnims]) : baseAnim;
     trackModalAnim(anim);
     anim.start((result) => {
       if (
@@ -2877,9 +2846,7 @@ export default function NowPlayingModal({
     morphAnimRef,
     morphTranslateY,
     onClose,
-    playerMorphEasing,
     scrollCollapseInterpolations,
-    sheetEaseOut,
     stopModalAnim,
     trackModalAnim,
   ]);
@@ -2960,9 +2927,12 @@ export default function NowPlayingModal({
   const finishDragTranslate = React.useCallback(
     (dy: number, vyPerMs: number) => {
       if (dy > 64 || vyPerMs > 0.3 || (dy > 24 && vyPerMs > 0.15)) {
-        closeWithSlide(true);
+        closeWithSlide(undefined, { from: Math.max(0, dy), velocity: vyPerMs * 1000 });
       } else {
-        resetDragTranslate();
+        resetDragTranslate({
+          from: dy > 0 ? dy : dy * 0.15,
+          velocity: dy > 0 ? vyPerMs * 1000 : 0,
+        });
       }
     },
     [closeWithSlide, resetDragTranslate]
@@ -3868,6 +3838,7 @@ export default function NowPlayingModal({
                 </Animated.View>
                 <Animated.View
                   pointerEvents="none"
+                  testID="player-morph-surface"
                   style={[
                     StyleSheet.absoluteFillObject,
                     {
@@ -5015,6 +4986,31 @@ export default function NowPlayingModal({
                 </Animated.View>
               </Animated.View>
 
+              {/* Fora da barra: dentro dela herdaria a opacidade dos textos e deixaria a lista aparecer */}
+              <Animated.View
+                pointerEvents="none"
+                accessible={false}
+                testID="player-morph-mini-bar-surface"
+                style={[
+                  styles.compactMiniBar,
+                  {
+                    backgroundColor: dominantBgColor,
+                    opacity: morphInterpolations.miniBarSurfaceOpacity,
+                  },
+                ]}
+              >
+                <Animated.View
+                  style={[
+                    StyleSheet.absoluteFillObject,
+                    {
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: 'rgba(255, 255, 255, 0.08)',
+                      opacity: morphInterpolations.miniBarOutlineOpacity,
+                    },
+                  ]}
+                />
+              </Animated.View>
               <Animated.View
                 pointerEvents="none"
                 accessible={false}
@@ -5026,19 +5022,6 @@ export default function NowPlayingModal({
                   },
                 ]}
               >
-                <Animated.View
-                  pointerEvents="none"
-                  style={[
-                    StyleSheet.absoluteFillObject,
-                    {
-                      backgroundColor: dominantBgColor,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: 'rgba(255, 255, 255, 0.08)',
-                      opacity: morphInterpolations.miniProgressOpacity,
-                    },
-                  ]}
-                />
                 <View style={styles.compactMiniContentRow}>
                   <View style={styles.compactMiniLeftCluster}>
                     <View style={styles.compactMiniThumbSpacer} />
@@ -5129,6 +5112,9 @@ export default function NowPlayingModal({
                     onPress={() => dismissMenuSheet()}
                   >
                     <Animated.View
+                      onLayout={(e) => {
+                        menuSheetHeightRef.current = e.nativeEvent.layout.height;
+                      }}
                       renderToHardwareTextureAndroid
                       style={[
                         styles.sheetContainer,
@@ -5348,9 +5334,12 @@ export default function NowPlayingModal({
                   <TouchableOpacity
                     style={styles.sheetBackdrop}
                     activeOpacity={1}
-                    onPress={dismissQueueSheet}
+                    onPress={() => dismissQueueSheet()}
                   >
                     <Animated.View
+                      onLayout={(e) => {
+                        queueSheetHeightRef.current = e.nativeEvent.layout.height;
+                      }}
                       style={[
                         styles.queueSheetContainer,
                         {
@@ -5588,7 +5577,7 @@ export default function NowPlayingModal({
 
                         <TouchableOpacity
                           style={styles.queueBottomAction}
-                          onPress={dismissQueueSheet}
+                          onPress={() => dismissQueueSheet()}
                           accessibilityRole="button"
                           accessibilityLabel="Fechar fila"
                         >
@@ -5659,11 +5648,14 @@ export default function NowPlayingModal({
                   <TouchableOpacity
                     style={styles.sheetBackdrop}
                     activeOpacity={1}
-                    onPress={dismissArtistPickerSheet}
+                    onPress={() => dismissArtistPickerSheet()}
                     accessibilityRole="button"
                     accessibilityLabel="Fechar seletor de artistas"
                   >
                     <Animated.View
+                      onLayout={(e) => {
+                        artistPickerHeightRef.current = e.nativeEvent.layout.height;
+                      }}
                       style={[
                         styles.sheetContainer,
                         { transform: [{ translateY: artistPickerTranslateY }] },
@@ -5688,7 +5680,7 @@ export default function NowPlayingModal({
                         </View>
                         <TouchableOpacity
                           style={styles.sheetCloseButton}
-                          onPress={dismissArtistPickerSheet}
+                          onPress={() => dismissArtistPickerSheet()}
                           accessibilityRole="button"
                           accessibilityLabel="Fechar seletor de artistas"
                         >

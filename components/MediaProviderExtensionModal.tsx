@@ -102,6 +102,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -421,6 +422,7 @@ export const MediaProviderExtensionModal: React.FC<MediaProviderExtensionModalPr
             </Animated.View>
 
             <Animated.View
+              onLayout={onSheetLayout}
               style={[styles.sheet, { transform: [{ translateY }] }]}
               testID="media-provider-extension-modal"
             >

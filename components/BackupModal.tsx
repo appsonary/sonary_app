@@ -87,6 +87,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -294,6 +295,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         </Animated.View>
 
         <Animated.View
+          onLayout={onSheetLayout}
           style={[styles.sheet, { transform: [{ translateY }] }]}
           testID="backup-modal-sheet"
         >

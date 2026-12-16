@@ -181,6 +181,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -425,6 +426,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           }}
         >
           <Animated.View
+            onLayout={onSheetLayout}
             renderToHardwareTextureAndroid
             style={[styles.container, { transform: [{ translateY }] }]}
             onStartShouldSetResponder={() => true}

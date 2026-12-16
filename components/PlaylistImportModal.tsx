@@ -90,6 +90,7 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -202,6 +203,7 @@ export const PlaylistImportModal: React.FC<PlaylistImportModalProps> = ({
         </Animated.View>
 
         <Animated.View
+          onLayout={onSheetLayout}
           style={[styles.sheet, { transform: [{ translateY }] }]}
           testID="playlist-import-modal-sheet"
         >

@@ -1325,6 +1325,22 @@ test('Player Morph: Continuous interpolations across p = 0, 0.35, 0.50, 0.65, 0.
     );
   }
 
+  // Ao recolher/expandir, a superfície (ou o fundo da barra) fica opaca: nada da lista aparece através do player
+  const morphSurface = mRoot.findByProps({ testID: 'player-morph-surface' });
+  const miniBarSurface = mRoot.findByProps({ testID: 'player-morph-mini-bar-surface' });
+  for (let p = 0.75; p <= 1.0001; p += 0.005) {
+    await setProgress(Math.min(p, 1));
+    const surfaceOp = getVal(flatten(morphSurface.props.style).opacity);
+    const barOp = getVal(flatten(miniBarSurface.props.style).opacity);
+    assert.ok(
+      Math.max(surfaceOp, barOp) > 0.9999,
+      `Em p=${p.toFixed(3)} a barra deve ter fundo opaco (superfície=${surfaceOp}, barra=${barOp})`
+    );
+    if (p < 0.98) {
+      assert.ok(surfaceOp > 0.9999, `Em p=${p.toFixed(3)} o corpo abaixo da barra deve seguir opaco`);
+    }
+  }
+
   // p = 0.35: expanded controls faded out completely, compact mini bar still hidden, artwork morphing
   await setProgress(0.35);
   assert.strictEqual(getVal(flatten(headerToolbar.props.style).opacity), 0);
@@ -1618,7 +1634,7 @@ test('Player Morph: Snap-back below threshold and 10x rapid-tap async interrupti
   assert.strictEqual(getOpacity(headerToolbar), 1);
   assert.strictEqual(getOpacity(miniBar), 0);
 
-  // 2. 10x rapid-tap async interruptibility with intercepted in-flight Animated.timing
+  // 2. 10x rapid-tap async interruptibility with intercepted in-flight Animated.spring
   let appTree;
   await actAsync(async () => {
     appTree = renderer.create(React.createElement(App));
@@ -1639,9 +1655,9 @@ test('Player Morph: Snap-back below threshold and 10x rapid-tap async interrupti
     starboyCard.props.onPress();
   });
 
-  const originalTiming = Animated.timing;
+  const originalSpring = Animated.spring;
   const pendingAnims = [];
-  Animated.timing = (val, config) => {
+  Animated.spring = (val, config) => {
     let active = true;
     let storedCb = null;
     return {
@@ -1709,7 +1725,7 @@ test('Player Morph: Snap-back below threshold and 10x rapid-tap async interrupti
     assert.strictEqual(getOpacity(finalToolbar), 1);
     assert.strictEqual(mockPlayer.state, State.Playing);
   } finally {
-    Animated.timing = originalTiming;
+    Animated.spring = originalSpring;
     await actAsync(async () => {
       appTree.unmount();
     });
@@ -1740,9 +1756,9 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     starboyCard.props.onPress();
   });
 
-  const originalTiming = Animated.timing;
-  const recordedTimings = [];
-  Animated.timing = (val, config) => {
+  const originalSpring = Animated.spring;
+  const recordedSprings = [];
+  Animated.spring = (val, config) => {
     let active = true;
     let storedCb = null;
     const entry = {
@@ -1769,7 +1785,7 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     return {
       start: (cb) => {
         storedCb = cb;
-        recordedTimings.push(entry);
+        recordedSprings.push(entry);
       },
       stop: () => {
         if (!active) return;
@@ -1799,7 +1815,7 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     await actAsync(async () => {
       expandBtn.props.onPress({ stopPropagation: () => {} });
     });
-    const enterAnim1 = recordedTimings.filter((e) => e.config?.toValue === 0).slice(-1)[0];
+    const enterAnim1 = recordedSprings.filter((e) => e.config?.toValue === 0).slice(-1)[0];
     assert.ok(enterAnim1, 'Enter animation must be created');
 
     const dismissPan = root.findByProps({ testID: 'player-dismiss-pan' });
@@ -1868,7 +1884,7 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     await actAsync(async () => {
       closeBtn.props.onPress({ stopPropagation: () => {} });
     });
-    const closeAnim1 = recordedTimings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
+    const closeAnim1 = recordedSprings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
     assert.ok(closeAnim1, 'Close animation 1 must be created');
     closeAnim1.val.setValue(250);
 
@@ -1892,13 +1908,13 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
       expandBtn.props.onPress({ stopPropagation: () => {} });
     });
     await actAsync(async () => {
-      recordedTimings.filter((e) => e.config?.toValue === 0).slice(-1)[0].finish();
+      recordedSprings.filter((e) => e.config?.toValue === 0).slice(-1)[0].finish();
     });
 
     await actAsync(async () => {
       findButtonByIcon(root, 'ChevronDown').props.onPress({ stopPropagation: () => {} });
     });
-    const staleCloseAnim = recordedTimings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
+    const staleCloseAnim = recordedSprings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
 
     // Re-open (bumps morphEpoch, stops staleCloseAnim with deferred stop callback)
     await actAsync(async () => {
@@ -1906,17 +1922,17 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     });
     assert.strictEqual(staleCloseAnim.stopped, true, 'Re-open must stop in-flight close animation');
     await actAsync(async () => {
-      recordedTimings.filter((e) => e.config?.toValue === 0).slice(-1)[0].finish();
+      recordedSprings.filter((e) => e.config?.toValue === 0).slice(-1)[0].finish();
     });
 
     // Start closeAnim2
-    const closeCountBefore2 = recordedTimings.filter((e) => e.config?.toValue > 0).length;
+    const closeCountBefore2 = recordedSprings.filter((e) => e.config?.toValue > 0).length;
     await actAsync(async () => {
       findButtonByIcon(root, 'ChevronDown').props.onPress({ stopPropagation: () => {} });
     });
-    const closeCountAfter2 = recordedTimings.filter((e) => e.config?.toValue > 0).length;
+    const closeCountAfter2 = recordedSprings.filter((e) => e.config?.toValue > 0).length;
     assert.strictEqual(closeCountAfter2, closeCountBefore2 + 1, 'Second close animation must start');
-    const closeAnim2 = recordedTimings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
+    const closeAnim2 = recordedSprings.filter((e) => e.config?.toValue > 0).slice(-1)[0];
 
     // Fire stale deferred stop callback from staleCloseAnim while closeAnim2 is active
     await actAsync(async () => {
@@ -1927,7 +1943,7 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     await actAsync(async () => {
       findButtonByIcon(root, 'ChevronDown').props.onPress({ stopPropagation: () => {} });
     });
-    const closeCountAfter3 = recordedTimings.filter((e) => e.config?.toValue > 0).length;
+    const closeCountAfter3 = recordedSprings.filter((e) => e.config?.toValue > 0).length;
     assert.strictEqual(
       closeCountAfter3,
       closeCountAfter2,
@@ -1940,7 +1956,7 @@ test('Player Morph: BEGAN->FAILED tap during enter/close does not freeze, and st
     });
     assert.strictEqual(countModalContent(), 0, 'closeAnim2 must finish and close modal cleanly');
   } finally {
-    Animated.timing = originalTiming;
+    Animated.spring = originalSpring;
     await actAsync(async () => {
       appTree.unmount();
     });

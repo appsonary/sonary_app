@@ -200,6 +200,7 @@ export const TrackContextSheet: React.FC<TrackContextSheetProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -225,6 +226,7 @@ export const TrackContextSheet: React.FC<TrackContextSheetProps> = ({
           onPress={() => dismissSheet()}
         >
           <Animated.View
+            onLayout={onSheetLayout}
             renderToHardwareTextureAndroid
             style={[
               styles.sheetContainer,

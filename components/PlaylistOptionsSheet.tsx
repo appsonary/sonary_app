@@ -77,6 +77,7 @@ export const PlaylistOptionsSheet: React.FC<PlaylistOptionsSheetProps> = ({
     translateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
     panResponder,
   } = useBottomSheetController({
@@ -140,6 +141,7 @@ export const PlaylistOptionsSheet: React.FC<PlaylistOptionsSheetProps> = ({
           }}
         >
           <Animated.View
+            onLayout={onSheetLayout}
             renderToHardwareTextureAndroid
             style={[
               styles.container,

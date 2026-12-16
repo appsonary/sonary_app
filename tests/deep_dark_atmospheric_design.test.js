@@ -673,22 +673,26 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
   await getPlaylists(); // pre-warm playlists cache
   await getPlaylistById(pl.id); // pre-warm detail cache
 
-  const captureTimings = async (fn) => {
+  // Folhas usam mola; telas internas usam timing
+  const captureAnimations = async (fn) => {
     const events = [];
-    const origTiming = Animated.timing;
-    Animated.timing = (val, config) => {
-      events.push({
-        from: val?._value,
-        toValue: config?.toValue,
-        duration: config?.duration,
-        useNativeDriver: config?.useNativeDriver,
-      });
-      return origTiming(val, config);
-    };
+    const originals = { timing: Animated.timing, spring: Animated.spring };
+    for (const kind of ['timing', 'spring']) {
+      Animated[kind] = (val, config) => {
+        events.push({
+          kind,
+          from: val?._value,
+          toValue: config?.toValue,
+          duration: config?.duration,
+          useNativeDriver: config?.useNativeDriver,
+        });
+        return originals[kind](val, config);
+      };
+    }
     try {
       await fn();
     } finally {
-      Animated.timing = origTiming;
+      Object.assign(Animated, originals);
     }
     return events;
   };
@@ -707,7 +711,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
       })
     );
   });
-  const trackMenuEvents = await captureTimings(async () => {
+  const trackMenuEvents = await captureAnimations(async () => {
     const moreBtn = cardTree.root.findByProps({
       accessibilityLabel: 'Mais opções para Animated Track',
     });
@@ -725,7 +729,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
   );
 
   // 2. AddToPlaylistModal still animates slide-up (320 -> 0) + backdrop even with cached playlists
-  const addModalEvents = await captureTimings(async () => {
+  const addModalEvents = await captureAnimations(async () => {
     await actAsync(async () => {
       renderer.create(
         React.createElement(AddToPlaylistModal, {
@@ -747,7 +751,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
 
   // 3. PlaylistOptionsSheet animates slide-up (320 -> 0) + backdrop (0 -> 1)
   const cachedDetail = await getPlaylistById(pl.id);
-  const plOptionsEvents = await captureTimings(async () => {
+  const plOptionsEvents = await captureAnimations(async () => {
     await actAsync(async () => {
       renderer.create(
         React.createElement(PlaylistOptionsSheet, {
@@ -776,7 +780,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
   );
 
   // 4. ArtistProfileModal animates entrance via onShow even when hydrated from initialProfile cache
-  const artistEvents = await captureTimings(async () => {
+  const artistEvents = await captureAnimations(async () => {
     await actAsync(async () => {
       renderer.create(
         React.createElement(ArtistProfileModal, {
@@ -800,7 +804,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
   );
 
   // 5. PlaylistDetailModal animates both opacity (0 -> 1) and translateY (14 -> 0) from cache
-  const detailEvents = await captureTimings(async () => {
+  const detailEvents = await captureAnimations(async () => {
     await actAsync(async () => {
       renderer.create(
         React.createElement(PlaylistDetailModal, {
@@ -838,7 +842,7 @@ test('All 3-dot Bottom Sheets & cached Modals animate entry smoothly via onShow 
       })
     );
   });
-  const npMenuEvents = await captureTimings(async () => {
+  const npMenuEvents = await captureAnimations(async () => {
     const moreBtn = findButtonByIcon(npTree.root, 'MoreVertical');
     assert.ok(moreBtn, 'NowPlayingModal 3-dots button must exist');
     await actAsync(async () => {

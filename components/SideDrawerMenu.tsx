@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Animated,
-  Easing,
   Image,
   PanResponder,
   Platform,
@@ -38,9 +37,14 @@ import type {
   RemoteReleaseInfo,
   UpdateDownloadState,
 } from '../services/updater';
-import { getEaseOutCubic } from '../theme';
 import { useDevMode } from '../services/devMode';
 import type { ToastVariant } from './ToastBanner';
+import {
+  DRAWER_CLOSE_STIFFNESS,
+  DRAWER_OPEN_STIFFNESS,
+  settle,
+  SheetGesture,
+} from './springMotion';
 
 const HEADER_LOGO = require('../assets/brand-logo-header.png');
 const ANDROID_STATUS_BAR_HEIGHT =
@@ -48,16 +52,21 @@ const ANDROID_STATUS_BAR_HEIGHT =
 
 export const DRAWER_WIDTH_RATIO = 0.78;
 export const DRAWER_SHELL_TRANSLATE_RATIO = DRAWER_WIDTH_RATIO;
-export const DRAWER_OPEN_MS = 260;
-export const DRAWER_CLOSE_MS = 200;
 const DISMISS_VELOCITY_THRESHOLD = 0.45;
 const DISMISS_DISTANCE_RATIO = 0.25;
 
-function getDrawerEasing(): ((t: number) => number) | undefined {
-  if (typeof Easing?.bezier === 'function') {
-    return Easing.bezier(0.22, 1, 0.36, 1);
-  }
-  return getEaseOutCubic(Easing);
+/** `gesture` em unidades de progresso (0 fechado, 1 aberto). */
+function settleDrawer(
+  progress: Animated.Value,
+  toValue: 0 | 1,
+  gesture: SheetGesture = { from: 1 - toValue, velocity: 0 }
+): Animated.CompositeAnimation {
+  return settle(progress, {
+    toValue,
+    ...gesture,
+    stiffness: toValue === 1 ? DRAWER_OPEN_STIFFNESS : DRAWER_CLOSE_STIFFNESS,
+    rest: toValue === 1 ? 0.002 : 0.02,
+  });
 }
 
 export interface SideDrawerMenuProps {
@@ -143,27 +152,22 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   onTransitionRef.current = onTransitionStateChange;
 
   const finishClose = useCallback((afterClose?: () => void) => {
-    isClosingRef.current = false;
-    setShouldRender(false);
+    // `visible` precisa cair antes de `shouldRender`: na ordem inversa, o efeito de abertura rodaria
+    // com o menu ainda visível e dispararia outra abertura e outro fechamento
     onTransitionRef.current?.(false);
     onCloseRef.current();
+    setShouldRender(false);
+    isClosingRef.current = false;
     afterClose?.();
   }, []);
 
   const dismissDrawer = useCallback(
-    (afterClose?: () => void) => {
+    (afterClose?: () => void, gesture?: SheetGesture) => {
       if (isClosingRef.current) return;
       isClosingRef.current = true;
       activeAnimRef.current?.stop();
 
-      const anim = Animated.parallel([
-        Animated.timing(progress, {
-          toValue: 0,
-          duration: DRAWER_CLOSE_MS,
-          easing: getDrawerEasing(),
-          useNativeDriver: true,
-        }),
-      ]);
+      const anim = settleDrawer(progress, 0, gesture);
       activeAnimRef.current = anim;
       anim.start(({ finished }) => {
         if (finished) {
@@ -185,27 +189,13 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
       setShouldRender(true);
       onTransitionRef.current?.(true);
       activeAnimRef.current?.stop();
-      const anim = Animated.parallel([
-        Animated.timing(progress, {
-          toValue: 1,
-          duration: DRAWER_OPEN_MS,
-          easing: getDrawerEasing(),
-          useNativeDriver: true,
-        }),
-      ]);
+      const anim = settleDrawer(progress, 1);
       activeAnimRef.current = anim;
       anim.start();
     } else if (shouldRender && !isClosingRef.current) {
       isClosingRef.current = true;
       activeAnimRef.current?.stop();
-      const anim = Animated.parallel([
-        Animated.timing(progress, {
-          toValue: 0,
-          duration: DRAWER_CLOSE_MS,
-          easing: getDrawerEasing(),
-          useNativeDriver: true,
-        }),
-      ]);
+      const anim = settleDrawer(progress, 0);
       activeAnimRef.current = anim;
       anim.start(({ finished }) => {
         if (finished) {
@@ -278,35 +268,25 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
         },
         onPanResponderRelease: (_, gs) => {
           const w = Math.max(1, drawerWidthRef.current);
+          const gesture = {
+            from: 1 - Math.min(w, Math.max(0, gs.dx)) / w,
+            velocity: (-gs.vx * 1000) / w,
+          };
           if (
             gs.dx > w * DISMISS_DISTANCE_RATIO ||
             gs.vx > DISMISS_VELOCITY_THRESHOLD
           ) {
-            dismissRef.current();
+            dismissRef.current(undefined, gesture);
           } else {
             activeAnimRef.current?.stop();
-            const anim = Animated.parallel([
-              Animated.timing(progress, {
-                toValue: 1,
-                duration: 180,
-                easing: getDrawerEasing(),
-                useNativeDriver: true,
-              }),
-            ]);
+            const anim = settleDrawer(progress, 1, gesture);
             activeAnimRef.current = anim;
             anim.start();
           }
         },
         onPanResponderTerminate: () => {
           activeAnimRef.current?.stop();
-          const anim = Animated.parallel([
-            Animated.timing(progress, {
-              toValue: 1,
-              duration: 180,
-              easing: getDrawerEasing(),
-              useNativeDriver: true,
-            }),
-          ]);
+          const anim = settleDrawer(progress, 1);
           activeAnimRef.current = anim;
           anim.start();
         },

@@ -69,6 +69,7 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
     translateY: sheetTranslateY,
     backdropOpacity,
     onModalShow,
+    onSheetLayout,
     dismissSheet,
   } = useBottomSheetController({
     visible,
@@ -245,6 +246,7 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
         ]}
       >
         <Animated.View
+          onLayout={onSheetLayout}
           style={[
             styles.sheetContainer,
             keyboardHeight > 0 && {
