@@ -11,7 +11,7 @@ O Sonary reproduz **músicas locais do aparelho** e **faixas offline baixadas** 
 | Comando | Para que serve? | O que faz? |
 | :--- | :--- | :--- |
 | **`npm run setup`** | **Configurar do zero** | Executa `npm install`, gera a pasta `android/` limpa (`expo prebuild --clean`) e aplica os patches nativos. |
-| **`npm run android`** | **Rodar no Android** | Aplica [`scripts/patch-android.js`](./scripts/patch-android.js), configura `adb reverse tcp:8081`, compila/instala o APK debug e mantém o Metro Bundler ativo. |
+| **`npm run android`** | **Rodar no Android** | Aplica [`scripts/patch-android.js`](./scripts/patch-android.js), configura `adb reverse` das portas 8081 (Metro) e 3000 (site local), compila/instala o APK debug e mantém o Metro Bundler ativo. |
 | **`npm test`** | **Suíte automatizada** | Executa os **356 testes** do core (UI, SQLite, player, auth/DAU, backup, rede, sandbox de extensões e plugins CNG) de forma 100% offline. |
 | **`npm run clean`** | **Limpeza profunda** | Encerra daemons do Gradle (`gradlew.bat --stop`, evitando travas `EPERM`/`EBUSY` no Windows) e remove `node_modules/`, `android/` e `.expo/`. |
 | **`npm run build:apk`** | **APK Release local** | Gera o APK standalone de produção assinado (requer keystore configurada via `npm run init:keystore`). |
@@ -181,12 +181,18 @@ Para ativar ou apontar para sua API local/produção, copie [`.env.example`](./.
 | Variável | Padrão | Descrição |
 | :--- | :--- | :--- |
 | `EXPO_PUBLIC_AUTH_ENABLED` | `false` | `true` ativa o gate de Login com Google, seção de Conta em Configurações e check-in diário (DAU); `false` desativa completamente. |
-| `EXPO_PUBLIC_API_URL` | `http://10.0.2.2:3000` (dev) / `https://appsonary.com` (prod) | URL base da API (`/api/v1/*`) quando `EXPO_PUBLIC_AUTH_ENABLED=true`. Aceita dev (ex.: `http://10.0.2.2:3000`) ou produção (`https://appsonary.com`). Em builds release (`__DEV__ === false`), URLs `http://` locais são bloqueadas por segurança. |
+| `EXPO_PUBLIC_API_URL` | `http://localhost:3000` (dev) / `https://appsonary.com` (prod) | URL base da API (`/api/v1/*`) quando `EXPO_PUBLIC_AUTH_ENABLED=true`. Aceita dev (ex.: `http://localhost:3000`) ou produção (`https://appsonary.com`). Em builds release (`__DEV__ === false`), URLs `http://` locais são bloqueadas por segurança. |
 
 Após criar ou alterar o `.env`, reinicie o Metro limpando o cache:
 ```bash
 npx expo start --dev-client -c
 ```
+
+**Site/API local no emulador:** com o `sonary_site` rodando na porta 3000, `http://localhost:3000` só chega ao PC com o túnel ADB. O `npm run android` já o cria; se usar só `npm start` ou reiniciar o emulador, rode:
+```bash
+adb reverse tcp:3000 tcp:3000
+```
+Não use `10.0.2.2`: o Google não aceita IP como origem autorizada e o login em `/apoiar` falha com 403.
 
 > Nos builds oficiais de produção via [`.github/workflows/release.yml`](./.github/workflows/release.yml), o CI injeta automaticamente `EXPO_PUBLIC_AUTH_ENABLED=true` e `EXPO_PUBLIC_API_URL=https://appsonary.com`.
 

@@ -134,6 +134,7 @@ test('AuthApi config: supports EXPO_PUBLIC_AUTH_ENABLED toggle and dev/prod URL 
   assert.strictEqual(isAuthEnabled(), true);
 
   setAuthApiBaseUrlForTest(null);
+  assert.strictEqual(DEV_EMULATOR_API_BASE_URL, 'http://localhost:3000');
   assert.strictEqual(getAuthApiBaseUrl(), DEV_EMULATOR_API_BASE_URL);
 
   // Permite escolher explicitamente prod ou dev via variável de ambiente
@@ -146,15 +147,17 @@ test('AuthApi config: supports EXPO_PUBLIC_AUTH_ENABLED toggle and dev/prod URL 
   setAuthApiBaseUrlForTest('http://evil.example.com');
   assert.strictEqual(getAuthApiBaseUrl(), DEV_EMULATOR_API_BASE_URL);
 
-  // Em produção (__DEV__ === false), URL local http://10.0.2.2:3000 é bloqueada e cai para appsonary.com
+  // Em produção (__DEV__ === false), URLs locais http:// são bloqueadas e caem para appsonary.com
   const prevDev = global.__DEV__;
   global.__DEV__ = false;
   try {
     setAuthApiBaseUrlForTest(null);
     assert.strictEqual(getAuthApiBaseUrl(), PROD_API_BASE_URL);
 
-    setAuthApiBaseUrlForTest('http://10.0.2.2:3000');
-    assert.strictEqual(getAuthApiBaseUrl(), PROD_API_BASE_URL);
+    for (const localUrl of ['http://localhost:3000', 'http://10.0.2.2:3000']) {
+      setAuthApiBaseUrlForTest(localUrl);
+      assert.strictEqual(getAuthApiBaseUrl(), PROD_API_BASE_URL);
+    }
   } finally {
     global.__DEV__ = prevDev;
     setAuthApiBaseUrlForTest(null);

@@ -4,7 +4,7 @@
  * Script Integrado de Execução no Android + Metro Bundler
  *
  * 1. Executa a blindagem nativa do Android (scripts/patch-android.js)
- * 2. Garante o redirecionamento de porta ADB para o Metro (8081)
+ * 2. Garante o redirecionamento de portas ADB para o Metro (8081) e o site/API local (3000)
  * 3. Compila, instala e inicia o app no Android via Expo CLI
  * 4. Mantém o Metro Bundler ativo para recarregamento em tempo real
  *
@@ -33,12 +33,13 @@ try {
   process.exit(1);
 }
 
-// 2. Garante o mapeamento reverso da porta 8081 no ADB
+// 2. Garante o mapeamento reverso das portas 8081 (Metro) e 3000 (site/API local) no ADB
 try {
   const devices = execSync('adb devices', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
   if (devices && devices.includes('\tdevice')) {
     execSync('adb reverse tcp:8081 tcp:8081', { stdio: ['pipe', 'pipe', 'ignore'] });
-    console.log('[SonaryPro] 🔌 Porta 8081 mapeada no emulador/dispositivo.');
+    execSync('adb reverse tcp:3000 tcp:3000', { stdio: ['pipe', 'pipe', 'ignore'] });
+    console.log('[SonaryPro] 🔌 Portas 8081 (Metro) e 3000 (site/API local) mapeadas no emulador/dispositivo.');
   } else {
     console.log('[SonaryPro] ℹ️ Nenhum emulador ou dispositivo conectado no momento.');
     console.log('[SonaryPro]    O Expo tentará abrir ou listar os emuladores disponíveis a seguir...\n');

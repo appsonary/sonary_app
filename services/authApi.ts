@@ -6,7 +6,8 @@
 import { isCurrentlyOffline } from './networkStatus';
 
 export const PROD_API_BASE_URL = 'https://appsonary.com';
-export const DEV_EMULATOR_API_BASE_URL = 'http://10.0.2.2:3000';
+// Requer `adb reverse tcp:3000 tcp:3000`. Não use 10.0.2.2: o login Google de /apoiar recusa IPs como origem.
+export const DEV_EMULATOR_API_BASE_URL = 'http://localhost:3000';
 export const GOOGLE_WEB_CLIENT_ID =
   '321364239729-ou0qi7ggjkdh5vj0342pq586s3trubb8.apps.googleusercontent.com';
 
