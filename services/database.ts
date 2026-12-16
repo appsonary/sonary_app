@@ -1555,7 +1555,6 @@ export interface SupportNotificationState {
   dateKey: string;
   dailyPlayCount: number;
   lastNotifiedDate: string | null;
-  snoozeUntilDate: string | null;
 }
 
 let supportStateMutex: Promise<void> = Promise.resolve();
@@ -1579,17 +1578,6 @@ export function getTodayLocalDateKey(date: Date = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
-/**
- * Retorna o dia 10 do próximo mês do calendário local como YYYY-MM-DD.
- */
-export function getNextMonthTenthDateKey(date: Date = new Date()): string {
-  const year = date.getFullYear();
-  const monthZeroBased = date.getMonth();
-  const nextYear = monthZeroBased === 11 ? year + 1 : year;
-  const nextMonth = monthZeroBased === 11 ? 1 : monthZeroBased + 2;
-  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-10`;
-}
-
 function normalizeSupportNotificationState(
   raw: Partial<SupportNotificationState> | null | undefined,
   todayKey: string
@@ -1603,12 +1591,11 @@ function normalizeSupportNotificationState(
     dateKey: todayKey,
     dailyPlayCount,
     lastNotifiedDate: typeof raw?.lastNotifiedDate === 'string' ? raw.lastNotifiedDate : null,
-    snoozeUntilDate: typeof raw?.snoozeUntilDate === 'string' ? raw.snoozeUntilDate : null,
   };
 }
 
 /**
- * Verifica se as travas diárias e mensais permitem disparar a notificação de apoio.
+ * Verifica se a contagem e a trava diárias permitem disparar a notificação de apoio.
  */
 export function canTriggerSupportNotification(
   state: SupportNotificationState,
@@ -1620,9 +1607,6 @@ export function canTriggerSupportNotification(
     return false;
   }
   if (state.lastNotifiedDate === todayKey) {
-    return false;
-  }
-  if (state.snoozeUntilDate && todayKey < state.snoozeUntilDate) {
     return false;
   }
   return true;
@@ -1702,24 +1686,6 @@ export async function markSupportNotificationSent(
 }
 
 /**
- * Bloqueia novas notificações de apoio até o dia 10 do próximo mês após cópia da chave Pix.
- */
-export async function snoozeSupportNotificationsUntilNextMonth(
-  date: Date = new Date()
-): Promise<SupportNotificationState> {
-  return withSupportStateLock(async () => {
-    const todayKey = getTodayLocalDateKey(date);
-    const current = normalizeSupportNotificationState(await readRawSupportState(), todayKey);
-    const updated: SupportNotificationState = {
-      ...current,
-      snoozeUntilDate: getNextMonthTenthDateKey(date),
-    };
-    await writeSupportState(updated);
-    return updated;
-  });
-}
-
-/**
  * Zera o contador diário e todas as travas de notificação de apoio (uso em testes/dev).
  */
 export async function resetSupportNotificationState(
@@ -1730,7 +1696,6 @@ export async function resetSupportNotificationState(
       dateKey: getTodayLocalDateKey(date),
       dailyPlayCount: 0,
       lastNotifiedDate: null,
-      snoozeUntilDate: null,
     };
     await writeSupportState(resetState);
     return resetState;

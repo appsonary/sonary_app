@@ -4,14 +4,11 @@ const assert = require('node:assert');
 const React = require('react');
 const renderer = require('react-test-renderer');
 const App = require('../App').default;
-const { SupportSection } = require('../components/SupportSection');
 const {
   initDatabase,
   getTodayLocalDateKey,
-  getNextMonthTenthDateKey,
   getSupportNotificationState,
   incrementDailySupportPlayCount,
-  snoozeSupportNotificationsUntilNextMonth,
   canTriggerSupportNotification,
 } = require('../services/database');
 const {
@@ -115,72 +112,6 @@ test('Day rollover: resets dailyPlayCount automatically on new local calendar da
   await incrementDailySupportPlayCount(day2);
   assert.strictEqual(await triggerSupportNotificationIfEligible(day2), true);
   assert.strictEqual(notificationsMock.__getState().scheduledNotifications.length, 2);
-});
-
-test('Pix copy snooze: locks until 10th of next month (day 05, day 15, Dec->Jan rollover)', async () => {
-  // Cópia no dia 05/12/2026 -> bloqueado até 10/01/2027
-  assert.strictEqual(getNextMonthTenthDateKey(new Date(2026, 11, 5)), '2027-01-10');
-  // Cópia no dia 15/12/2026 -> bloqueado até 10/01/2027
-  assert.strictEqual(getNextMonthTenthDateKey(new Date(2026, 11, 15)), '2027-01-10');
-  // Cópia no dia 31/01/2026 -> não sofre overflow de mês para março
-  assert.strictEqual(getNextMonthTenthDateKey(new Date(2026, 0, 31)), '2026-02-10');
-
-  const dec15 = new Date(2026, 11, 15, 10, 0, 0);
-  await snoozeSupportNotificationsUntilNextMonth(dec15);
-
-  const dec20 = new Date(2026, 11, 20, 12, 0, 0);
-  const jan09 = new Date(2027, 0, 9, 12, 0, 0);
-  const jan10 = new Date(2027, 0, 10, 12, 0, 0);
-
-  for (let i = 0; i < 16; i++) {
-    await incrementDailySupportPlayCount(dec20);
-  }
-  assert.strictEqual(await triggerSupportNotificationIfEligible(dec20), false);
-
-  for (let i = 0; i < 16; i++) {
-    await incrementDailySupportPlayCount(jan09);
-  }
-  assert.strictEqual(await triggerSupportNotificationIfEligible(jan09), false);
-
-  // No dia 10/01/2027 a trava expira e permite notificar novamente
-  for (let i = 0; i < 16; i++) {
-    await incrementDailySupportPlayCount(jan10);
-  }
-  assert.strictEqual(await triggerSupportNotificationIfEligible(jan10), true);
-});
-
-test('SupportSection UI: rendering Apoiar without copying does not snooze; clicking Copy Pix activates snooze', async () => {
-  let toast = null;
-  let tree;
-  await actAsync(async () => {
-    tree = renderer.create(
-      React.createElement(SupportSection, {
-        showPixSupport: true,
-        onShowToast: (msg) => {
-          toast = msg;
-        },
-      })
-    );
-  });
-
-  // Apenas abrir a aba Apoiar não grava snoozeUntilDate
-  const beforeCopy = await getSupportNotificationState();
-  assert.strictEqual(beforeCopy.snoozeUntilDate, null);
-
-  // Clicar no botão Copiar código Pix ativa a trava mensal até dia 10 do próximo mês
-  const copyBtn = findButtonByText(tree.root, 'Copiar código Pix');
-  assert.ok(copyBtn, 'Copiar código Pix button should exist');
-  await actAsync(async () => {
-    await copyBtn.props.onPress();
-  });
-
-  assert.strictEqual(toast, 'Código Pix copiado!');
-  const afterCopy = await getSupportNotificationState();
-  assert.strictEqual(afterCopy.snoozeUntilDate, getNextMonthTenthDateKey(new Date()));
-
-  await actAsync(async () => {
-    tree.unmount();
-  });
 });
 
 test('Android channel LOW silent config, denied permission skip, and alternating A/B copy', async () => {

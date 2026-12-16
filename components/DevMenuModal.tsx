@@ -50,7 +50,7 @@ import {
   summarizeStartTimeline,
 } from '../services/playbackTimeline';
 import { clearProxyRequestLog } from '../services/headCache';
-import { copyTextToClipboard } from '../services/pixMock';
+import { copyTextToClipboard } from '../services/clipboard';
 
 /** Quantidade de inícios exibidos no painel de timeline do Dev Menu. */
 const TIMELINE_PANEL_LIMIT = 5;
@@ -276,10 +276,6 @@ export const DevMenuModal: React.FC<DevMenuModalProps> = ({
               <Text style={styles.stateLine}>
                 Último disparo:{' '}
                 <Text style={styles.stateValue}>{notifState?.lastNotifiedDate ?? 'Nenhum'}</Text>
-              </Text>
-              <Text style={styles.stateLine}>
-                Trava Pix até:{' '}
-                <Text style={styles.stateValue}>{notifState?.snoozeUntilDate ?? 'Livre'}</Text>
               </Text>
               <Text style={styles.stateLine}>
                 Cópia de hoje:{' '}

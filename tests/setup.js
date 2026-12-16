@@ -158,6 +158,14 @@ Module._load = function (request, parent, isMain) {
   if (request === 'expo-notifications') {
     return require('./mocks/notificationsMock');
   }
+  if (request === 'expo-web-browser') {
+    return {
+      openBrowserAsync: (...args) =>
+        global.__webBrowserMock?.openBrowserAsync
+          ? global.__webBrowserMock.openBrowserAsync(...args)
+          : Promise.resolve({ type: 'opened' }),
+    };
+  }
   if (request === 'expo-document-picker') {
     return {
       getDocumentAsync: (...args) =>

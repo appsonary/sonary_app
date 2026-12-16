@@ -1,5 +1,6 @@
 import { AppState, Linking, Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
+import { getAuthState } from './auth';
 import {
   canTriggerSupportNotification,
   getSupportNotificationState,
@@ -123,6 +124,10 @@ export async function triggerSupportNotificationIfEligible(
   now: Date = new Date()
 ): Promise<boolean> {
   try {
+    // Quem já tem conta Pro não recebe convite para apoiar
+    if (getAuthState().user?.plan === 'pro') {
+      return false;
+    }
     const state = await getSupportNotificationState(now);
     if (!canTriggerSupportNotification(state, now)) {
       return false;

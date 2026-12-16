@@ -1,111 +1,64 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  Platform,
+  ActivityIndicator,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
-import Svg, { Path } from 'react-native-svg';
-import { Check, Copy, Globe } from 'lucide-react-native';
-import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { Check, Copy, ExternalLink, Globe } from 'lucide-react-native';
 import { theme } from '../theme';
+import { useAuthState } from '../services/auth';
+import { copyTextToClipboard } from '../services/clipboard';
+import { useIsOffline } from '../services/networkStatus';
 import {
-  PIX_CONFIG,
-  PIX_PRESET_OPTIONS,
-  PixPresetId,
-  buildPixPayload,
-  buildQrMatrix,
-  copyTextToClipboard,
-  formatPixAmountBrl,
-  parsePixAmount,
-  qrMatrixToSvgPath,
-} from '../services/pixMock';
-import { snoozeSupportNotificationsUntilNextMonth } from '../services/database';
+  checkSupporterPlan,
+  openSupportPage,
+  SUPPORTER_PRICE_LABEL,
+  useSupporterCheck,
+} from '../services/supporterFlow';
 
-export const SHOW_PIX_SUPPORT = false;
 export const SONARY_OFFICIAL_SITE_URL = 'https://appsonary.com/';
+
+const SUPPORT_TERMS = [
+  'Cartão de crédito, em página segura do Asaas',
+  'Sem fidelidade: cancele quando quiser',
+  'Sua conta ganha o selo Pro',
+] as const;
 
 export interface SupportSectionProps {
   onShowToast?: (message: string) => void;
-  onPixCopied?: () => void;
-  showPixSupport?: boolean;
 }
 
-export const SupportSection: React.FC<SupportSectionProps> = ({
-  onShowToast,
-  onPixCopied,
-  showPixSupport = SHOW_PIX_SUPPORT,
-}) => {
-  const [selectedPreset, setSelectedPreset] = useState<PixPresetId>('5');
-  const [customAmountText, setCustomAmountText] = useState('');
-  const [copied, setCopied] = useState(false);
+export const SupportSection: React.FC<SupportSectionProps> = ({ onShowToast }) => {
+  const { status, user: authUser } = useAuthState();
+  const user = status === 'authenticated' ? authUser : null;
+  const isPro = user?.plan === 'pro';
+  const isOffline = useIsOffline();
+  const check = useSupporterCheck();
+  const checkPhase = user && check.userId === user.id ? check.phase : 'idle';
+
+  const [isOpening, setIsOpening] = useState(false);
   const [siteLinkCopied, setSiteLinkCopied] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const siteCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-      }
       if (siteCopyTimerRef.current) {
         clearTimeout(siteCopyTimerRef.current);
       }
     };
   }, []);
 
-  const selectedAmount = useMemo(() => {
-    if (selectedPreset === 'other') {
-      return parsePixAmount(customAmountText);
+  const handleOpenSupportPage = async () => {
+    if (isOpening) return;
+    setIsOpening(true);
+    const opened = await openSupportPage();
+    setIsOpening(false);
+    if (!opened) {
+      onShowToast?.('Não foi possível abrir o navegador. Acesse appsonary.com/apoiar.');
     }
-    const preset = PIX_PRESET_OPTIONS.find((opt) => opt.id === selectedPreset);
-    return preset ? preset.amount : 5;
-  }, [selectedPreset, customAmountText]);
-
-  const pixPayload = useMemo(
-    () => buildPixPayload(selectedAmount),
-    [selectedAmount]
-  );
-
-  // Em "Outro" sem valor digitado, copia apenas a chave Pix aleatória (como definido pelo banco).
-  const isKeyOnlyCopy = selectedPreset === 'other' && selectedAmount === null;
-  const copyPayload = isKeyOnlyCopy ? PIX_CONFIG.pixKey : pixPayload;
-  const ctaDefaultLabel = isKeyOnlyCopy ? 'Copiar chave Pix' : 'Copiar código Pix';
-  const ctaCopiedLabel = isKeyOnlyCopy ? 'Chave copiada!' : 'Código copiado!';
-  const copyToastMessage = isKeyOnlyCopy ? 'Chave Pix copiada!' : 'Código Pix copiado!';
-
-  const { qrSize, qrSvgPath } = useMemo(() => {
-    const matrix = buildQrMatrix(pixPayload);
-    return {
-      qrSize: matrix.length,
-      qrSvgPath: qrMatrixToSvgPath(matrix),
-    };
-  }, [pixPayload]);
-
-  const amountBadgeText = formatPixAmountBrl(selectedAmount);
-
-  const copyAndSnooze = async (text: string, toastMessage: string, markMainButton: boolean) => {
-    await copyTextToClipboard(text);
-    await snoozeSupportNotificationsUntilNextMonth().catch(() => {});
-    onPixCopied?.();
-    if (markMainButton) {
-      setCopied(true);
-      if (copyTimerRef.current) {
-        clearTimeout(copyTimerRef.current);
-      }
-      const timer = setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 2000);
-      if (timer && typeof (timer as any).unref === 'function') {
-        (timer as any).unref();
-      }
-      copyTimerRef.current = timer;
-    }
-    onShowToast?.(toastMessage);
   };
 
   const handleCopySiteUrl = async () => {
@@ -125,203 +78,161 @@ export const SupportSection: React.FC<SupportSectionProps> = ({
     onShowToast?.('Link do site copiado!');
   };
 
+  const isCtaDisabled = isOffline || isOpening;
+
   return (
     <View style={styles.container}>
       <ScrollView
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
       >
         {/* Cabeçalho */}
         <View style={styles.header}>
           <Text style={styles.eyebrow}>PROJETO INDEPENDENTE</Text>
           <Text style={styles.title}>Apoie o Sonary</Text>
           <Text style={styles.subtitle}>
-            {showPixSupport
-              ? '100% gratuito e sem anúncios. Sua contribuição ajuda a manter o desenvolvimento vivo.'
-              : '100% gratuito e sem anúncios. Feito de forma independente para quem ama música.'}
+            100% gratuito e sem anúncios. Seu apoio ajuda a manter os servidores e o
+            desenvolvimento.
           </Text>
         </View>
 
-        {showPixSupport ? (
-          <>
-            {/* Chips de Valor Sugerido */}
-            <View style={styles.chipsSection}>
-              <View style={styles.chipsRow}>
-                {PIX_PRESET_OPTIONS.map((option) => {
-                  const isSelected = selectedPreset === option.id;
-                  return (
-                    <TouchableOpacity
-                      key={option.id}
-                      style={[styles.chip, isSelected && styles.chipSelected]}
-                      onPress={() => {
-                        setSelectedPreset(option.id);
-                        setCopied(false);
-                      }}
-                      activeOpacity={0.75}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Valor ${option.label}`}
-                      accessibilityState={{ selected: isSelected }}
-                    >
-                      <Text
-                        style={[
-                          styles.chipText,
-                          isSelected && styles.chipTextSelected,
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {option.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
+        {/* Resultado da conferência após voltar do site */}
+        {!isPro && (checkPhase === 'checking' || checkPhase === 'unconfirmed') && (
+          <View style={styles.card} testID="support-check-card" accessibilityLiveRegion="polite">
+            {checkPhase === 'checking' ? (
+              <View style={styles.checkRow}>
+                <ActivityIndicator size="small" color={theme.colors.textPrimary} />
+                <Text style={styles.rowText}>Verificando seu apoio…</Text>
               </View>
-
-              {selectedPreset === 'other' && (
-                <View style={styles.customAmountBox}>
-                  <TextInput
-                    style={styles.customAmountInput}
-                    value={customAmountText}
-                    onChangeText={(txt) => {
-                      setCustomAmountText(txt);
-                      setCopied(false);
-                    }}
-                    placeholder="Digite o valor em R$ (opcional)"
-                    placeholderTextColor={theme.colors.textMuted}
-                    keyboardType="decimal-pad"
-                    accessibilityLabel="Valor personalizado para apoio"
-                  />
-                  <Text style={styles.customAmountHint}>
-                    Se preferir deixar em branco, você define qualquer valor
-                    diretamente no app do seu banco.
-                  </Text>
-                </View>
-              )}
-            </View>
-
-            {/* Card Pix para contribuir */}
-            <View style={styles.pixCard}>
-              <View style={styles.pixCardHeader}>
-                <View style={styles.pixCardTitleRow}>
-                  <MaterialCommunityIcons
-                    name="hand-heart"
-                    color={theme.colors.brandPrimary}
-                    size={18}
-                  />
-                  <Text style={styles.pixCardTitle}>Pix para contribuir</Text>
-                </View>
-                <View style={styles.amountPill}>
-                  <Text style={styles.amountPillText}>{amountBadgeText}</Text>
-                </View>
-              </View>
-
-              {/* QR Code real escaneável em superfície branca */}
-              <View style={styles.qrFrame}>
-                <Svg
-                  width={188}
-                  height={188}
-                  viewBox={`0 0 ${qrSize} ${qrSize}`}
-                  testID="support-qr-code"
-                  accessibilityLabel={`QR Code Pix para ${amountBadgeText}`}
+            ) : (
+              <>
+                <Text style={styles.cardTitle}>Ainda não identificamos a confirmação</Text>
+                <Text style={styles.hint}>
+                  Se você já pagou, não pague de novo: a confirmação pode levar alguns minutos.
+                  Confira também se entrou no site com esta mesma conta.
+                </Text>
+                <TouchableOpacity
+                  style={[styles.secondaryButton, isOffline && styles.buttonDisabled]}
+                  onPress={() => void checkSupporterPlan()}
+                  disabled={isOffline}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: isOffline }}
                 >
-                  <Path d={qrSvgPath} fill={theme.colors.textInverse} />
-                </Svg>
-              </View>
-
-              {/* Instrução discreta sem expor dados/chave na tela */}
-              <Text style={styles.qrInstruction}>
-                {isKeyOnlyCopy
-                  ? 'Escaneie o QR Code acima ou copie a chave Pix aleatória abaixo para transferir qualquer valor no app do seu banco.'
-                  : 'Escaneie o QR Code acima ou toque abaixo para copiar o Pix Copia e Cola no app do seu banco.'}
-              </Text>
-
-              {/* Botão CTA Principal */}
-              <TouchableOpacity
-                style={[styles.ctaButton, copied && styles.ctaButtonCopied]}
-                onPress={() => copyAndSnooze(copyPayload, copyToastMessage, true)}
-                activeOpacity={0.85}
-                accessibilityRole="button"
-                accessibilityLabel={copied ? ctaCopiedLabel : ctaDefaultLabel}
-              >
-                {copied ? (
-                  <Check color="#FFFFFF" size={18} strokeWidth={2.5} />
-                ) : (
-                  <Copy color="#FFFFFF" size={18} strokeWidth={2.2} />
-                )}
-                <Text style={styles.ctaButtonText}>
-                  {copied ? ctaCopiedLabel : ctaDefaultLabel}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </>
-        ) : (
-          <View style={styles.communityCard} testID="support-community-card">
-            <View style={styles.communityIconBadge}>
-              <MaterialCommunityIcons
-                name="hand-heart"
-                color={theme.colors.brandPrimary}
-                size={28}
-              />
-            </View>
-            <Text style={styles.communityTitle}>Espalhe o Sonary por aí</Text>
-            <Text style={styles.communityMessage}>
-              Neste primeiro momento, a melhor forma de apoiar o projeto é
-              divulgando o Sonary para mais pessoas.
-            </Text>
-            <Text style={styles.communitySubtext}>
-              Indique para amigos e familiares — cada nova pessoa ouvindo ajuda
-              a manter o projeto vivo, gratuito e sem anúncios.
-            </Text>
-            <View style={styles.siteLinkBox} testID="support-site-link-box">
-              <View style={styles.siteLinkLeft}>
-                <Globe color={theme.colors.textSecondary} size={16} strokeWidth={2} />
-                <Text
-                  style={styles.siteLinkText}
-                  numberOfLines={1}
-                  selectable={true}
-                >
-                  {SONARY_OFFICIAL_SITE_URL}
-                </Text>
-              </View>
-              <TouchableOpacity
-                style={[
-                  styles.siteCopyButton,
-                  siteLinkCopied && styles.siteCopyButtonCopied,
-                ]}
-                onPress={handleCopySiteUrl}
-                activeOpacity={0.85}
-                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  siteLinkCopied
-                    ? 'Link do site oficial copiado'
-                    : 'Copiar link do site oficial do Sonary'
-                }
-              >
-                {siteLinkCopied ? (
-                  <Check color="#FFFFFF" size={15} strokeWidth={2.5} />
-                ) : (
-                  <Copy color="#FFFFFF" size={15} strokeWidth={2.2} />
-                )}
-                <Text style={styles.siteCopyButtonText}>
-                  {siteLinkCopied ? 'Copiado' : 'Copiar'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-            <View style={styles.communityPill}>
-              <Text style={styles.communityPillText}>
-                Obrigado por fazer parte disso ❤️
-              </Text>
-            </View>
+                  <Text style={styles.buttonText}>Verificar novamente</Text>
+                </TouchableOpacity>
+              </>
+            )}
           </View>
         )}
 
+        {isPro ? (
+          <View style={styles.card} testID="support-pro-card">
+            <Text style={styles.cardTitle}>
+              {checkPhase === 'confirmed' ? 'Apoio confirmado!' : 'Sua conta é Pro'}
+            </Text>
+            <Text style={styles.hint}>
+              Obrigado por fazer parte do Sonary. No site você acompanha seu apoio, regulariza
+              uma fatura ou cancela a renovação.
+            </Text>
+            <TouchableOpacity
+              style={[styles.secondaryButton, isCtaDisabled && styles.buttonDisabled]}
+              onPress={handleOpenSupportPage}
+              disabled={isCtaDisabled}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isCtaDisabled }}
+              accessibilityHint="Abre o site do Sonary"
+            >
+              <Text style={styles.buttonText}>Gerenciar apoio</Text>
+              <ExternalLink color="#FFFFFF" size={16} strokeWidth={2.2} />
+            </TouchableOpacity>
+            {isOffline && (
+              <Text style={styles.hint}>Conecte-se à internet para abrir o site.</Text>
+            )}
+          </View>
+        ) : (
+          <View style={styles.card} testID="support-plan-card">
+            <View>
+              <Text style={styles.cardTitle}>Apoio mensal</Text>
+              <View style={styles.priceRow}>
+                <Text style={styles.price}>{SUPPORTER_PRICE_LABEL}</Text>
+                <Text style={styles.pricePeriod}>/mês</Text>
+              </View>
+            </View>
+            <View style={styles.terms}>
+              {SUPPORT_TERMS.map((term) => (
+                <View key={term} style={styles.termRow}>
+                  <Check color={theme.colors.success} size={18} strokeWidth={2.4} />
+                  <Text style={styles.rowText}>{term}</Text>
+                </View>
+              ))}
+            </View>
+            {user?.email ? (
+              <Text style={styles.hint} testID="support-account-hint">
+                No site, entre com a mesma conta do app:{' '}
+                <Text style={styles.accountEmail}>{user.email}</Text>
+              </Text>
+            ) : null}
+            <TouchableOpacity
+              style={[styles.ctaButton, isCtaDisabled && styles.buttonDisabled]}
+              onPress={handleOpenSupportPage}
+              disabled={isCtaDisabled}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: isCtaDisabled }}
+              accessibilityHint="Abre o site do Sonary para concluir o apoio"
+            >
+              <Text style={styles.buttonText}>{`Apoiar com ${SUPPORTER_PRICE_LABEL}/mês`}</Text>
+              <ExternalLink color="#FFFFFF" size={17} strokeWidth={2.2} />
+            </TouchableOpacity>
+            {isOffline && (
+              <Text style={styles.hint}>Conecte-se à internet para apoiar.</Text>
+            )}
+          </View>
+        )}
+
+        {/* Divulgação: ação secundária */}
+        <View style={styles.communityCard} testID="support-community-card">
+          <Text style={styles.communityTitle}>Espalhe o Sonary por aí</Text>
+          <Text style={styles.hint}>
+            Indicar para amigos e familiares também ajuda a manter o projeto vivo.
+          </Text>
+          <View style={styles.siteLinkBox} testID="support-site-link-box">
+            <View style={styles.siteLinkLeft}>
+              <Globe color={theme.colors.textSecondary} size={16} strokeWidth={2} />
+              <Text style={styles.siteLinkText} numberOfLines={1} selectable={true}>
+                {SONARY_OFFICIAL_SITE_URL}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[styles.siteCopyButton, siteLinkCopied && styles.siteCopyButtonCopied]}
+              onPress={handleCopySiteUrl}
+              activeOpacity={0.85}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              accessibilityRole="button"
+              accessibilityLabel={
+                siteLinkCopied
+                  ? 'Link do site oficial copiado'
+                  : 'Copiar link do site oficial do Sonary'
+              }
+            >
+              {siteLinkCopied ? (
+                <Check color="#FFFFFF" size={15} strokeWidth={2.5} />
+              ) : (
+                <Copy color="#FFFFFF" size={15} strokeWidth={2.2} />
+              )}
+              <Text style={styles.siteCopyButtonText}>
+                {siteLinkCopied ? 'Copiado' : 'Copiar'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
         {/* Rodapé de Transparência */}
         <Text style={styles.transparencyFooter}>
-          {showPixSupport
-            ? 'Contribuição voluntária • Sem cobrança recorrente • Acesso livre para todos'
-            : '100% gratuito • Sem anúncios • Acesso livre para todos'}
+          Apoio opcional • Sem anúncios • Acesso livre para todos
         </Text>
       </ScrollView>
     </View>
@@ -364,107 +275,66 @@ const styles = StyleSheet.create({
     lineHeight: theme.typography.lineHeight.trackTitle,
     color: theme.colors.textSecondary,
   },
-  chipsSection: {
-    gap: 10,
-  },
-  chipsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  chip: {
-    flex: 1,
-    height: 40,
-    borderRadius: theme.radii.chip,
-    backgroundColor: theme.colors.chipInactive,
-    borderWidth: 1.5,
-    borderColor: theme.colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-  },
-  chipSelected: {
-    backgroundColor: 'rgba(255, 0, 0, 0.14)',
-    borderColor: theme.colors.brandPrimary,
-  },
-  chipText: {
-    fontSize: 13,
-    fontWeight: theme.typography.fontWeight.semiBold,
-    color: theme.colors.textSecondary,
-  },
-  chipTextSelected: {
-    color: theme.colors.textPrimary,
-    fontWeight: theme.typography.fontWeight.bold,
-  },
-  customAmountBox: {
-    gap: 6,
-  },
-  customAmountInput: {
-    height: 44,
-    backgroundColor: '#0B0B0B',
-    borderRadius: theme.radii.chip,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-    paddingHorizontal: 14,
-    color: theme.colors.textPrimary,
-    fontSize: 14,
-  },
-  customAmountHint: {
-    fontSize: theme.typography.fontSize.caption,
-    lineHeight: 17,
-    color: theme.colors.textSecondary,
-  },
-  pixCard: {
+  card: {
     backgroundColor: '#161616',
     borderWidth: 1,
     borderColor: theme.colors.border,
-    borderRadius: 14,
+    borderRadius: 16,
     padding: 18,
     gap: 16,
   },
-  pixCardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  pixCardTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  pixCardTitle: {
-    fontSize: theme.typography.fontSize.cardTitle,
+  cardTitle: {
+    fontSize: 18,
     fontWeight: theme.typography.fontWeight.bold,
     color: theme.colors.textPrimary,
+    letterSpacing: -0.2,
   },
-  amountPill: {
-    backgroundColor: '#0B0B0B',
-    borderRadius: theme.radii.circular,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+  priceRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 4,
   },
-  amountPillText: {
-    fontSize: theme.typography.fontSize.caption,
-    fontWeight: theme.typography.fontWeight.bold,
+  price: {
+    fontSize: 32,
+    fontWeight: theme.typography.fontWeight.extraBold,
     color: theme.colors.textPrimary,
+    letterSpacing: -0.6,
   },
-  qrFrame: {
-    alignSelf: 'center',
-    backgroundColor: '#FFFFFF',
-    borderRadius: 12,
-    padding: 14,
-  },
-  qrInstruction: {
-    fontSize: theme.typography.fontSize.caption,
-    lineHeight: 18,
+  pricePeriod: {
+    fontSize: theme.typography.fontSize.trackTitle,
     color: theme.colors.textSecondary,
-    textAlign: 'center',
+  },
+  terms: {
+    gap: 10,
+  },
+  termRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  checkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  rowText: {
+    flex: 1,
+    fontSize: theme.typography.fontSize.trackTitle,
+    lineHeight: theme.typography.lineHeight.trackTitle,
+    color: '#E4E4E7',
+  },
+  hint: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: theme.colors.textSecondary,
+  },
+  accountEmail: {
+    color: theme.colors.textPrimary,
+    fontWeight: theme.typography.fontWeight.semiBold,
   },
   ctaButton: {
-    width: '100%',
-    height: 48,
+    minHeight: 48,
+    paddingHorizontal: 16,
     borderRadius: theme.radii.circular,
     backgroundColor: theme.colors.brandPrimary,
     flexDirection: 'row',
@@ -472,54 +342,35 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
   },
-  ctaButtonCopied: {
-    backgroundColor: theme.colors.success,
+  secondaryButton: {
+    minHeight: 48,
+    paddingHorizontal: 16,
+    borderRadius: theme.radii.circular,
+    backgroundColor: theme.colors.border,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
   },
-  ctaButtonText: {
+  buttonDisabled: {
+    opacity: 0.45,
+  },
+  buttonText: {
     fontSize: 15,
     fontWeight: theme.typography.fontWeight.bold,
     color: theme.colors.textPrimary,
   },
   communityCard: {
-    backgroundColor: '#161616',
     borderWidth: 1,
     borderColor: theme.colors.border,
     borderRadius: 16,
-    paddingHorizontal: 22,
-    paddingVertical: 28,
-    alignItems: 'center',
-    gap: 12,
-  },
-  communityIconBadge: {
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    backgroundColor: 'rgba(255, 0, 0, 0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 0, 0, 0.28)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 4,
+    padding: 18,
+    gap: 8,
   },
   communityTitle: {
-    fontSize: 18,
+    fontSize: theme.typography.fontSize.cardTitle,
     fontWeight: theme.typography.fontWeight.bold,
     color: theme.colors.textPrimary,
-    textAlign: 'center',
-    letterSpacing: -0.2,
-  },
-  communityMessage: {
-    fontSize: 15,
-    lineHeight: 22,
-    fontWeight: theme.typography.fontWeight.medium,
-    color: '#E4E4E7',
-    textAlign: 'center',
-  },
-  communitySubtext: {
-    fontSize: 13,
-    lineHeight: 19,
-    color: theme.colors.textSecondary,
-    textAlign: 'center',
   },
   siteLinkBox: {
     width: '100%',
@@ -553,7 +404,7 @@ const styles = StyleSheet.create({
     minHeight: 36,
     paddingHorizontal: 14,
     borderRadius: 9,
-    backgroundColor: theme.colors.brandPrimary,
+    backgroundColor: theme.colors.border,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -567,20 +418,6 @@ const styles = StyleSheet.create({
     fontWeight: theme.typography.fontWeight.bold,
     color: theme.colors.textPrimary,
   },
-  communityPill: {
-    marginTop: 6,
-    backgroundColor: 'rgba(255, 255, 255, 0.05)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    borderRadius: theme.radii.circular,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-  },
-  communityPillText: {
-    fontSize: 12.5,
-    fontWeight: theme.typography.fontWeight.semiBold,
-    color: '#D4D4D8',
-  },
   transparencyFooter: {
     fontSize: theme.typography.fontSize.caption,
     lineHeight: 18,
@@ -591,4 +428,3 @@ const styles = StyleSheet.create({
 });
 
 export default SupportSection;
-

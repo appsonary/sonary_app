@@ -21,6 +21,7 @@ const { resetPlaybackTimelineForTest } = require('../../services/playbackTimelin
 const { resetExtensionManagerForTest } = require('../../services/mediaExtensionManager');
 const { resetDetectedLetterboxCacheForTest } = require('../../services/mediaProvider');
 const { resetAuthForTest } = require('../../services/auth');
+const { resetSupporterFlowForTest } = require('../../services/supporterFlow');
 const { setAuthApiBaseUrlForTest, setAuthEnabledForTest } = require('../../services/authApi');
 const { resetExternalImportQueueForTests } = require('../../services/externalImportQueue');
 
@@ -193,6 +194,8 @@ function resetAllMocks() {
   setAuthApiBaseUrlForTest(null);
   setAuthEnabledForTest(null);
   resetAuthForTest();
+  resetSupporterFlowForTest();
+  delete global.__webBrowserMock;
   resetExternalImportQueueForTests();
   NativeEventEmitter.__reset();
   delete NativeModules.SonaryPlaylistImportService;
