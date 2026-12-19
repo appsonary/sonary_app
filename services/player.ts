@@ -473,6 +473,45 @@ export async function playTrackPreservingQueue(
 }
 
 /**
+ * Indica se o usuário quer a música tocando (continua `true` quando a reprodução para por erro de rede
+ * e vira `false` em pausa, stop ou perda de foco de áudio).
+ */
+export async function getPlayWhenReady(): Promise<boolean> {
+  await setupPlayer();
+  return TrackPlayer.getPlayWhenReady();
+}
+
+/**
+ * Troca apenas a fonte de áudio da faixa ativa e continua da posição atual, mantendo as demais faixas.
+ * Retorna `false` sem tocar na fila se a faixa ativa já não for `params.id`.
+ *
+ * Usa add -> skip -> remove em vez de `setQueue` para a faixa ativa manter sempre o mesmo id:
+ * `setQueue` ativaria a faixa 0 por um instante, gerando histórico e recomendações indevidos.
+ */
+export async function replaceActiveTrackSource(params: PlayTrackParams): Promise<boolean> {
+  await setupPlayer();
+  const track = buildNormalizedTrack(params);
+  const [queue, activeIdx, progress] = await Promise.all([
+    TrackPlayer.getQueue(),
+    TrackPlayer.getActiveTrackIndex(),
+    TrackPlayer.getProgress(),
+  ]);
+  if (activeIdx === undefined || queue[activeIdx]?.id !== track.id) {
+    return false;
+  }
+
+  await withQueueMutation(() =>
+    Promise.all([
+      TrackPlayer.add(track, activeIdx + 1),
+      TrackPlayer.skip(activeIdx + 1, Math.max(0, progress.position || 0)),
+      TrackPlayer.remove(activeIdx),
+      TrackPlayer.play(),
+    ])
+  );
+  return true;
+}
+
+/**
  * Carrega uma lista completa de faixas no TrackPlayer, seleciona o índice inicial e reproduz.
  * Permite reprodução contínua (Up Next / Auto-Advance nativo do ExoPlayer).
  */

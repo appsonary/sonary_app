@@ -187,7 +187,9 @@ import {
   disableShuffle,
   skipToIndex,
   getActiveTrack,
+  getPlayWhenReady,
   getProgress,
+  replaceActiveTrackSource,
   pausePlayer,
   replaceUpcomingQueue,
   Track,
@@ -393,6 +395,31 @@ const WEAK_CONNECTION_TOAST_MESSAGE = 'Conexão fraca — o áudio pode demorar 
 const RECONNECTED_TOAST_MESSAGE = 'Conexão restabelecida';
 const DEFAULT_POST_PLAY_QUEUE_DELAY_MS = 450;
 const PLAYER_SPINNER_DELAY_MS = 250;
+
+/** Esperas entre tentativas de retomar um stream interrompido quando o aparelho se diz online. */
+const INTERRUPTED_RETRY_DELAYS_MS = [2000, 5000, 10_000, 20_000];
+/** Depois deste tempo parado, a música só volta com um Play do usuário. */
+const INTERRUPTED_AUTO_RESUME_MAX_MS = 10 * 60 * 1000;
+/** Avanço mínimo após uma recuperação para o próximo erro contar como uma nova queda. */
+const RECOVERY_PROGRESS_SEC = 3;
+const INTERRUPTED_RETRYING_MESSAGE = 'Conexão instável. Tentando retomar a música...';
+const INTERRUPTED_GAVE_UP_MESSAGE =
+  'Não foi possível retomar a música. Toque em Play para tentar de novo.';
+
+interface InterruptedPlayback {
+  track: Track;
+  epoch: number;
+  interruptedAt: number;
+  attempts: number;
+  /** O servidor recusou também a URL renovada: baixa a faixa em vez de tocar o stream. */
+  useDownload: boolean;
+  inFlight: boolean;
+}
+
+let interruptedRetryDelayOverrideMs: number | null = null;
+export function setInterruptedRetryDelayForTest(ms: number | null): void {
+  interruptedRetryDelayOverrideMs = ms;
+}
 
 let postPlayQueueDelayOverrideMs: number | null = null;
 
@@ -799,8 +826,16 @@ export default function App() {
       setOptimisticTrack(null);
     }
   }, [nativeActiveTrack?.id, optimisticTrack]);
-  const recoveringTrackIdRef = React.useRef<string | null>(null);
-  const retriedStreamKeyRef = React.useRef<string | null>(null);
+  // Stream interrompido por erro, aguardando rede ou nova tentativa
+  const interruptedPlaybackRef = React.useRef<InterruptedPlayback | null>(null);
+  const interruptedRetryTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recoverInterruptedPlaybackRef = React.useRef<() => Promise<void>>(async () => {});
+  const lastPlaybackRecoveryRef = React.useRef<{
+    epoch: number;
+    trackId: string;
+    positionSec: number;
+    attempts: number;
+  } | null>(null);
   const pendingStartMetricRef = React.useRef<{
     trackId: string;
     trackTitle: string;
@@ -1434,6 +1469,10 @@ export default function App() {
       if (!offlineNow && snap.reconnected) {
         setIsOfflineBannerDismissed(false);
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
+        if (interruptedPlaybackRef.current) {
+          interruptedPlaybackRef.current.attempts = 0;
+          void recoverInterruptedPlaybackRef.current();
+        }
         void syncSessionOnResume();
         void ensureDefaultExtensionInstalledIfNeeded();
         if (needsUpdateCheckOnReconnectRef.current) {
@@ -1497,6 +1536,8 @@ export default function App() {
         return;
       }
       if (state !== State.Playing) return;
+      // Voltou a tocar (recuperação ou Play do usuário): cancela tentativas pendentes
+      interruptedPlaybackRef.current = null;
       // Libera head-chunks adiados e o pre-warmer assim que o áudio começa
       endPlaybackStartWindow();
       if (isDevModeEnabled()) {
@@ -1538,6 +1579,222 @@ export default function App() {
     setGenjutsuRequestLogEnabled(isDevMode);
   }, [isDevMode]);
 
+  const clearInterruptedPlayback = () => {
+    interruptedPlaybackRef.current = null;
+    if (interruptedRetryTimerRef.current) {
+      clearTimeout(interruptedRetryTimerRef.current);
+      interruptedRetryTimerRef.current = null;
+    }
+  };
+
+  const showInterruptedRetryMessage = (pending: InterruptedPlayback) => {
+    if (pending.attempts <= INTERRUPTED_RETRY_DELAYS_MS.length) {
+      setErrorMessage(INTERRUPTED_RETRYING_MESSAGE);
+      return;
+    }
+    // O próximo Play do usuário começa um ciclo novo, renovando a URL
+    lastPlaybackRecoveryRef.current = null;
+    setErrorMessage(INTERRUPTED_GAVE_UP_MESSAGE);
+  };
+
+  const scheduleInterruptedRetry = (pending: InterruptedPlayback) => {
+    // Sem rede quem retoma é o evento de reconexão; esgotadas as tentativas, reconexão ou Play
+    if (isCurrentlyOffline() || pending.attempts > INTERRUPTED_RETRY_DELAYS_MS.length) return;
+    if (interruptedRetryTimerRef.current) {
+      clearTimeout(interruptedRetryTimerRef.current);
+    }
+    const delayMs =
+      interruptedRetryDelayOverrideMs ?? INTERRUPTED_RETRY_DELAYS_MS[pending.attempts - 1];
+    const timer = setTimeout(() => {
+      interruptedRetryTimerRef.current = null;
+      void recoverInterruptedPlaybackRef.current();
+    }, delayMs);
+    interruptedRetryTimerRef.current = timer;
+    (timer as { unref?: () => void }).unref?.();
+  };
+
+  /**
+   * Registra a interrupção de um stream e inicia a recuperação. Um novo erro sem avanço na mesma faixa
+   * conta como falha da recuperação anterior: espera e tenta de novo se for rede, ou baixa a faixa se
+   * o servidor estiver recusando o stream.
+   */
+  const registerInterruptedPlayback = (
+    track: Track,
+    epoch: number,
+    positionSec: number,
+    errorCode: string
+  ) => {
+    const last = lastPlaybackRecoveryRef.current;
+    const failedWithoutProgress =
+      last !== null &&
+      last.epoch === epoch &&
+      last.trackId === track.id &&
+      Math.abs(positionSec - last.positionSec) <= RECOVERY_PROGRESS_SEC;
+    const isNetworkError = errorCode.includes('network-connection');
+
+    clearInterruptedPlayback();
+    const pending: InterruptedPlayback = {
+      track,
+      epoch,
+      interruptedAt: Date.now(),
+      attempts: failedWithoutProgress ? last.attempts + 1 : 0,
+      useDownload: failedWithoutProgress && !isNetworkError,
+      inFlight: false,
+    };
+    interruptedPlaybackRef.current = pending;
+
+    if (isCurrentlyOffline()) {
+      revealOfflineBanner();
+    }
+    if (failedWithoutProgress && isNetworkError) {
+      if (!isCurrentlyOffline()) {
+        showInterruptedRetryMessage(pending);
+      }
+      scheduleInterruptedRetry(pending);
+      return;
+    }
+    void recoverInterruptedPlaybackRef.current();
+  };
+
+  /** Retoma a faixa interrompida na mesma posição, trocando só a fonte dela e mantendo a fila. */
+  const recoverInterruptedPlayback = async () => {
+    const pending = interruptedPlaybackRef.current;
+    if (!pending || pending.inFlight) return;
+    const { track, epoch } = pending;
+    const isStale = () =>
+      interruptedPlaybackRef.current !== pending || queueGenerationRef.current !== epoch;
+
+    // Depois de muito tempo parado, a música não volta sozinha: fila e posição ficam prontas para o Play
+    if (isStale() || Date.now() - pending.interruptedAt > INTERRUPTED_AUTO_RESUME_MAX_MS) {
+      clearInterruptedPlayback();
+      return;
+    }
+
+    pending.inFlight = true;
+    try {
+      const artwork = typeof track.artwork === 'string' ? track.artwork : '';
+      let source: Parameters<typeof replaceActiveTrackSource>[0];
+      const localUri = await getLocalTrackUri(track.id).catch(() => null);
+      if (isStale()) return;
+
+      if (localUri) {
+        source = {
+          id: track.id,
+          url: localUri,
+          title: track.title || 'Música',
+          artist: track.artist || 'Artista',
+          artwork,
+          duration: track.duration,
+        };
+      } else {
+        if (isCurrentlyOffline()) return;
+        if (!isMediaProviderAvailable()) {
+          clearInterruptedPlayback();
+          showToast('Conecte uma fonte de músicas para reproduzir faixas online', 'warning');
+          return;
+        }
+
+        if (typeof track.url === 'string' && track.url.startsWith('http://127.0.0.1:')) {
+          invalidateCachedHead(track.id);
+        }
+        invalidateStreamCache(track.id);
+        const streamInfo = await getAudioStream(track.id);
+        if (isStale()) return;
+        const reconciled = await reconcileStreamMetadataAsync(track, streamInfo);
+        if (isStale()) return;
+
+        if (pending.useDownload) {
+          setErrorMessage(
+            'Stream bloqueado pelo servidor. Sincronizando faixa para reprodução offline direta...'
+          );
+          const downloaded = await downloadTrackFile(
+            {
+              id: track.id,
+              title: reconciled.title || track.title || 'Música',
+              artist: reconciled.artist || 'Artista',
+              duration: track.duration || 0,
+              formattedDuration: formatSeconds(track.duration),
+              thumbnailUrl: artwork,
+            },
+            streamInfo.streamUrl,
+            undefined,
+            streamInfo.headers ??
+              (streamInfo.userAgent ? { 'User-Agent': streamInfo.userAgent } : undefined),
+            { shouldAbort: isStale }
+          );
+          if (isStale()) return;
+          await loadOfflineTracks();
+          if (isStale()) return;
+          source = {
+            id: downloaded.id,
+            url: downloaded.localAudioUri,
+            title: downloaded.title,
+            artist: downloaded.artist,
+            artwork: downloaded.localArtworkUri || artwork,
+            duration: downloaded.duration,
+          };
+        } else {
+          source = {
+            id: track.id,
+            url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
+            title: reconciled.title,
+            artist: reconciled.artist,
+            artwork: artwork || streamInfo.thumbnailUrl,
+            duration: streamInfo.duration || track.duration,
+            userAgent: streamInfo.userAgent,
+            headers: streamInfo.headers,
+            contentType: streamInfo.mimeType,
+          };
+        }
+      }
+
+      // Estado lido só agora: o usuário pode ter pausado ou movido a barra durante a espera
+      const [playWhenReady, progress] = await Promise.all([
+        getPlayWhenReady().catch(() => true),
+        getProgress().catch(() => null),
+      ]);
+      if (isStale()) return;
+      if (!playWhenReady) {
+        clearInterruptedPlayback();
+        return;
+      }
+
+      lastPlaybackRecoveryRef.current = {
+        epoch,
+        trackId: track.id,
+        positionSec: progress?.position || 0,
+        attempts: pending.attempts,
+      };
+      const replaced = await replaceActiveTrackSource(source);
+      // Se outro erro já chegou, a interrupção registrada é a dele
+      if (interruptedPlaybackRef.current === pending) {
+        clearInterruptedPlayback();
+      }
+      if (!replaced || queueGenerationRef.current !== epoch) return;
+      setErrorMessage(null);
+      await syncPlayerQueue();
+      // A queda também pode ter impedido o preenchimento da fila; só age se não houver próximas
+      void fillUpcomingQueueIfEmpty(epoch, {
+        id: source.id,
+        title: source.title,
+        artist: source.artist,
+      });
+    } catch (recoveryErr) {
+      if (recoveryErr instanceof DownloadCancelledError || isStale()) return;
+      console.warn('[App] Falha na recuperação após PlaybackError:', recoveryErr);
+      pending.attempts += 1;
+      if (!isCurrentlyOffline()) {
+        showInterruptedRetryMessage(pending);
+      }
+      scheduleInterruptedRetry(pending);
+    } finally {
+      pending.inFlight = false;
+    }
+  };
+  recoverInterruptedPlaybackRef.current = recoverInterruptedPlayback;
+
+  useEffect(() => clearInterruptedPlayback, []);
+
   // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO) e sincronização de eventos
   useTrackPlayerEvents(
     [
@@ -1547,6 +1804,10 @@ export default function App() {
     async (event) => {
       if (event.type === Event.PlaybackActiveTrackChanged) {
         invalidateQueueMirror();
+        const interrupted = interruptedPlaybackRef.current;
+        if (interrupted && event.track?.id !== interrupted.track.id) {
+          clearInterruptedPlayback();
+        }
         // Durante o início de uma faixa, não disputa a main thread com add/skip/play:
         // a seleção sincroniza a fila logo após o play nativo resolver.
         if (startInFlightEpochRef.current !== null) {
@@ -1587,113 +1848,28 @@ export default function App() {
         return;
       }
 
-      // Recuperação em 2 estágios para stream remoto: 1) renovar URL de stream limpa; 2) fallback offline via OkHttp
-      if (failedTrack && !downloadedIds.has(failedTrack.id)) {
-        const recoveryKey = `${errorEpoch}:${failedTrack.id}`;
-        if (recoveringTrackIdRef.current === recoveryKey) {
+      // Stream remoto: preserva fila e posição, e retoma quando houver rede (ou arquivo já baixado)
+      const isRemoteSource =
+        typeof failedTrack?.url === 'string' && /^https?:\/\//i.test(failedTrack.url);
+      if (failedTrack && (isRemoteSource || !downloadedIds.has(failedTrack.id))) {
+        const [playWhenReady, progress] = await Promise.all([
+          getPlayWhenReady().catch(() => true),
+          getProgress().catch(() => null),
+        ]);
+        if (queueGenerationRef.current !== errorEpoch) {
           return;
         }
-        recoveringTrackIdRef.current = recoveryKey;
-        const shouldAttemptStreamRetry = retriedStreamKeyRef.current !== recoveryKey;
-        if (shouldAttemptStreamRetry) {
-          retriedStreamKeyRef.current = recoveryKey;
-        } else {
-          setErrorMessage(
-            'Stream bloqueado pelo servidor. Sincronizando faixa para reprodução offline direta...'
-          );
+        // Pausado pelo usuário: não volta a tocar sozinho. O próximo Play prepara a faixa de novo.
+        if (!playWhenReady) {
+          clearInterruptedPlayback();
+          return;
         }
-        try {
-          if (
-            typeof failedTrack.url === 'string' &&
-            failedTrack.url.startsWith('http://127.0.0.1:')
-          ) {
-            invalidateCachedHead(failedTrack.id);
-          }
-          invalidateStreamCache(failedTrack.id);
-          const streamInfo = await getAudioStream(failedTrack.id);
-          if (queueGenerationRef.current !== errorEpoch) {
-            return;
-          }
-
-          const reconciledFailed = await reconcileStreamMetadataAsync(failedTrack, streamInfo);
-
-          if (shouldAttemptStreamRetry) {
-            await playTrack({
-              id: failedTrack.id,
-              url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
-              title: reconciledFailed.title,
-              artist: reconciledFailed.artist,
-              artwork:
-                typeof failedTrack.artwork === 'string' && failedTrack.artwork
-                  ? failedTrack.artwork
-                  : streamInfo.thumbnailUrl,
-              duration: streamInfo.duration || failedTrack.duration,
-              userAgent: streamInfo.userAgent,
-              headers: streamInfo.headers,
-              contentType: streamInfo.mimeType,
-            });
-            if (queueGenerationRef.current === errorEpoch) {
-              setErrorMessage(null);
-            }
-            return;
-          }
-
-          const trackSummary: TrackSummary = {
-            id: failedTrack.id,
-            title: reconciledFailed.title || failedTrack.title || 'Música',
-            artist: reconciledFailed.artist || 'Artista',
-            duration: failedTrack.duration || 0,
-            formattedDuration: formatSeconds(failedTrack.duration),
-            thumbnailUrl:
-              typeof failedTrack.artwork === 'string' ? failedTrack.artwork : '',
-          };
-          const fallbackHeaders = streamInfo.headers
-            ? streamInfo.headers
-            : streamInfo.userAgent
-              ? { 'User-Agent': streamInfo.userAgent }
-              : undefined;
-          const downloaded = await downloadTrackFile(
-            trackSummary,
-            streamInfo.streamUrl,
-            undefined,
-            fallbackHeaders,
-            { shouldAbort: () => queueGenerationRef.current !== errorEpoch }
-          );
-          if (queueGenerationRef.current !== errorEpoch) {
-            return;
-          }
-          await loadOfflineTracks();
-          if (queueGenerationRef.current !== errorEpoch) {
-            return;
-          }
-          await playTrack({
-            id: downloaded.id,
-            url: downloaded.localAudioUri,
-            title: downloaded.title,
-            artist: downloaded.artist,
-            artwork: downloaded.localArtworkUri,
-            duration: downloaded.duration,
-          });
-          if (queueGenerationRef.current === errorEpoch) {
-            setErrorMessage(null);
-          }
-        } catch (fallbackErr) {
-          if (
-            fallbackErr instanceof DownloadCancelledError ||
-            queueGenerationRef.current !== errorEpoch
-          ) {
-            return;
-          }
-          console.warn('[App] Falha na recuperação após PlaybackError:', fallbackErr);
-          setErrorMessage(
-            'Não foi possível reproduzir a faixa selecionada. Tente novamente mais tarde.'
-          );
-          await resetPlayer();
-        } finally {
-          if (recoveringTrackIdRef.current === recoveryKey) {
-            recoveringTrackIdRef.current = null;
-          }
-        }
+        registerInterruptedPlayback(
+          failedTrack,
+          errorEpoch,
+          progress?.position || 0,
+          String((event as { code?: unknown }).code ?? '')
+        );
       } else {
         setErrorMessage(
           'Erro na reprodução do áudio. Verifique sua conexão com a internet.'

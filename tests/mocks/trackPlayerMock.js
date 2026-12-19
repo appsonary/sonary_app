@@ -64,6 +64,7 @@ class TrackPlayerMock extends EventEmitter {
   resetState() {
     this.isInitialized = false;
     this.state = State.None;
+    this.playWhenReady = false;
     this.queue = [];
     this.activeTrackIndex = -1;
     this.position = 0;
@@ -98,6 +99,7 @@ class TrackPlayerMock extends EventEmitter {
 
   async reset() {
     this.callLog.push({ method: 'reset' });
+    this.playWhenReady = false;
     this.queue = [];
     this.activeTrackIndex = -1;
     this.state = State.None;
@@ -189,21 +191,27 @@ class TrackPlayerMock extends EventEmitter {
 
   async play() {
     this.callLog.push({ method: 'play' });
+    this.playWhenReady = true;
     this.state = State.Playing;
     this.emit(Event.PlaybackState, { state: State.Playing });
   }
 
   async pause() {
     this.callLog.push({ method: 'pause' });
+    this.playWhenReady = false;
     this.state = State.Paused;
     this.emit(Event.PlaybackState, { state: State.Paused });
   }
 
-  async skip(index) {
-    this.callLog.push({ method: 'skip', index });
+  async getPlayWhenReady() {
+    return this.playWhenReady;
+  }
+
+  async skip(index, initialPosition = -1) {
+    this.callLog.push({ method: 'skip', index, initialPosition });
     if (index >= 0 && index < this.queue.length) {
       this.activeTrackIndex = index;
-      this.position = 0;
+      this.position = initialPosition >= 0 ? initialPosition : 0;
       this.duration = this.queue[index].duration || 180;
       this.emit(Event.PlaybackActiveTrackChanged, {
         index,
