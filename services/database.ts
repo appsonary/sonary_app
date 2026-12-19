@@ -720,7 +720,7 @@ export async function createPlaylistWithTracks(
  * - Thumbnail calculada a partir da primeira faixa da lista se não houver capa customizada
  * 
  * Ordenação: A playlist de sistema "Músicas Curtidas" é retornada sempre em primeiro lugar,
- * seguida pelas playlists criadas pelo usuário ordenadas pela data de atualização.
+ * seguida pelas playlists do usuário, da mais recentemente ouvida ou atualizada para a mais antiga.
  */
 export async function getPlaylists(): Promise<PlaylistSummary[]> {
   await initDatabase();
@@ -819,6 +819,12 @@ export async function getPlaylists(): Promise<PlaylistSummary[]> {
       };
     });
 
+    const lastPlayed = await getPlaylistsLastPlayed();
+    const recency = (p: PlaylistSummary) => Math.max(p.updatedAt, lastPlayed[p.id] ?? 0);
+    mapped.sort(
+      (a, b) => Number(b.isSystem) - Number(a.isSystem) || recency(b) - recency(a)
+    );
+
     if (epoch === cacheEpoch) {
       playlistsCache = clonePlaylists(mapped);
     }
@@ -833,6 +839,36 @@ export async function getPlaylists(): Promise<PlaylistSummary[]> {
       playlistsInFlight = null;
     }
   }
+}
+
+const PLAYLISTS_LAST_PLAYED_KEY = 'playlists_last_played_v1';
+
+async function getPlaylistsLastPlayed(): Promise<Record<string, number>> {
+  try {
+    const parsed: unknown = JSON.parse((await getAppSetting(PLAYLISTS_LAST_PLAYED_KEY)) || '{}');
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Registra que a playlist foi ouvida agora, para ela subir na lista.
+ * Fica fora de `updatedAt`, que o merge de backup usa para saber qual edição é a mais recente.
+ */
+export async function markPlaylistPlayed(id: string): Promise<void> {
+  const [playlists, lastPlayed] = await Promise.all([getPlaylists(), getPlaylistsLastPlayed()]);
+  const next: Record<string, number> = {};
+  // Regrava só as playlists existentes, descartando as que foram excluídas
+  for (const playlist of playlists) {
+    if (playlist.id === id) next[id] = Date.now();
+    else if (lastPlayed[playlist.id]) next[playlist.id] = lastPlayed[playlist.id];
+  }
+  await setAppSetting(PLAYLISTS_LAST_PLAYED_KEY, JSON.stringify(next));
+  // Só a ordem muda: o cache de detalhes das playlists continua válido
+  cacheEpoch += 1;
+  playlistsCache = null;
+  playlistsInFlight = null;
 }
 
 /**

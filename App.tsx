@@ -249,6 +249,7 @@ import {
   createPlaylist,
   getPlaybackHistory,
   incrementPlaybackHistoryPlayCount,
+  markPlaylistPlayed,
   recordPlaybackHistory,
   savePlaybackSession,
   getPlaybackSession,
@@ -3426,7 +3427,7 @@ export default function App() {
   const handlePlayPlaylist = async (
     tracks: PlayableTrack[],
     startIndex: number = 0,
-    options?: { shuffle?: boolean }
+    options?: { shuffle?: boolean; playlistId?: string | null }
   ) => {
     if (!tracks || tracks.length === 0) return;
     const requestedTrack =
@@ -3463,6 +3464,18 @@ export default function App() {
       resetQueueForPlaylist: true,
       initialShuffle: Boolean(options?.shuffle),
     });
+
+    // Playlist ouvida sobe na lista, só depois de a música realmente começar
+    if (options?.playlistId) {
+      const active = await getActiveTrack().catch(() => undefined);
+      if (active?.id !== targetTrack.id) return;
+      try {
+        await markPlaylistPlayed(options.playlistId);
+        await loadPlaylists();
+      } catch (err) {
+        console.warn('[Playlists] Falha ao registrar playlist ouvida:', err);
+      }
+    }
   };
 
   const handleQuickCreatePlaylist = async () => {
@@ -4804,7 +4817,7 @@ export default function App() {
         showToast('Nenhuma faixa offline disponível nesta playlist.', 'error');
         return;
       }
-      await handlePlayPlaylist(offlineTracks, 0);
+      await handlePlayPlaylist(offlineTracks, 0, { playlistId });
     } catch (err) {
       console.error('[OfflinePlaylist] Falha ao tocar playlist offline:', err);
     }
@@ -4981,9 +4994,13 @@ export default function App() {
                   const realIdx = allTracks.findIndex(
                     (t) => (t.trackId || t.id) === targetId
                   );
-                  handlePlayPlaylist(allTracks, realIdx >= 0 ? realIdx : index);
+                  handlePlayPlaylist(allTracks, realIdx >= 0 ? realIdx : index, {
+                    playlistId: selectedPlaylistId,
+                  });
                 }}
-                onPlayAll={(allTracks) => handlePlayPlaylist(allTracks, 0)}
+                onPlayAll={(allTracks) =>
+                  handlePlayPlaylist(allTracks, 0, { playlistId: selectedPlaylistId })
+                }
                 onPlayNext={handlePlayNext}
                 onAddToQueue={handleAddToQueue}
                 onAddToPlaylist={handleOpenAddToPlaylist}

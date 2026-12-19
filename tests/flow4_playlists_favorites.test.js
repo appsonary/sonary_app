@@ -23,6 +23,12 @@ const {
   getPlaylistById,
   addTrackToPlaylist,
   isFavorite,
+  deletePlaylist,
+  exportUserDatabaseSnapshot,
+  importUserDatabaseSnapshot,
+  invalidateDatabaseCaches,
+  markPlaylistPlayed,
+  FAVORITES_PLAYLIST_ID,
 } = require('../services/database');
 const { mockPlayer } = require('./mocks/trackPlayerMock');
 
@@ -1151,4 +1157,93 @@ test('Flow 4: computeCropRect calculates accurate 1:1 square bounds across zoom,
     }),
     { originX: 400, originY: 200, width: 400, height: 400 }
   );
+});
+
+async function createAgedPlaylists(t, names) {
+  let now = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const created = [];
+  for (const name of names) {
+    now += 1000;
+    created.push(await createPlaylist(name));
+  }
+  return { created, advance: () => (now += 1000) };
+}
+const playlistNames = async () =>
+  (await getPlaylists()).filter((p) => !p.isSystem).map((p) => p.name);
+
+test('Flow 4: markPlaylistPlayed moves playlist to top, survives restart and keeps updatedAt', async (t) => {
+  const { created, advance } = await createAgedPlaylists(t, ['Antiga', 'Média', 'Nova']);
+  assert.deepStrictEqual(await playlistNames(), ['Nova', 'Média', 'Antiga']);
+  const updatedAt = (await getPlaylistById(created[0].id)).updatedAt;
+
+  advance();
+  await markPlaylistPlayed(created[0].id);
+  assert.deepStrictEqual(await playlistNames(), ['Antiga', 'Nova', 'Média']);
+  advance();
+  await markPlaylistPlayed(created[1].id);
+  invalidateDatabaseCaches();
+  assert.deepStrictEqual(await playlistNames(), ['Média', 'Antiga', 'Nova']);
+  assert.strictEqual((await getPlaylists())[0].id, FAVORITES_PLAYLIST_ID, 'Curtidas fica no topo');
+  assert.strictEqual((await getPlaylistById(created[0].id)).updatedAt, updatedAt);
+
+  advance();
+  await createPlaylist('Recém-criada');
+  await deletePlaylist(created[1].id);
+  assert.deepStrictEqual(await playlistNames(), ['Recém-criada', 'Antiga', 'Nova']);
+});
+
+test('Flow 4: Listening to a playlist does not block a newer edit coming from a merged backup', async (t) => {
+  const { created, advance } = await createAgedPlaylists(t, ['Nome antigo']);
+  const snapshot = await exportUserDatabaseSnapshot();
+  const backupPlaylist = snapshot.playlists.find((p) => p.id === created[0].id);
+  backupPlaylist.name = 'Nome editado';
+  backupPlaylist.updatedAt += 500;
+  advance();
+  await markPlaylistPlayed(created[0].id);
+  await importUserDatabaseSnapshot(snapshot, 'merge');
+  assert.deepStrictEqual(await playlistNames(), ['Nome editado']);
+});
+
+test('Flow 4: Playing a track inside an older playlist moves it up in the Playlists tab', async (t) => {
+  const track = (id) => ({ id, title: `Faixa ${id}`, artist: 'Artista', duration: 100, thumbnailUrl: '' });
+  t.mock.method(api, 'getAudioStream', async (id) => ({
+    ...track(id),
+    videoId: id,
+    streamUrl: `https://cdn.example.com/${id}.m4a`,
+    mimeType: 'audio/mp4',
+    format: 'm4a',
+    bitrate: 128000,
+  }));
+  const older = await createPlaylist('Playlist Antiga');
+  await addTrackToPlaylist(older.id, track('up_1'));
+  await addTrackToPlaylist(older.id, track('up_2'));
+  await new Promise((r) => setTimeout(r, 2));
+  await createPlaylist('Playlist Nova');
+  assert.deepStrictEqual(await playlistNames(), ['Playlist Nova', 'Playlist Antiga']);
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(React.createElement(App));
+  });
+  try {
+    const root = tree.root;
+    await actAsync(async () => findButtonByText(root, 'Playlists').props.onPress());
+    await actAsync(async () => findButtonByText(root, 'Playlist Antiga').props.onPress());
+    assert.deepStrictEqual(
+      await playlistNames(),
+      ['Playlist Nova', 'Playlist Antiga'],
+      'Só abrir a playlist não muda a ordem'
+    );
+
+    await actAsync(async () => findButtonByText(root, 'Faixa up_2').props.onPress());
+    assert.strictEqual(mockPlayer.getActiveTrack().id, 'up_2');
+    assert.deepStrictEqual(await playlistNames(), ['Playlist Antiga', 'Playlist Nova']);
+
+    await actAsync(async () => findButtonByText(root, 'Playlists').props.onPress());
+    const text = getAllText(root);
+    assert.ok(text.indexOf('Playlist Antiga') < text.indexOf('Playlist Nova'), 'A UI reflete a ordem');
+  } finally {
+    await actAsync(async () => tree.unmount());
+  }
 });
