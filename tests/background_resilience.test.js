@@ -66,6 +66,33 @@ test('Item 5b: backgroundTimer agenda no módulo nativo SonaryStreamProxy, dispa
   backgroundTimer.cancelBackgroundTimer(handle);
 });
 
+test('Item 5b: fallback JS do backgroundTimer mantém o event loop ativo enquanto aguardado e limpa em cancelAllBackgroundTimers', async () => {
+  delete NativeModules.SonaryStreamProxy;
+  const backgroundTimer = require('../services/backgroundTimer');
+  backgroundTimer.resetBackgroundTimerForTest();
+
+  // Sem .unref(), Promises aguardando apenas o timer não disparam beforeExit prematuro no Node 22
+  let capturedHandle = null;
+  let hadRefWhilePending = false;
+  await new Promise((resolve) => {
+    capturedHandle = backgroundTimer.scheduleBackgroundTimer(resolve, 10);
+    hadRefWhilePending =
+      typeof capturedHandle.jsTimer?.hasRef === 'function'
+        ? capturedHandle.jsTimer.hasRef()
+        : true;
+  });
+  assert.strictEqual(capturedHandle.kind, 'js');
+  assert.strictEqual(hadRefWhilePending, true, 'JS fallback timer não pode usar unref()');
+
+  let leakedFired = false;
+  backgroundTimer.scheduleBackgroundTimer(() => {
+    leakedFired = true;
+  }, 15);
+  backgroundTimer.cancelAllBackgroundTimers();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.strictEqual(leakedFired, false, 'cancelAllBackgroundTimers deve cancelar timers JS pendentes');
+});
+
 test('Item 5b: SonaryStreamProxyModule Kotlin gera scheduleTimer, cancelTimer, evento SonaryBackgroundTimerFired e limpa jobs em invalidate()', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonary-proxy-timers-'));
   try {

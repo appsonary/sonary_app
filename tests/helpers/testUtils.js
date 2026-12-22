@@ -12,6 +12,7 @@ const googleSignInMock = require('../mocks/googleSignInMock');
 const { invalidateDatabaseCaches } = require('../../services/database');
 const { clearStorageCache } = require('../../services/storage');
 const { resetBackHandlersForTest } = require('../../services/backNavigation');
+const { resetBackgroundTimerForTest } = require('../../services/backgroundTimer');
 const { resetNetworkStatusForTest } = require('../../services/networkStatus');
 const { resetHeadCacheForTest } = require('../../services/headCache');
 const { resetDevModeForTest } = require('../../services/devMode');
@@ -180,6 +181,7 @@ function resetAllMocks() {
   BackHandler.__reset();
   Keyboard.__reset();
   resetBackHandlersForTest();
+  resetBackgroundTimerForTest();
   notificationsMock.__reset();
   netInfoMock.__resetState();
   resetNetworkStatusForTest();

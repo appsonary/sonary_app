@@ -19,6 +19,7 @@ export interface BackgroundTimerHandle {
 
 let seq = 1;
 const pendingNativeCallbacks = new Map<string, () => void>();
+const activeJsTimers = new Set<BackgroundTimerHandle>();
 let activeNativeModuleRef: NativeBackgroundTimerModule | null = null;
 let eventSub: { remove: () => void } | null = null;
 
@@ -107,13 +108,16 @@ export function scheduleBackgroundTimer(
     cancelled: false,
   };
   const jsTimer = setTimeout(() => {
+    activeJsTimers.delete(handle);
+    handle.jsTimer = undefined;
     if (!handle.cancelled) {
       handle.cancelled = true;
       callback();
     }
   }, safeDelay);
-  (jsTimer as { unref?: () => void }).unref?.();
+  // Não chamar unref(): callers aguardam Promises resolvidas por este timer (evita beforeExit no Node 22)
   handle.jsTimer = jsTimer;
+  activeJsTimers.add(handle);
   return handle;
 }
 
@@ -131,6 +135,7 @@ export function cancelBackgroundTimer(
     }
     return;
   }
+  activeJsTimers.delete(handle);
   if (handle.jsTimer !== undefined) {
     clearTimeout(handle.jsTimer);
     handle.jsTimer = undefined;
@@ -139,6 +144,9 @@ export function cancelBackgroundTimer(
 
 export function cancelAllBackgroundTimers(): void {
   pendingNativeCallbacks.clear();
+  for (const handle of Array.from(activeJsTimers)) {
+    cancelBackgroundTimer(handle);
+  }
   try {
     getNativeTimerModule()?.cancelAllTimers?.();
   } catch {
@@ -148,6 +156,9 @@ export function cancelAllBackgroundTimers(): void {
 
 export function resetBackgroundTimerForTest(): void {
   pendingNativeCallbacks.clear();
+  for (const handle of Array.from(activeJsTimers)) {
+    cancelBackgroundTimer(handle);
+  }
   try {
     eventSub?.remove();
   } catch {
