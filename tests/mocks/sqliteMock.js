@@ -331,6 +331,19 @@ class InMemorySQLiteDatabase {
       return { lastInsertRowId: 0, changes: existed ? 1 : 0 };
     }
 
+    // 12c. App settings delete by prefix
+    if (cleanSql.includes('DELETE FROM app_settings WHERE substr(key, 1, ?) = ?')) {
+      const [len, prefix] = params;
+      let changes = 0;
+      for (const key of [...this.appSettings.keys()]) {
+        if (key.slice(0, len) === prefix) {
+          this.appSettings.delete(key);
+          changes += 1;
+        }
+      }
+      return { lastInsertRowId: 0, changes };
+    }
+
     // 13. Lyrics cache insert or replace
     if (cleanSql.includes('INSERT OR REPLACE INTO lyrics_cache')) {
       const [trackId, type, payload, updatedAt] = params;
@@ -723,6 +736,12 @@ class InMemorySQLiteDatabase {
         if (a.position !== b.position) return a.position - b.position;
         return a.createdAt - b.createdAt;
       });
+    }
+
+    // 9a. App settings keys by prefix
+    if (cleanSql.includes('SELECT key FROM app_settings WHERE substr(key, 1, ?) = ?')) {
+      const [len, prefix] = params;
+      return [...this.appSettings.keys()].filter((k) => k.slice(0, len) === prefix).map((key) => ({ key }));
     }
 
     // 9. App settings batch (WHERE key IN (...))

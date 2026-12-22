@@ -1938,6 +1938,37 @@ export async function setAppSetting(key: string, value: string): Promise<void> {
   );
 }
 
+/** Remove a chave (em vez de gravar valor vazio, que deixaria a linha para trás). */
+export async function deleteAppSetting(key: string): Promise<void> {
+  if (!key) return;
+  await initDatabase();
+  const db = await getDatabase();
+  await db.runAsync(`DELETE FROM app_settings WHERE key = ?;`, [key]);
+}
+
+/**
+ * Remove todas as chaves que começam com `prefix`. Usa substr em vez de LIKE: o `_` das chaves
+ * seria curinga no LIKE.
+ */
+export async function deleteAppSettingsWithPrefix(prefix: string): Promise<void> {
+  if (!prefix) return;
+  await initDatabase();
+  const db = await getDatabase();
+  await db.runAsync(`DELETE FROM app_settings WHERE substr(key, 1, ?) = ?;`, [prefix.length, prefix]);
+}
+
+/** Lista as chaves que começam com `prefix` (sem os valores). */
+export async function listAppSettingKeysWithPrefix(prefix: string): Promise<string[]> {
+  if (!prefix) return [];
+  await initDatabase();
+  const db = await getDatabase();
+  const rows = await db.getAllAsync<{ key: string }>(
+    `SELECT key FROM app_settings WHERE substr(key, 1, ?) = ?;`,
+    [prefix.length, prefix]
+  );
+  return rows.map((r) => r.key).filter((k) => typeof k === 'string');
+}
+
 /* ==========================================================================
    BACKUP SNAPSHOT EXPORT & ATOMIC IMPORT (SUPER SEED)
    ========================================================================== */

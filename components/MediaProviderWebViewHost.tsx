@@ -1,7 +1,12 @@
 /**
  * Host invisível (0x0) que executa o bundle.js da extensão de MediaProvider
- * dentro de uma WebView isolada (incognito, sem acesso a arquivos, CSP default-src 'none')
+ * dentro de uma WebView isolada (sem cache, cookies ou acesso a arquivos, CSP default-src 'none')
  * comunicando-se exclusivamente via JSON-RPC + ponte controlada host.fetch.
+ *
+ * NÃO usar `incognito`: no Android ele chama `CookieManager.removeAllCookies` (único por processo)
+ * a cada montagem. Como esta sandbox remonta sozinha na recuperação (`reloadNonce`), isso apagava
+ * o login da WebView de importação externa no meio da leitura das playlists. A sandbox não
+ * precisa de cookies: roda em about:blank e não faz rede própria (tudo passa por host.fetch).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -788,7 +793,7 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
         allowUniversalAccessFromFileURLs={false}
         thirdPartyCookiesEnabled={false}
         sharedCookiesEnabled={false}
-        incognito={true}
+        cacheEnabled={false}
         setSupportMultipleWindows={false}
         onShouldStartLoadWithRequest={(req) => req.url === 'about:blank'}
         onMessage={(event: WebViewMessageEvent) => {

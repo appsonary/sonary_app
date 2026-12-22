@@ -306,12 +306,14 @@ class SonaryPlaylistImportCancelReceiver : BroadcastReceiver() {
   'SonaryPlaylistImportModule.kt': `package com.sonarypro.app.playlistimport
 
 import android.content.Intent
+import android.webkit.CookieManager
 import androidx.core.content.ContextCompat
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.lang.ref.WeakReference
 
@@ -381,6 +383,31 @@ class SonaryPlaylistImportModule(
     }
     SonaryPlaylistImportService.cancelProgressNotification(reactContext)
     promise.resolve(null)
+  }
+
+  /**
+   * Apaga os cookies das WebViews do app (CookieManager é único por processo).
+   * Encerra a sessão do serviço externo de importação sem depender do modo incognito,
+   * que apaga os cookies a cada WebView montada e derrubava a sessão no meio da leitura.
+   */
+  @ReactMethod
+  fun clearWebSessionCookies(promise: Promise) {
+    UiThreadUtil.runOnUiThread {
+      try {
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.removeAllCookies { removed ->
+          try {
+            cookieManager.flush()
+          } catch (_: Throwable) {
+            // ignore
+          }
+          promise.resolve(removed)
+        }
+      } catch (_: Throwable) {
+        // WebView ausente/desabilitada no aparelho: não há cookies a apagar
+        promise.resolve(false)
+      }
+    }
   }
 
   @ReactMethod
@@ -615,4 +642,5 @@ const withPlaylistImportFGS = (config) => {
 withPlaylistImportFGS.applyPlaylistImportFGSPatches = applyPlaylistImportFGSPatches;
 withPlaylistImportFGS.patchMainApplicationString = patchMainApplicationString;
 withPlaylistImportFGS.patchAndroidManifestString = patchAndroidManifestString;
+withPlaylistImportFGS.KOTLIN_FILES = KOTLIN_FILES;
 module.exports = withPlaylistImportFGS;

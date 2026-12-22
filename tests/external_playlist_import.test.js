@@ -1919,7 +1919,7 @@ test('Background import: minimizing modal during Phase 2 unmounts WebView, keeps
       appTree.root.findByProps({ testID: 'external-import-finish-btn' }).props.onPress();
     });
     assert.strictEqual(getExternalImportJobSnapshot(), null);
-    assert.strictEqual(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY), '');
+    assert.strictEqual(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY), null, 'a linha do job é apagada, sem valor vazio para trás');
 
     await actAsync(async () => {
       appTree.unmount();

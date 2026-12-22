@@ -373,6 +373,8 @@ import {
   hydrateExternalImportJob,
   subscribeExternalImportJob,
 } from './services/externalImportQueue';
+import { clearStaleImportWebSessionOnBoot } from './services/importWebSession';
+import { cleanupImportReadProgressOnBoot } from './services/importReadProgress';
 import { UpdateModal } from './components/UpdateModal';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import {
@@ -2906,6 +2908,10 @@ export default function App() {
       }, isFastTestBoot ? 0 : 800);
 
       scheduleBootTimer(() => {
+        // Login de importação externa que sobrou de um processo encerrado no meio da sessão
+        void clearStaleImportWebSessionOnBoot();
+        // Leitura de importação vencida, já virada job da Fase 2 ou órfã
+        void cleanupImportReadProgressOnBoot();
         void syncAndCleanStorage()
           .then((changed) => {
             if (changed && isMounted) {

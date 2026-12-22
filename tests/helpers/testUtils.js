@@ -24,6 +24,7 @@ const { resetAuthForTest } = require('../../services/auth');
 const { resetSupporterFlowForTest } = require('../../services/supporterFlow');
 const { setAuthApiBaseUrlForTest, setAuthEnabledForTest } = require('../../services/authApi');
 const { resetExternalImportQueueForTests } = require('../../services/externalImportQueue');
+const { resetImportReadProgressForTest } = require('../../services/importReadProgress');
 
 /**
  * Flush all microtasks, timers and pending promises within act()
@@ -197,6 +198,7 @@ function resetAllMocks() {
   resetSupporterFlowForTest();
   delete global.__webBrowserMock;
   resetExternalImportQueueForTests();
+  resetImportReadProgressForTest();
   NativeEventEmitter.__reset();
   delete NativeModules.SonaryPlaylistImportService;
 }

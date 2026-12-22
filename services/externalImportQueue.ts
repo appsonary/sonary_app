@@ -18,11 +18,14 @@ import {
 import {
   addTrackToPlaylist,
   createPlaylist,
+  deleteAppSetting,
   FAVORITES_PLAYLIST_ID,
   getAppSetting,
   setAppSetting,
 } from './database';
 import { isCurrentlyOffline, subscribeNetworkStatus } from './networkStatus';
+import { isMediaProviderBooting, subscribeMediaProviderState } from './mediaProvider';
+import { cancelBackgroundTimer, scheduleBackgroundTimer } from './backgroundTimer';
 import {
   matchExternalTracks,
   MatchExternalTracksOptions,
@@ -53,6 +56,42 @@ export interface ReviewTrackItem {
   status: 'low_confidence' | 'not_found';
   alternatives: TrackSummary[];
   resolvedTrackId?: string;
+  /** A busca falhou em todas as tentativas (rede/fonte): a faixa pode existir, só não foi possível buscar */
+  searchFailed?: boolean;
+}
+
+/**
+ * Política de novas tentativas da Fase 2. Falha de busca (timeout, rede, fonte recarregando) não é
+ * "música não encontrada": a faixa volta para a fila e só vai para a revisão após esgotar as tentativas.
+ */
+export interface ExternalImportRetryPolicy {
+  /** Tentativas por faixa contando a primeira; ao esgotar vai para a revisão com `searchFailed`. */
+  maxSearchAttempts: number;
+  /** Espera antes de cada nova rodada das faixas que falharam (índice = rodada - 1; repete o último). */
+  retryRoundDelaysMs: number[];
+  /** Erros seguidos que indicam a fonte fora do ar: interrompe a rodada sem gastar tentativas. */
+  outageErrorThreshold: number;
+  /** Espera após cada queda seguida da fonte (repete o último); acorda antes se a fonte voltar. */
+  outageBackoffMs: number[];
+  /** Quedas seguidas sem nenhum sucesso até pausar o job (retoma quando a fonte volta ou no app). */
+  maxOutageStreak: number;
+}
+
+export const DEFAULT_EXTERNAL_IMPORT_RETRY_POLICY: ExternalImportRetryPolicy = {
+  maxSearchAttempts: 3,
+  retryRoundDelaysMs: [2000, 8000],
+  outageErrorThreshold: 4,
+  outageBackoffMs: [5000, 15000, 30000, 60000],
+  maxOutageStreak: 6,
+};
+
+export type ExternalImportPauseReason = 'offline' | 'provider_unresponsive';
+
+export interface ExternalImportRetryState {
+  /** `retrying`: nova rodada das faixas que falharam; `waiting_provider`: fonte fora do ar. */
+  kind: 'retrying' | 'waiting_provider';
+  pendingCount: number;
+  until: number;
 }
 
 export interface PersistedImportPlaylistJob {
@@ -73,6 +112,8 @@ export interface PersistedImportPlaylistJob {
   matchedTrackIds?: string[];
   matchedCount: number;
   status: 'pending' | 'matching' | 'done';
+  /** Tentativas de busca que falharam por índice de `tracks` (só faixas ainda pendentes) */
+  retryAttempts?: Record<string, number>;
 }
 
 export interface ExternalImportJobState {
@@ -90,6 +131,10 @@ export interface ExternalImportJobState {
   warnings: string[];
   createdAt: number;
   updatedAt: number;
+  /** Motivo da pausa atual (`paused_offline`); ausente quando rodando */
+  pauseReason?: ExternalImportPauseReason;
+  /** Espera em andamento antes de nova tentativa (somente em memória) */
+  retryState?: ExternalImportRetryState | null;
 }
 
 export interface StartExternalImportPlaylistInput {
@@ -114,6 +159,7 @@ export interface ExternalImportJobHooks {
   hasMediaProvider?: boolean;
   onPlaylistsUpdated?: () => void;
   matchOptionsOverride?: Partial<MatchExternalTracksOptions>;
+  retryPolicyOverride?: Partial<ExternalImportRetryPolicy>;
 }
 
 interface NativePlaylistImportServiceSpec {
@@ -144,6 +190,8 @@ let activeHooks: ExternalImportJobHooks = {};
 let attachedNativeModule: NativePlaylistImportServiceSpec | null = null;
 let nativeEventSub: { remove?: () => void } | null = null;
 let networkUnsub: (() => void) | null = null;
+let providerUnsub: (() => void) | null = null;
+let retryWaitWake: (() => void) | null = null;
 const resolvePlaylistLocks = new Map<string, Promise<{ id: string; name: string }>>();
 
 const listeners = new Set<ExternalImportJobListener>();
@@ -225,6 +273,69 @@ function isProviderReady(): boolean {
   return isMediaProviderAvailable();
 }
 
+function getRetryPolicy(): ExternalImportRetryPolicy {
+  return { ...DEFAULT_EXTERNAL_IMPORT_RETRY_POLICY, ...activeHooks.retryPolicyOverride };
+}
+
+function pickDelay(delays: readonly number[], round: number): number {
+  if (delays.length === 0) return 0;
+  return Math.max(0, delays[Math.min(Math.max(0, round), delays.length - 1)] || 0);
+}
+
+/** Acorda a espera de nova tentativa em andamento (cancelar, pausar ou novo job). */
+function wakeRetryWait(): void {
+  const wake = retryWaitWake;
+  retryWaitWake = null;
+  wake?.();
+}
+
+/**
+ * Espera antes de nova tentativa sem segurar a fila: termina antes ao cancelar/pausar e,
+ * com `wakeOnProviderReady`, assim que a fonte termina de recarregar (novo registro).
+ */
+function waitBeforeRetry(ms: number, wakeOnProviderReady: boolean): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cancelBackgroundTimer(handle);
+      unsubscribe?.();
+      if (retryWaitWake === finish) retryWaitWake = null;
+      resolve();
+    };
+    const handle = scheduleBackgroundTimer(finish, ms);
+    retryWaitWake = finish;
+    if (wakeOnProviderReady) {
+      unsubscribe = subscribeMediaProviderState((hasProvider) => {
+        if (hasProvider && !isMediaProviderBooting()) finish();
+      });
+    }
+  });
+}
+
+/**
+ * A fonte que não respondia continua registrada (só recarrega a sandbox): a rede e o app não
+ * mudam de estado, então a retomada vem do novo registro do provedor.
+ */
+function ensureProviderListenerAttached(): void {
+  if (providerUnsub) return;
+  providerUnsub = subscribeMediaProviderState((hasProvider) => {
+    if (
+      hasProvider &&
+      !isMediaProviderBooting() &&
+      currentJob?.status === 'paused_offline' &&
+      currentJob.pauseReason === 'provider_unresponsive' &&
+      !isOfflineNow() &&
+      isProviderReady()
+    ) {
+      void resumeCurrentJobIfEligible();
+    }
+  });
+}
+
 function sanitizeSafeHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -287,11 +398,31 @@ function cloneReviewItem(item: ReviewTrackItem): ReviewTrackItem {
       ? item.alternatives.map(sanitizeTrackSummary)
       : [],
     ...(item.resolvedTrackId ? { resolvedTrackId: item.resolvedTrackId } : {}),
+    ...(item.searchFailed ? { searchFailed: true } : {}),
   };
 }
 
+function sanitizeRetryAttempts(
+  raw: unknown,
+  trackCount: number
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const idx = Number(key);
+    const attempts = Math.floor(Number(value));
+    if (Number.isInteger(idx) && idx >= 0 && idx < trackCount && attempts > 0) {
+      out[String(idx)] = attempts;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function clonePlaylistJob(pl: PersistedImportPlaylistJob): PersistedImportPlaylistJob {
+  const tracks = Array.isArray(pl.tracks) ? pl.tracks : [];
+  const retryAttempts = sanitizeRetryAttempts(pl.retryAttempts, tracks.length);
   return {
+    ...(retryAttempts ? { retryAttempts } : {}),
     externalId: pl.externalId,
     name: pl.name,
     description: pl.description ?? null,
@@ -325,7 +456,15 @@ function cloneJobState(job: ExternalImportJobState | null): ExternalImportJobSta
     warnings: [...job.warnings],
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
+    ...(job.pauseReason ? { pauseReason: job.pauseReason } : {}),
+    ...(job.retryState ? { retryState: { ...job.retryState } } : {}),
   };
+}
+
+/** Grava o job sem o estado de espera (só faz sentido no processo atual). */
+function serializeJobForPersistence(job: ExternalImportJobState): string {
+  const { retryState: _retryState, ...persistable } = job;
+  return JSON.stringify(persistable);
 }
 
 function emitSnapshot(): void {
@@ -340,16 +479,14 @@ function emitSnapshot(): void {
 }
 
 function enqueuePersistJob(job: ExternalImportJobState | null): Promise<void> {
-  const payload = job ? JSON.stringify(cloneJobState(job)) : '';
+  const payload = job ? serializeJobForPersistence(cloneJobState(job)!) : null;
+  // Sem job, apaga a linha em vez de deixar um valor vazio para trás
+  const write = () =>
+    payload === null
+      ? deleteAppSetting(EXTERNAL_IMPORT_JOB_KEY)
+      : setAppSetting(EXTERNAL_IMPORT_JOB_KEY, payload);
   const next = persistChain
-    .then(
-      async () => {
-        await setAppSetting(EXTERNAL_IMPORT_JOB_KEY, payload);
-      },
-      async () => {
-        await setAppSetting(EXTERNAL_IMPORT_JOB_KEY, payload);
-      }
-    )
+    .then(write, write)
     .catch(() => {
       // Falha transitória de escrita não trava a fila
     });
@@ -414,6 +551,10 @@ function parsePersistedJob(raw: string | null): ExternalImportJobState | null {
         : [],
       createdAt: Number(parsed.createdAt) || Date.now(),
       updatedAt: Number(parsed.updatedAt) || Date.now(),
+      ...(status === 'paused_offline' &&
+      (parsed.pauseReason === 'offline' || parsed.pauseReason === 'provider_unresponsive')
+        ? { pauseReason: parsed.pauseReason }
+        : {}),
     };
   } catch {
     return null;
@@ -535,7 +676,10 @@ function pauseActiveRunForOffline(): void {
   if (!currentJob || currentJob.status !== 'running') return;
   pauseForOfflineRequested = true;
   activeAbortController?.abort();
+  wakeRetryWait();
   currentJob.status = 'paused_offline';
+  currentJob.pauseReason = 'offline';
+  currentJob.retryState = null;
   currentJob.updatedAt = Date.now();
   emitSnapshot();
   void enqueuePersistJob(currentJob);
@@ -545,15 +689,54 @@ function pauseActiveRunForOffline(): void {
 async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState> {
   ensureNativeEventListenerAttached();
   ensureNetworkListenerAttached();
+  ensureProviderListenerAttached();
 
   const job = currentJob;
   if (!job) {
     return createIdlePlaceholder();
   }
   const isStaleEpoch = () => !currentJob || currentJob !== job || startedEpoch !== jobEpoch;
+  const policy = getRetryPolicy();
 
   let tracksSinceCheckpoint = 0;
   let lastCheckpointAt = Date.now();
+  // Quedas seguidas da fonte sem nenhuma busca bem-sucedida entre elas
+  let outageStreak = 0;
+  let pauseForProviderUnresponsive = false;
+
+  const setRetryState = (state: ExternalImportRetryState | null) => {
+    if (isStaleEpoch()) return;
+    job.retryState = state;
+    job.updatedAt = Date.now();
+    emitSnapshot();
+  };
+
+  /** Espera a fonte voltar sem gastar tentativas das faixas; `false` quando deve pausar o job. */
+  const waitForProviderOutage = async (pendingCount: number): Promise<boolean> => {
+    outageStreak += 1;
+    if (outageStreak > policy.maxOutageStreak) {
+      pauseForProviderUnresponsive = true;
+      return false;
+    }
+    const delay = pickDelay(policy.outageBackoffMs, outageStreak - 1);
+    setRetryState({ kind: 'waiting_provider', pendingCount, until: Date.now() + delay });
+    await waitBeforeRetry(delay, true);
+    setRetryState(null);
+    return true;
+  };
+
+  const markPlaylistDone = async (pl: PersistedImportPlaylistJob) => {
+    pl.status = 'done';
+    delete pl.retryAttempts;
+    job.updatedAt = Date.now();
+    tracksSinceCheckpoint = 0;
+    lastCheckpointAt = Date.now();
+    await enqueuePersistJob(job);
+    if (pl.matchedCount > 0) {
+      activeHooks.onPlaylistsUpdated?.();
+    }
+    emitSnapshot();
+  };
 
   try {
     while (!isStaleEpoch()) {
@@ -589,9 +772,16 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       if (pendingTracks.length === 0) {
         pl.status = 'done';
+        delete pl.retryAttempts;
         job.updatedAt = Date.now();
         await enqueuePersistJob(job);
         emitSnapshot();
+        continue;
+      }
+
+      // Fonte recarregando a sandbox: as buscas falhariam na hora; espera o novo registro
+      if (isMediaProviderBooting()) {
+        if (!(await waitForProviderOutage(pendingTracks.length))) break;
         continue;
       }
 
@@ -622,28 +812,72 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         return playlistCreateLock;
       };
 
+      const syncReviewTargets = () => {
+        // Atualiza referências de review caso targetPlaylistId tenha sido criado depois de itens anteriores
+        if (!pl.targetPlaylistId) return;
+        for (const item of job.lowConfidenceItems) {
+          if (item.playlistExternalId === pl.externalId && !item.targetPlaylistId) {
+            item.targetPlaylistId = pl.targetPlaylistId;
+            item.targetPlaylistName = pl.targetPlaylistName;
+          }
+        }
+        for (const item of job.notFoundItems) {
+          if (item.playlistExternalId === pl.externalId && !item.targetPlaylistId) {
+            item.targetPlaylistId = pl.targetPlaylistId;
+            item.targetPlaylistName = pl.targetPlaylistName;
+          }
+        }
+      };
+
+      const pushNotFound = (originalIdx: number, source: ExternalTrackCandidate, searchFailed: boolean) => {
+        const reviewKey = `${pl.externalId}:nf:${nextIdx}:${originalIdx}:${source.title}`;
+        if (job.notFoundItems.some((i) => i.key === reviewKey)) return;
+        job.notFoundItems.push({
+          key: reviewKey,
+          playlistExternalId: pl.externalId,
+          targetPlaylistId: pl.targetPlaylistId,
+          targetPlaylistName: pl.targetPlaylistName,
+          source: sanitizeCandidate(source),
+          status: 'not_found',
+          alternatives: [],
+          ...(searchFailed ? { searchFailed: true } : {}),
+        });
+      };
+
       const controller = new AbortController();
       activeAbortController = controller;
+
+      let consecutiveErrors = 0;
+      let outageDetected = false;
+      let passHadSuccess = false;
 
       const batch = await matchExternalTracks(pendingTracks, {
         ...activeHooks.matchOptionsOverride,
         signal: controller.signal,
-        shouldCancel: () => isStaleEpoch() || cancelRequested || pauseForOfflineRequested,
+        shouldCancel: () =>
+          isStaleEpoch() || cancelRequested || pauseForOfflineRequested || outageDetected,
         onTrackResolved: async (localIdx: number, result: TrackMatchResult) => {
           if (isStaleEpoch() || cancelRequested || pauseForOfflineRequested) {
             return;
           }
 
-          // Se falhou por queda de rede/ausência de provedor, pausa sem descartar a faixa
-          if (
-            result.status === 'not_found' &&
-            result.error &&
-            (isOfflineNow() || !isProviderReady())
-          ) {
-            pauseForOfflineRequested = true;
-            controller.abort();
+          // Falha de busca (timeout, rede, fonte recarregando) não é "não encontrada":
+          // a faixa continua pendente e volta na próxima rodada.
+          if (result.error) {
+            if (isOfflineNow() || !isProviderReady()) {
+              pauseForOfflineRequested = true;
+              controller.abort();
+              return;
+            }
+            consecutiveErrors += 1;
+            if (!outageDetected && consecutiveErrors >= policy.outageErrorThreshold) {
+              outageDetected = true;
+              controller.abort();
+            }
             return;
           }
+          consecutiveErrors = 0;
+          passHadSuccess = true;
 
           const originalIdx = pendingOriginalIndices[localIdx];
           if (originalIdx === undefined || resolvedSet.has(originalIdx)) {
@@ -698,41 +932,19 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
               });
             }
           } else {
-            const reviewKey = `${pl.externalId}:nf:${nextIdx}:${originalIdx}:${result.source.title}`;
-            if (!job.notFoundItems.some((i) => i.key === reviewKey)) {
-              job.notFoundItems.push({
-                key: reviewKey,
-                playlistExternalId: pl.externalId,
-                targetPlaylistId: pl.targetPlaylistId,
-                targetPlaylistName: pl.targetPlaylistName,
-                source: sanitizeCandidate(result.source),
-                status: 'not_found',
-                alternatives: [],
-              });
-            }
+            pushNotFound(originalIdx, result.source, false);
           }
 
           if (isStaleEpoch()) {
             return;
           }
 
-          // Atualiza referências de review caso targetPlaylistId tenha sido criado depois de itens anteriores
-          if (pl.targetPlaylistId) {
-            for (const item of job.lowConfidenceItems) {
-              if (item.playlistExternalId === pl.externalId && !item.targetPlaylistId) {
-                item.targetPlaylistId = pl.targetPlaylistId;
-                item.targetPlaylistName = pl.targetPlaylistName;
-              }
-            }
-            for (const item of job.notFoundItems) {
-              if (item.playlistExternalId === pl.externalId && !item.targetPlaylistId) {
-                item.targetPlaylistId = pl.targetPlaylistId;
-                item.targetPlaylistName = pl.targetPlaylistName;
-              }
-            }
-          }
+          syncReviewTargets();
 
           resolvedSet.add(originalIdx);
+          if (pl.retryAttempts) {
+            delete pl.retryAttempts[String(originalIdx)];
+          }
           pl.resolvedIndices = Array.from(resolvedSet).sort((a, b) => a - b);
           job.currentTrackTitle = result.source.title || '';
           job.updatedAt = Date.now();
@@ -761,29 +973,83 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         break;
       }
 
-      if (cancelRequested || pauseForOfflineRequested || batch.cancelled) {
+      if (cancelRequested || pauseForOfflineRequested) {
         break;
       }
 
-      if (pl.resolvedIndices.length >= pl.tracks.length) {
-        pl.status = 'done';
-        job.updatedAt = Date.now();
-        tracksSinceCheckpoint = 0;
-        lastCheckpointAt = Date.now();
-        await enqueuePersistJob(job);
-        if (pl.matchedCount > 0) {
-          activeHooks.onPlaylistsUpdated?.();
-        }
-        emitSnapshot();
+      if (passHadSuccess) {
+        outageStreak = 0;
       }
+
+      if (pl.resolvedIndices.length >= pl.tracks.length) {
+        await markPlaylistDone(pl);
+        continue;
+      }
+
+      if (outageDetected) {
+        // Fonte fora do ar: nenhuma tentativa é gasta; espera e repete as faixas pendentes
+        await enqueuePersistJob(job);
+        if (!(await waitForProviderOutage(pl.tracks.length - pl.resolvedIndices.length))) break;
+        continue;
+      }
+
+      if (batch.cancelled) {
+        break;
+      }
+
+      // Rodada completa com falhas isoladas: conta a tentativa de cada faixa ainda pendente.
+      // Ao esgotar, vai para a revisão marcada como "busca falhou" (a pessoa ainda pode buscar à mão).
+      const attempts: Record<string, number> = { ...(pl.retryAttempts || {}) };
+      let highestAttempt = 0;
+      for (const originalIdx of pendingOriginalIndices) {
+        if (resolvedSet.has(originalIdx)) continue;
+        const key = String(originalIdx);
+        const nextAttempt = (attempts[key] || 0) + 1;
+        if (nextAttempt >= policy.maxSearchAttempts) {
+          delete attempts[key];
+          pushNotFound(originalIdx, pl.tracks[originalIdx], true);
+          resolvedSet.add(originalIdx);
+        } else {
+          attempts[key] = nextAttempt;
+          highestAttempt = Math.max(highestAttempt, nextAttempt);
+        }
+      }
+      if (Object.keys(attempts).length > 0) {
+        pl.retryAttempts = attempts;
+      } else {
+        delete pl.retryAttempts;
+      }
+      syncReviewTargets();
+      pl.resolvedIndices = Array.from(resolvedSet).sort((a, b) => a - b);
+      job.updatedAt = Date.now();
+      await enqueuePersistJob(job);
+      emitSnapshot();
+      notifyNativeProgress(job, false);
+
+      if (pl.resolvedIndices.length >= pl.tracks.length) {
+        await markPlaylistDone(pl);
+        continue;
+      }
+
+      const delay = pickDelay(policy.retryRoundDelaysMs, highestAttempt - 1);
+      setRetryState({
+        kind: 'retrying',
+        pendingCount: pl.tracks.length - pl.resolvedIndices.length,
+        until: Date.now() + delay,
+      });
+      await waitBeforeRetry(delay, false);
+      setRetryState(null);
     }
 
     if (isStaleEpoch()) {
       return cloneJobState(currentJob) || createIdlePlaceholder();
     }
 
+    job.retryState = null;
+
     if (cancelRequested) {
       job.status = 'cancelled';
+      delete job.pauseReason;
       job.updatedAt = Date.now();
       await enqueuePersistJob(job);
       await notifyNativeStop();
@@ -794,8 +1060,19 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       return cloneJobState(job)!;
     }
 
+    if (pauseForProviderUnresponsive && !pauseForOfflineRequested) {
+      job.status = 'paused_offline';
+      job.pauseReason = 'provider_unresponsive';
+      job.updatedAt = Date.now();
+      await enqueuePersistJob(job);
+      await notifyNativeStop();
+      emitSnapshot();
+      return cloneJobState(job)!;
+    }
+
     if (pauseForOfflineRequested || isOfflineNow() || !isProviderReady()) {
       job.status = 'paused_offline';
+      job.pauseReason = 'offline';
       job.updatedAt = Date.now();
       await enqueuePersistJob(job);
       await notifyNativeStop();
@@ -804,6 +1081,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
     }
 
     job.status = 'completed';
+    delete job.pauseReason;
     job.updatedAt = Date.now();
     await enqueuePersistJob(job);
     if (job.tracksImported > 0) {
@@ -848,6 +1126,7 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   if (isOfflineNow() || !isProviderReady()) {
     if (currentJob.status !== 'paused_offline') {
       currentJob.status = 'paused_offline';
+      currentJob.pauseReason = 'offline';
       currentJob.updatedAt = Date.now();
       void enqueuePersistJob(currentJob);
       void notifyNativeStop();
@@ -859,6 +1138,8 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   cancelRequested = false;
   pauseForOfflineRequested = false;
   currentJob.status = 'running';
+  delete currentJob.pauseReason;
+  currentJob.retryState = null;
   currentJob.updatedAt = Date.now();
   lastNotificationSentAt = 0;
   lastNotifiedPlaylistIdx = -1;
@@ -900,6 +1181,7 @@ export async function startExternalImportJob(
   // Cancela e aguarda execução anterior caso exista (evita mutação cross-job em workers pendentes)
   const prevRun = activeRunPromise;
   jobEpoch += 1;
+  wakeRetryWait();
   if (activeAbortController) {
     cancelRequested = true;
     activeAbortController.abort();
@@ -945,6 +1227,7 @@ export async function startExternalImportJob(
     sourceId: String(input.sourceId || '').trim(),
     sourceName: String(input.sourceName || 'Serviço externo').trim(),
     status: isOfflineNow() || !isProviderReady() ? 'paused_offline' : 'running',
+    ...(isOfflineNow() || !isProviderReady() ? { pauseReason: 'offline' as const } : {}),
     playlists,
     activePlaylistIndex: 0,
     currentTrackTitle: '',
@@ -1032,6 +1315,7 @@ export async function cancelExternalImportJob(): Promise<void> {
   if (currentJob.status === 'running') {
     cancelRequested = true;
     activeAbortController?.abort();
+    wakeRetryWait();
     if (activeRunPromise) {
       await activeRunPromise;
       return;
@@ -1040,6 +1324,8 @@ export async function cancelExternalImportJob(): Promise<void> {
 
   if (currentJob.status === 'running' || currentJob.status === 'paused_offline') {
     currentJob.status = 'cancelled';
+    delete currentJob.pauseReason;
+    currentJob.retryState = null;
     currentJob.updatedAt = Date.now();
     await enqueuePersistJob(currentJob);
     await notifyNativeStop();
@@ -1166,6 +1452,7 @@ export async function dismissExternalImportJob(): Promise<void> {
     await cancelExternalImportJob();
   }
   jobEpoch += 1;
+  wakeRetryWait();
   currentJob = null;
   cancelRequested = false;
   pauseForOfflineRequested = false;
@@ -1194,6 +1481,9 @@ export function resetExternalImportMemoryOnlyForTests(): void {
   attachedNativeModule = null;
   networkUnsub?.();
   networkUnsub = null;
+  providerUnsub?.();
+  providerUnsub = null;
+  wakeRetryWait();
   resolvePlaylistLocks.clear();
   emitSnapshot();
 }
