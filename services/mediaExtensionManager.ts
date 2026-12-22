@@ -12,6 +12,10 @@ import {
   setInstalledExtensionRangeParamHosts,
   setMediaProviderBooting,
 } from './mediaProvider';
+import {
+  cancelBackgroundTimer,
+  scheduleBackgroundTimer,
+} from './backgroundTimer';
 import { isCurrentlyOffline, reportNetworkSample } from './networkStatus';
 import { sha256Hex } from './sha256';
 import { compareSemver } from './updater';
@@ -1172,7 +1176,8 @@ export async function executeExtensionFetch(
   url: string,
   init: ExtensionFetchInit = {},
   timeoutMs: number = DEFAULT_EXTENSION_FETCH_TIMEOUT_MS,
-  allowedHostsOverride?: readonly string[]
+  allowedHostsOverride?: readonly string[],
+  externalSignal?: AbortSignal
 ): Promise<ExtensionFetchResponsePayload> {
   const allowedHosts =
     allowedHostsOverride ?? currentState.installed?.manifest.allowedHosts ?? [];
@@ -1197,11 +1202,23 @@ export async function executeExtensionFetch(
   const effectiveTimeout = Math.max(1000, Math.min(30_000, Number(timeoutMs) || DEFAULT_EXTENSION_FETCH_TIMEOUT_MS));
   const controller = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => {
+  let externallyAborted = false;
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = scheduleBackgroundTimer(() => {
     timedOut = true;
     controller.abort();
   }, effectiveTimeout);
-  (timer as { unref?: () => void }).unref?.();
 
   const startedAt = Date.now();
   try {
@@ -1239,15 +1256,18 @@ export async function executeExtensionFetch(
       bodyText,
     };
   } catch (err) {
-    const isAbort = timedOut || (err instanceof Error && err.name === 'AbortError');
-    reportNetworkSample({
-      durationMs: Date.now() - startedAt,
-      timedOut: isAbort,
-      networkError: !isAbort,
-    });
+    if (!externallyAborted) {
+      const isAbort = timedOut || (err instanceof Error && err.name === 'AbortError');
+      reportNetworkSample({
+        durationMs: Date.now() - startedAt,
+        timedOut: isAbort,
+        networkError: !isAbort,
+      });
+    }
     throw err;
   } finally {
-    clearTimeout(timer);
+    cancelBackgroundTimer(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 

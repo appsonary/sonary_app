@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
 import {
+  BackgroundTimerHandle,
+  cancelBackgroundTimer,
+  scheduleBackgroundTimer,
+} from './backgroundTimer';
+import {
   isMediaProviderAvailable,
   isMediaProviderBooting,
   subscribeMediaProviderState,
@@ -33,6 +38,7 @@ export const OFFLINE_UNAVAILABLE_OPACITY = 0.42;
 
 type NetworkListener = (snapshot: NetworkStatusSnapshot) => void;
 type ConnectionTypeListener = (connectionType: string) => void;
+type SilentReconnectListener = () => void;
 
 let currentStatus: NetworkStatus = 'online';
 let currentConnectionType: string = 'unknown';
@@ -40,15 +46,18 @@ let offlineCycleId = 0;
 let weakAlertId = 0;
 let lastWeakAlertAt = 0;
 let hasEverBeenOffline = false;
+let disconnectedAt: number | null = null;
+let wasNetInfoDisconnected = false;
 
 let isMonitorStarted = false;
 let netInfoUnsubscribe: (() => void) | null = null;
-let offlineDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let offlineDebounceTimer: BackgroundTimerHandle | null = null;
 let bufferingWeakTimer: ReturnType<typeof setTimeout> | null = null;
 let slowSampleTimestamps: number[] = [];
 
 const listeners = new Set<NetworkListener>();
 const connectionTypeListeners = new Set<ConnectionTypeListener>();
+const silentReconnectListeners = new Set<SilentReconnectListener>();
 
 function unrefTimer(timer: ReturnType<typeof setTimeout> | null): void {
   if (timer && typeof (timer as any).unref === 'function') {
@@ -58,7 +67,7 @@ function unrefTimer(timer: ReturnType<typeof setTimeout> | null): void {
 
 function clearOfflineDebounce(): void {
   if (offlineDebounceTimer) {
-    clearTimeout(offlineDebounceTimer);
+    cancelBackgroundTimer(offlineDebounceTimer);
     offlineDebounceTimer = null;
   }
 }
@@ -94,6 +103,16 @@ function notifyConnectionTypeListeners(connectionType: string): void {
   for (const listener of Array.from(connectionTypeListeners)) {
     try {
       listener(connectionType);
+    } catch {
+      // Isola falhas de assinantes individuais
+    }
+  }
+}
+
+function notifySilentReconnectListeners(): void {
+  for (const listener of Array.from(silentReconnectListeners)) {
+    try {
+      listener();
     } catch {
       // Isola falhas de assinantes individuais
     }
@@ -155,26 +174,42 @@ function handleNetInfoState(state: NetInfoState, immediateOffline: boolean = fal
   }
 
   if (isNetInfoOffline(state)) {
+    wasNetInfoDisconnected = true;
+    if (disconnectedAt === null) {
+      disconnectedAt = Date.now();
+    }
     if (currentStatus === 'offline') return;
     if (immediateOffline) {
       transitionToOffline();
       return;
     }
     if (!offlineDebounceTimer) {
-      offlineDebounceTimer = setTimeout(() => {
+      offlineDebounceTimer = scheduleBackgroundTimer(() => {
         offlineDebounceTimer = null;
         transitionToOffline();
       }, OFFLINE_DEBOUNCE_MS);
-      unrefTimer(offlineDebounceTimer);
     }
     return;
   }
 
   // Rede voltou ou está conectada
+  const prevDisconnectedAt = disconnectedAt;
+  const hadRealDisconnect = wasNetInfoDisconnected;
+  disconnectedAt = null;
+  wasNetInfoDisconnected = false;
   clearOfflineDebounce();
+
   if (currentStatus === 'offline') {
     transitionToOnline();
+  } else if (prevDisconnectedAt !== null && Date.now() - prevDisconnectedAt >= OFFLINE_DEBOUNCE_MS) {
+    // O prazo do debounce passou com a tela bloqueada sem o timer disparar: emite offline -> online completo
+    transitionToOffline();
+    transitionToOnline();
+  } else if (hadRealDisconnect) {
+    // Retorno real dentro do debounce: permite retomar áudio/fila sem exibir toast ou banner de offline
+    notifySilentReconnectListeners();
   }
+
   if (isNetInfoSlowCellular(state)) {
     triggerWeakSignal();
   } else if (currentStatus === 'weak') {
@@ -242,6 +277,18 @@ export function subscribeNetworkStatus(listener: NetworkListener): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+  };
+}
+
+/**
+ * Notifica retornos reais do NetInfo (desconectado -> conectado) ocorridos dentro da janela de
+ * debounce (sem transição visual para offline/toast), permitindo retomar reprodução presa.
+ */
+export function subscribeSilentReconnect(listener: SilentReconnectListener): () => void {
+  startNetworkMonitor();
+  silentReconnectListeners.add(listener);
+  return () => {
+    silentReconnectListeners.delete(listener);
   };
 }
 
@@ -405,7 +452,10 @@ export function resetNetworkStatusForTest(): void {
   weakAlertId = 0;
   lastWeakAlertAt = 0;
   hasEverBeenOffline = false;
+  disconnectedAt = null;
+  wasNetInfoDisconnected = false;
   slowSampleTimestamps = [];
   listeners.clear();
   connectionTypeListeners.clear();
+  silentReconnectListeners.clear();
 }

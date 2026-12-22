@@ -59,6 +59,16 @@ function patchTrackPlayerMusicService(projectRoot) {
     }
   }
 
+  if (!nextContent.includes('wakeMode = WakeMode.NETWORK')) {
+    const playerConfigRegex = /(PlayerConfig\s*\(\s*\r?\n([ \t]*)interceptPlayerActionsTriggeredExternally\s*=\s*true,)/;
+    if (playerConfigRegex.test(nextContent)) {
+      nextContent = nextContent.replace(
+        playerConfigRegex,
+        `$1\n$2wakeMode = WakeMode.NETWORK,`
+      );
+    }
+  }
+
   if (nextContent === content) return false;
   fs.writeFileSync(musicServicePath, nextContent, 'utf8');
   return true;

@@ -16,7 +16,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
-const { applyBlackSplashTheme } = require('../plugins/withAndroidStartupFix');
+const {
+  applyBlackSplashTheme,
+  patchMainApplicationOkHttpTimeouts,
+} = require('../plugins/withAndroidStartupFix');
 const { patchTrackPlayerMusicService } = require('../plugins/withTrackPlayerFGS');
 const { applyBackgroundDownloadPatches } = require('../plugins/withBackgroundDownloads');
 const { applyPlaylistImportFGSPatches } = require('../plugins/withPlaylistImportFGS');
@@ -319,6 +322,13 @@ if (fs.existsSync(mainApplicationPath)) {
       /(super\.onCreate\(\))/,
       `$1\n    DefaultDevLoadingViewImplementation.setDevLoadingEnabled(false)`
     );
+    modified = true;
+  }
+
+  // Timeouts finitos no OkHttpClientProvider padrão do React Native
+  const withOkHttp = patchMainApplicationOkHttpTimeouts(content);
+  if (withOkHttp !== content) {
+    content = withOkHttp;
     modified = true;
   }
 

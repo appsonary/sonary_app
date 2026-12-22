@@ -344,6 +344,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -359,6 +360,7 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.UUID
 
@@ -400,20 +402,31 @@ class ProxyRequestTrace(val acceptedAt: Long) {
 
 class SonaryStreamProxyServer(
   private val store: SonaryHeadCacheStore,
+  private val onNeedTailStream: ((videoId: String, forceRefresh: Boolean) -> Unit)? = null,
 ) {
   companion object {
-    private const val TAIL_AWAIT_TIMEOUT_MS = 12_000L
+    private const val TAIL_AWAIT_TIMEOUT_MS = 16_000L
+    private const val DIRECT_TAIL_AWAIT_TIMEOUT_MS = 7_500L
     private const val TAIL_CACHE_TTL_MS = 55L * 60L * 1000L // 55 min (< 1h do streamCache JS)
     private const val FAILED_TAIL_TTL_MS = 15_000L
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 15_000
+    private const val MISMATCHED_HEAD_TTL_MS = 15_000L
+    private const val CONNECT_TIMEOUT_MS = 7_000
+    private const val READ_TIMEOUT_MS = 8_000
     private const val STREAM_BUFFER_BYTES = 16 * 1024
-    private const val MAX_TAIL_CONTINUATIONS = 8
+    private const val MAX_TAIL_CONTINUATIONS = 16
+    private const val MAX_UPSTREAM_IO_RETRIES = 2
     private const val HTTP_RANGE_NOT_SATISFIABLE = 416
     private const val REQUEST_LOG_MAX = 60
     private val RANGE_REGEX = Regex("^bytes=(\\\\d+)-(\\\\d*)$", RegexOption.IGNORE_CASE)
     private val CONTENT_RANGE_TOTAL_REGEX = Regex("/(\\\\d+)$")
   }
+
+  private class ClientDisconnectedException(cause: Throwable) : IOException(cause)
+
+  private data class CopyStreamResult(
+    val written: Long,
+    val upstreamError: Throwable? = null,
+  )
 
   private class TailSlot(
     var deferred: CompletableDeferred<TailStreamInfo> = CompletableDeferred(),
@@ -425,6 +438,7 @@ class SonaryStreamProxyServer(
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val serverLock = Any()
   private val tailLock = Any()
+  private val mismatchedHeadAt = HashMap<String, Long>()
 
   @Volatile
   private var serverSocket: ServerSocket? = null
@@ -511,8 +525,9 @@ class SonaryStreamProxyServer(
     val safeId = SonaryHeadCacheStore.sanitizeId(videoId) ?: return
     synchronized(tailLock) {
       val prev = tailSlots[safeId]
+      // Nunca cancela um deferred pendente que o ExoPlayer já pode estar aguardando
       if (prev != null && !prev.deferred.isCompleted) {
-        prev.deferred.cancel()
+        return
       }
       tailSlots[safeId] = TailSlot()
     }
@@ -595,6 +610,7 @@ class SonaryStreamProxyServer(
         }
       }
       tailSlots.clear()
+      mismatchedHeadAt.clear()
     }
   }
 
@@ -733,6 +749,7 @@ class SonaryStreamProxyServer(
 
         val startOffset = req.rangeStart ?: 0L
         val entry = store.get(safeId, touch = true)
+        val isClientDisconnected: () -> Boolean = { isClientSocketDisconnected(sock, input) }
 
         if (entry != null && startOffset < entry.headSize) {
           serveHeadAndTail(
@@ -740,6 +757,7 @@ class SonaryStreamProxyServer(
             req = req,
             startOffset = startOffset,
             output = output,
+            isClientDisconnected = isClientDisconnected,
             trace = trace,
           )
         } else {
@@ -747,6 +765,7 @@ class SonaryStreamProxyServer(
             videoId = safeId,
             req = req,
             output = output,
+            isClientDisconnected = isClientDisconnected,
             trace = trace,
           )
         }
@@ -764,18 +783,41 @@ class SonaryStreamProxyServer(
     }
   }
 
+  private fun isClientSocketDisconnected(sock: Socket, input: BufferedInputStream): Boolean {
+    if (sock.isClosed || sock.isOutputShutdown || sock.isInputShutdown) return true
+    val prevTimeout = try { sock.soTimeout } catch (_: Throwable) { READ_TIMEOUT_MS }
+    return try {
+      sock.soTimeout = 1
+      input.mark(1)
+      val b = input.read()
+      if (b == -1) {
+        true
+      } else {
+        input.reset()
+        false
+      }
+    } catch (_: SocketTimeoutException) {
+      false
+    } catch (_: Throwable) {
+      true
+    } finally {
+      try { sock.soTimeout = prevTimeout } catch (_: Throwable) {}
+    }
+  }
+
   private suspend fun serveHeadAndTail(
     entry: HeadCacheEntry,
     req: ParsedRequest,
     startOffset: Long,
     output: OutputStream,
+    isClientDisconnected: () -> Boolean,
     trace: ProxyRequestTrace? = null,
   ) {
     val headBytes = FileInputStream(entry.headFile).use { it.readBytes() }
     val headLen = headBytes.size.toLong()
     if (headLen < SonaryHeadCacheStore.MIN_HEAD_BYTES) {
       store.remove(entry.videoId)
-      serveDirectTail(entry.videoId, req, output, trace)
+      serveDirectTail(entry.videoId, req, output, isClientDisconnected, trace)
       return
     }
 
@@ -784,7 +826,7 @@ class SonaryStreamProxyServer(
       startOffset >= headLen ||
       (knownTotal <= 0L && req.hasRangeHeader && (startOffset > 0L || req.rangeEnd != null))
     ) {
-      serveDirectTail(entry.videoId, req, output, trace)
+      serveDirectTail(entry.videoId, req, output, isClientDisconnected, trace)
       return
     }
     trace?.branch = "head"
@@ -851,6 +893,8 @@ class SonaryStreamProxyServer(
       return
     }
 
+    if (isClientDisconnected()) return
+
     // Aguarda URL fresca da cauda enviada em paralelo pelo JS
     trace?.tailWaitStartAt = System.currentTimeMillis()
     val tailInfo = try {
@@ -865,6 +909,9 @@ class SonaryStreamProxyServer(
     if (knownTotal > 0L && tailInfo.contentLength > 0L && knownTotal != tailInfo.contentLength) {
       trace?.error = "length_mismatch"
       store.remove(entry.videoId)
+      synchronized(tailLock) {
+        mismatchedHeadAt[entry.videoId] = System.currentTimeMillis()
+      }
       return
     }
 
@@ -881,6 +928,7 @@ class SonaryStreamProxyServer(
       requestedEnd = finalEnd,
       expectedTotalLength = knownTotal,
       output = output,
+      isClientDisconnected = isClientDisconnected,
       trace = trace,
     )
   }
@@ -889,12 +937,31 @@ class SonaryStreamProxyServer(
     videoId: String,
     req: ParsedRequest,
     output: OutputStream,
+    isClientDisconnected: () -> Boolean,
     trace: ProxyRequestTrace? = null,
   ) {
     trace?.branch = "direct"
+    val startOffset = req.rangeStart ?: 0L
+    if (startOffset > 0L) {
+      val mismatchNow = System.currentTimeMillis()
+      val hadMismatch = synchronized(tailLock) {
+        val ts = mismatchedHeadAt.remove(videoId)
+        ts != null && mismatchNow - ts < MISMATCHED_HEAD_TTL_MS
+      }
+      if (hadMismatch) {
+        // Evita emendar formato diferente sobre o head antigo: força recuperação limpa do byte 0
+        trace?.status = 409
+        trace?.error = "head_length_mismatch"
+        writeError(output, 409, "Conflict")
+        return
+      }
+    }
+
+    if (isClientDisconnected()) return
+
     trace?.tailWaitStartAt = System.currentTimeMillis()
-    val tailInfo = try {
-      awaitTailStream(videoId)
+    var tailInfo = try {
+      awaitTailStream(videoId, DIRECT_TAIL_AWAIT_TIMEOUT_MS)
     } catch (err: Throwable) {
       trace?.status = 504
       trace?.error = "tail_timeout:" + err.javaClass.simpleName
@@ -903,51 +970,101 @@ class SonaryStreamProxyServer(
     }
     trace?.tailReadyAt = System.currentTimeMillis()
 
-    val startOffset = req.rangeStart ?: 0L
-    val targetEnd = when {
-      req.rangeEnd != null && tailInfo.contentLength > 0L -> minOf(req.rangeEnd, tailInfo.contentLength - 1L)
-      req.rangeEnd != null -> req.rangeEnd
-      tailInfo.contentLength > 0L -> tailInfo.contentLength - 1L
-      else -> -1L
-    }
-
-    if (targetEnd >= 0L && targetEnd < startOffset) {
-      trace?.status = 416
-      writeError(output, 416, "Range Not Satisfiable")
-      return
-    }
-
-    val rangeHeader = if (req.hasRangeHeader || startOffset > 0L || targetEnd >= 0L) {
-      if (targetEnd >= 0L) "bytes=\$startOffset-\$targetEnd" else "bytes=\$startOffset-"
-    } else {
-      null
-    }
-
+    var refreshedTail = false
     var conn: HttpURLConnection? = null
     try {
-      trace?.upstreamStartAt = System.currentTimeMillis()
-      conn = openUpstreamConnection(
-        streamUrl = tailInfo.streamUrl,
-        headers = tailInfo.headers,
-        rangeHeader = rangeHeader,
-      )
-      val status = conn.responseCode
-      trace?.upstreamResponseAt = System.currentTimeMillis()
-      trace?.upstreamStatus = status
-      trace?.status = status
-      if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL) {
+      var targetEnd: Long
+      var status: Int
+      while (true) {
+        if (isClientDisconnected()) return
+        targetEnd = when {
+          req.rangeEnd != null && tailInfo.contentLength > 0L -> minOf(req.rangeEnd, tailInfo.contentLength - 1L)
+          req.rangeEnd != null -> req.rangeEnd
+          tailInfo.contentLength > 0L -> tailInfo.contentLength - 1L
+          else -> -1L
+        }
+
+        if (targetEnd >= 0L && targetEnd < startOffset) {
+          trace?.status = 416
+          writeError(output, 416, "Range Not Satisfiable")
+          return
+        }
+
+        val rangeHeader = if (req.hasRangeHeader || startOffset > 0L || targetEnd >= 0L) {
+          if (targetEnd >= 0L) "bytes=\$startOffset-\$targetEnd" else "bytes=\$startOffset-"
+        } else {
+          null
+        }
+
+        try {
+          trace?.upstreamStartAt = System.currentTimeMillis()
+          conn = openUpstreamConnection(
+            streamUrl = tailInfo.streamUrl,
+            headers = tailInfo.headers,
+            rangeHeader = rangeHeader,
+          )
+          status = conn.responseCode
+          trace?.upstreamResponseAt = System.currentTimeMillis()
+          trace?.upstreamStatus = status
+          trace?.status = status
+        } catch (err: Throwable) {
+          try { conn?.disconnect() } catch (_: Throwable) {}
+          conn = null
+          if (isClientDisconnected()) return
+          if (!refreshedTail) {
+            refreshedTail = true
+            val fresh = requestFreshTailStream(videoId, tailInfo, forceRefresh = true, timeoutMs = DIRECT_TAIL_AWAIT_TIMEOUT_MS)
+            if (fresh != null) {
+              tailInfo = fresh
+              continue
+            }
+          }
+          trace?.status = 502
+          trace?.error = "upstream_io:" + err.javaClass.simpleName
+          writeError(output, 502, "Bad Gateway")
+          return
+        }
+
+        if (status == HttpURLConnection.HTTP_OK || status == HttpURLConnection.HTTP_PARTIAL) {
+          break
+        }
+
+        try { conn.disconnect() } catch (_: Throwable) {}
+        conn = null
+        if (isClientDisconnected()) return
+        if (!refreshedTail && status != HTTP_RANGE_NOT_SATISFIABLE) {
+          refreshedTail = true
+          val fresh = requestFreshTailStream(videoId, tailInfo, forceRefresh = true, timeoutMs = DIRECT_TAIL_AWAIT_TIMEOUT_MS)
+          if (fresh != null) {
+            tailInfo = fresh
+            continue
+          }
+        }
         trace?.error = "upstream_status"
         writeError(output, status, "Upstream Error")
         return
       }
 
-      val mimeType = (conn.contentType ?: "audio/mp4").substringBefore(';').trim().ifBlank { "audio/mp4" }
-      val upstreamContentRange = conn.getHeaderField("Content-Range")
+      val activeConn = conn!!
+      val mimeType = (activeConn.contentType ?: "audio/mp4").substringBefore(';').trim().ifBlank { "audio/mp4" }
+      val upstreamContentRange = activeConn.getHeaderField("Content-Range")
       val upstreamTotal = parseContentRangeTotal(upstreamContentRange)
         .takeIf { it > 0L }
         ?: tailInfo.contentLength.takeIf { it > 0L }
         ?: -1L
-      val upstreamLen = conn.contentLengthLongCompat()
+      val upstreamLen = activeConn.contentLengthLongCompat()
+      val expectedEnd = if (targetEnd >= 0L) {
+        targetEnd
+      } else if (upstreamTotal > 0L) {
+        upstreamTotal - 1L
+      } else {
+        -1L
+      }
+      val announcedLen = when {
+        expectedEnd >= startOffset -> expectedEnd - startOffset + 1L
+        upstreamLen >= 0L -> upstreamLen
+        else -> -1L
+      }
 
       val statusLine = if (status == HttpURLConnection.HTTP_PARTIAL) {
         "HTTP/1.1 206 Partial Content"
@@ -962,8 +1079,8 @@ class SonaryStreamProxyServer(
       if (upstreamContentRange != null) {
         headers.append("Content-Range: \$upstreamContentRange\\r\\n")
       }
-      if (upstreamLen >= 0L) {
-        headers.append("Content-Length: \$upstreamLen\\r\\n")
+      if (announcedLen >= 0L) {
+        headers.append("Content-Length: \$announcedLen\\r\\n")
       }
       headers.append("Connection: close\\r\\n\\r\\n")
       output.write(headers.toString().toByteArray(Charsets.US_ASCII))
@@ -973,19 +1090,22 @@ class SonaryStreamProxyServer(
         return
       }
 
-      val written = copyStream(conn.inputStream, output, trace)
-      if (trace != null) trace.totalBytes += written
-      val nextOffset = startOffset + written
-      val expectedEnd = if (targetEnd >= 0L) {
-        targetEnd
-      } else if (upstreamTotal > 0L) {
-        upstreamTotal - 1L
-      } else {
-        -1L
-      }
+      val copyRes = copyStream(
+        input = activeConn.inputStream,
+        output = output,
+        maxBytes = announcedLen,
+        trace = trace,
+      )
+      if (trace != null) trace.totalBytes += copyRes.written
+      val nextOffset = startOffset + copyRes.written
 
-      if (expectedEnd >= 0L && nextOffset <= expectedEnd && written > 0L) {
-        conn.disconnect()
+      if (
+        expectedEnd >= 0L &&
+        nextOffset <= expectedEnd &&
+        (copyRes.written > 0L || copyRes.upstreamError != null)
+      ) {
+        if (isClientDisconnected()) return
+        activeConn.disconnect()
         conn = null
         pipeUpstreamRange(
           videoId = videoId,
@@ -994,6 +1114,7 @@ class SonaryStreamProxyServer(
           requestedEnd = expectedEnd,
           expectedTotalLength = upstreamTotal,
           output = output,
+          isClientDisconnected = isClientDisconnected,
           trace = trace,
         )
       }
@@ -1005,20 +1126,25 @@ class SonaryStreamProxyServer(
     }
   }
 
-  private fun pipeUpstreamRange(
+  private suspend fun pipeUpstreamRange(
     videoId: String,
     tailInfo: TailStreamInfo,
     initialStart: Long,
     requestedEnd: Long,
     expectedTotalLength: Long,
     output: OutputStream,
+    isClientDisconnected: () -> Boolean,
     trace: ProxyRequestTrace? = null,
   ) {
     var cursor = initialStart
+    var currentTail = tailInfo
+    var refreshedTail = false
+    var ioRetriesForCursor = 0
     var attempts = 0
 
     while (attempts < MAX_TAIL_CONTINUATIONS) {
       if (requestedEnd >= 0L && cursor > requestedEnd) break
+      if (isClientDisconnected()) return
       attempts += 1
 
       val rangeHeader = if (requestedEnd >= 0L) {
@@ -1032,8 +1158,8 @@ class SonaryStreamProxyServer(
         val isFirstUpstream = trace != null && trace.upstreamStartAt == 0L
         if (isFirstUpstream) trace?.upstreamStartAt = System.currentTimeMillis()
         conn = openUpstreamConnection(
-          streamUrl = tailInfo.streamUrl,
-          headers = tailInfo.headers,
+          streamUrl = currentTail.streamUrl,
+          headers = currentTail.headers,
           rangeHeader = rangeHeader,
         )
         val status = conn.responseCode
@@ -1043,11 +1169,30 @@ class SonaryStreamProxyServer(
         }
         if (status != HttpURLConnection.HTTP_PARTIAL) {
           trace?.error = "tail_upstream_status_" + status
-          // Só remove .head em 416 (offset incompatível); 403/5xx são expiração/IP da URL de cauda
+          // Nunca emenda 200 OK em uma retomada de range; só remove .head em 416
           if (status == HTTP_RANGE_NOT_SATISFIABLE && expectedTotalLength > 0L) {
             store.remove(videoId)
+            evictCompletedTailSlot(videoId, currentTail)
+            return
           }
-          evictCompletedTailSlot(videoId, tailInfo)
+          if (status == HttpURLConnection.HTTP_OK) {
+            return
+          }
+          if (isClientDisconnected()) return
+          if (!refreshedTail) {
+            refreshedTail = true
+            ioRetriesForCursor = 0
+            val fresh = requestFreshTailStream(videoId, currentTail, forceRefresh = true, timeoutMs = DIRECT_TAIL_AWAIT_TIMEOUT_MS)
+            if (
+              fresh != null &&
+              (expectedTotalLength <= 0L || fresh.contentLength <= 0L || fresh.contentLength == expectedTotalLength)
+            ) {
+              currentTail = fresh
+              trace?.error = null
+              continue
+            }
+          }
+          evictCompletedTailSlot(videoId, currentTail)
           return
         }
 
@@ -1055,14 +1200,9 @@ class SonaryStreamProxyServer(
         if (expectedTotalLength > 0L && cdnTotal > 0L && cdnTotal != expectedTotalLength) {
           trace?.error = "cdn_length_mismatch"
           store.remove(videoId)
-          evictCompletedTailSlot(videoId, tailInfo)
+          evictCompletedTailSlot(videoId, currentTail)
           return
         }
-
-        val written = copyStream(conn.inputStream, output, trace)
-        if (trace != null) trace.totalBytes += written
-        if (written <= 0L) break
-        cursor += written
 
         val resolvedEnd = if (requestedEnd >= 0L) {
           requestedEnd
@@ -1071,8 +1211,78 @@ class SonaryStreamProxyServer(
         } else {
           -1L
         }
-        if (resolvedEnd < 0L || cursor > resolvedEnd) break
-      } catch (_: Throwable) {
+        val remainingCap = if (resolvedEnd >= cursor) resolvedEnd - cursor + 1L else -1L
+        val copyRes = copyStream(
+          input = conn.inputStream,
+          output = output,
+          maxBytes = remainingCap,
+          trace = trace,
+        )
+        if (copyRes.written > 0L) {
+          if (trace != null) trace.totalBytes += copyRes.written
+          cursor += copyRes.written
+          ioRetriesForCursor = 0
+        }
+
+        if (resolvedEnd >= 0L && cursor > resolvedEnd) break
+
+        if (copyRes.upstreamError != null) {
+          trace?.error = "tail_upstream_io:" + copyRes.upstreamError.javaClass.simpleName
+          if (isClientDisconnected()) return
+          if (ioRetriesForCursor < MAX_UPSTREAM_IO_RETRIES) {
+            ioRetriesForCursor += 1
+            delay(if (ioRetriesForCursor == 1) 250L else 600L)
+            continue
+          }
+          if (!refreshedTail) {
+            refreshedTail = true
+            ioRetriesForCursor = 0
+            val fresh = requestFreshTailStream(videoId, currentTail, forceRefresh = true, timeoutMs = DIRECT_TAIL_AWAIT_TIMEOUT_MS)
+            if (
+              fresh != null &&
+              (expectedTotalLength <= 0L || fresh.contentLength <= 0L || fresh.contentLength == expectedTotalLength)
+            ) {
+              currentTail = fresh
+              trace?.error = null
+              continue
+            }
+          }
+          return
+        }
+
+        if (resolvedEnd < 0L) break
+        if (copyRes.written <= 0L) {
+          if (isClientDisconnected()) return
+          if (ioRetriesForCursor < MAX_UPSTREAM_IO_RETRIES) {
+            ioRetriesForCursor += 1
+            delay(if (ioRetriesForCursor == 1) 250L else 600L)
+            continue
+          }
+          break
+        }
+      } catch (_: ClientDisconnectedException) {
+        return
+      } catch (err: Throwable) {
+        trace?.error = "tail_upstream_io:" + err.javaClass.simpleName
+        if (isClientDisconnected()) return
+        if (ioRetriesForCursor < MAX_UPSTREAM_IO_RETRIES) {
+          ioRetriesForCursor += 1
+          delay(if (ioRetriesForCursor == 1) 250L else 600L)
+          continue
+        }
+        if (!refreshedTail) {
+          refreshedTail = true
+          ioRetriesForCursor = 0
+          val fresh = requestFreshTailStream(videoId, currentTail, forceRefresh = true, timeoutMs = DIRECT_TAIL_AWAIT_TIMEOUT_MS)
+          if (
+            fresh != null &&
+            (expectedTotalLength <= 0L || fresh.contentLength <= 0L || fresh.contentLength == expectedTotalLength)
+          ) {
+            currentTail = fresh
+            trace?.error = null
+            continue
+          }
+        }
         return
       } finally {
         try {
@@ -1080,6 +1290,53 @@ class SonaryStreamProxyServer(
         } catch (_: Throwable) {
         }
       }
+    }
+  }
+
+  private suspend fun requestFreshTailStream(
+    videoId: String,
+    failedTail: TailStreamInfo,
+    forceRefresh: Boolean,
+    timeoutMs: Long = TAIL_AWAIT_TIMEOUT_MS,
+  ): TailStreamInfo? {
+    val callback = onNeedTailStream ?: run {
+      evictCompletedTailSlot(videoId, failedTail)
+      return null
+    }
+    var pendingDeferred: CompletableDeferred<TailStreamInfo>?
+    var shouldRequest = false
+    synchronized(tailLock) {
+      val existing = tailSlots[videoId]
+      if (existing != null && !existing.deferred.isCompleted) {
+        pendingDeferred = existing.deferred
+      } else {
+        val fresh = TailSlot()
+        tailSlots[videoId] = fresh
+        pendingDeferred = fresh.deferred
+        shouldRequest = true
+      }
+    }
+    if (shouldRequest) {
+      try {
+        callback.invoke(videoId, forceRefresh)
+      } catch (_: Throwable) {
+        return null
+      }
+    }
+    val deferred = pendingDeferred ?: return null
+    return try {
+      withTimeout(timeoutMs) {
+        deferred.await()
+      }
+    } catch (_: Throwable) {
+      if (!deferred.isCompleted) {
+        synchronized(tailLock) {
+          if (tailSlots[videoId]?.deferred === deferred && !deferred.isCompleted) {
+            tailSlots.remove(videoId)
+          }
+        }
+      }
+      null
     }
   }
 
@@ -1092,11 +1349,15 @@ class SonaryStreamProxyServer(
     }
   }
 
-  private suspend fun awaitTailStream(videoId: String): TailStreamInfo {
+  private suspend fun awaitTailStream(
+    videoId: String,
+    timeoutMs: Long = TAIL_AWAIT_TIMEOUT_MS,
+  ): TailStreamInfo {
     val now = System.currentTimeMillis()
     var immediateInfo: TailStreamInfo? = null
     var immediateError: Throwable? = null
     var pendingDeferred: CompletableDeferred<TailStreamInfo>? = null
+    var shouldRequestFromJs = false
 
     synchronized(tailLock) {
       val existing = tailSlots[videoId]
@@ -1119,14 +1380,22 @@ class SonaryStreamProxyServer(
       val fresh = TailSlot()
       tailSlots[videoId] = fresh
       pendingDeferred = fresh.deferred
+      shouldRequestFromJs = true
     }
 
     immediateError?.let { throw it }
     immediateInfo?.let { return it }
 
+    if (shouldRequestFromJs) {
+      try {
+        onNeedTailStream?.invoke(videoId, false)
+      } catch (_: Throwable) {
+      }
+    }
+
     val deferred = pendingDeferred!!
     try {
-      return withTimeout(TAIL_AWAIT_TIMEOUT_MS) {
+      return withTimeout(timeoutMs) {
         deferred.await()
       }
     } finally {
@@ -1165,21 +1434,36 @@ class SonaryStreamProxyServer(
   private fun copyStream(
     input: InputStream,
     output: OutputStream,
+    maxBytes: Long = -1L,
     trace: ProxyRequestTrace? = null,
-  ): Long {
+  ): CopyStreamResult {
     val buffer = ByteArray(STREAM_BUFFER_BYTES)
     var total = 0L
-    while (true) {
-      val read = input.read(buffer)
+    while (maxBytes < 0L || total < maxBytes) {
+      val toRead = if (maxBytes >= 0L) {
+        minOf(buffer.size.toLong(), maxBytes - total).toInt()
+      } else {
+        buffer.size
+      }
+      if (toRead <= 0) break
+      val read = try {
+        input.read(buffer, 0, toRead)
+      } catch (upstreamErr: Throwable) {
+        return CopyStreamResult(written = total, upstreamError = upstreamErr)
+      }
       if (read <= 0) break
-      output.write(buffer, 0, read)
-      output.flush()
+      try {
+        output.write(buffer, 0, read)
+        output.flush()
+      } catch (clientErr: Throwable) {
+        throw ClientDisconnectedException(clientErr)
+      }
       if (trace != null && trace.firstByteAt == 0L) {
         trace.firstByteAt = System.currentTimeMillis()
       }
       total += read
     }
-    return total
+    return CopyStreamResult(written = total, upstreamError = null)
   }
 
   private fun readHttpRequest(input: BufferedInputStream): ParsedRequest? {
@@ -1313,24 +1597,113 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 class SonaryStreamProxyModule(
-  reactContext: ReactApplicationContext,
+  private val reactContext: ReactApplicationContext,
 ) : ReactContextBaseJavaModule(reactContext) {
 
+  companion object {
+    const val NEED_TAIL_EVENT = "SonaryStreamProxyNeedTail"
+    const val BACKGROUND_TIMER_EVENT = "SonaryBackgroundTimerFired"
+  }
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val timerJobs = ConcurrentHashMap<String, Job>()
   private val store = SonaryHeadCacheStore(reactContext)
-  private val server = SonaryStreamProxyServer(store)
+  private val server = SonaryStreamProxyServer(store) { videoId, forceRefresh ->
+    emitNeedTailStream(videoId, forceRefresh)
+  }
 
   override fun getName(): String = "SonaryStreamProxy"
 
+  private fun emitNeedTailStream(videoId: String, forceRefresh: Boolean) {
+    try {
+      if (!reactContext.hasActiveReactInstance()) return
+      val payload = Arguments.createMap().apply {
+        putString("videoId", videoId)
+        putBoolean("forceRefresh", forceRefresh)
+      }
+      reactContext
+        .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit(NEED_TAIL_EVENT, payload)
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun emitBackgroundTimerFired(timerId: String) {
+    try {
+      if (!reactContext.hasActiveReactInstance()) return
+      val payload = Arguments.createMap().apply {
+        putString("timerId", timerId)
+      }
+      reactContext
+        .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit(BACKGROUND_TIMER_EVENT, payload)
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun cancelAllTimerJobs() {
+    val iterator = timerJobs.entries.iterator()
+    while (iterator.hasNext()) {
+      val entry = iterator.next()
+      entry.value.cancel()
+      iterator.remove()
+    }
+  }
+
+  @ReactMethod
+  fun scheduleTimer(timerId: String, delayMs: Double) {
+    val safeDelay = if (!delayMs.isNaN() && delayMs > 0.0) delayMs.toLong() else 0L
+    timerJobs.remove(timerId)?.cancel()
+    val job = scope.launch {
+      try {
+        if (safeDelay > 0L) {
+          delay(safeDelay)
+        }
+        timerJobs.remove(timerId)
+        emitBackgroundTimerFired(timerId)
+      } catch (_: Throwable) {
+        timerJobs.remove(timerId)
+      }
+    }
+    timerJobs[timerId] = job
+  }
+
+  @ReactMethod
+  fun cancelTimer(timerId: String) {
+    timerJobs.remove(timerId)?.cancel()
+  }
+
+  @ReactMethod
+  fun cancelAllTimers() {
+    cancelAllTimerJobs()
+  }
+
+  @Suppress("UNUSED_PARAMETER")
+  @ReactMethod
+  fun addListener(eventName: String) {
+    // Necessário para compatibilidade com NativeEventEmitter no React Native
+  }
+
+  @Suppress("UNUSED_PARAMETER")
+  @ReactMethod
+  fun removeListeners(count: Int) {
+    // Necessário para compatibilidade com NativeEventEmitter no React Native
+  }
+
   override fun invalidate() {
     super.invalidate()
+    cancelAllTimerJobs()
     server.stop()
     scope.cancel()
   }

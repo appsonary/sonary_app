@@ -258,6 +258,8 @@ export async function setupPlayer(): Promise<boolean> {
           // Desaloca o Foreground Service ao fechar o app pelo painel de tarefas recentes
           appKilledPlaybackBehavior:
             AppKilledPlaybackBehavior.StopPlaybackAndRemoveNotification,
+          // Mantém o FGS vivo durante retentativas de rede e transição de fila em segundo plano
+          stopForegroundGracePeriod: 45,
         },
         capabilities: [
           Capability.Play,
@@ -512,6 +514,75 @@ export async function replaceActiveTrackSource(params: PlayTrackParams): Promise
 }
 
 /**
+ * Atualiza a fonte de uma faixa futura inativa na fila nativa (sem interromper a faixa ativa),
+ * adicionando a nova versão ANTES de remover a antiga e revalidando índice/ID sob fila serializada.
+ */
+export async function replaceUpcomingTrackAtIndex(
+  index: number,
+  expectedTrackId: string,
+  params: PlayTrackParams
+): Promise<boolean> {
+  let replaced = false;
+  const run = async () => {
+    await setupPlayer();
+    const [queue, activeIdx] = await Promise.all([
+      TrackPlayer.getQueue(),
+      TrackPlayer.getActiveTrackIndex(),
+    ]);
+    if (
+      activeIdx === undefined ||
+      index <= activeIdx ||
+      index >= queue.length ||
+      queue[index]?.id !== expectedTrackId
+    ) {
+      return;
+    }
+    const normalized = buildNormalizedTrack(params);
+    await withQueueMutation(async () => {
+      // Adiciona antes de remover para nunca deixar a fila vazia nem remover a faixa ativa em caso de corrida
+      await TrackPlayer.add(normalized, index);
+      await TrackPlayer.remove(index + 1);
+    });
+    replaced = true;
+  };
+  queueMoveChain = queueMoveChain.then(run, run);
+  await queueMoveChain;
+  return replaced;
+}
+
+/**
+ * Insere uma faixa em uma posição futura específica da fila nativa (> activeIndex),
+ * preservando a reprodução ativa e a ordem relativa da playlist.
+ */
+export async function insertUpcomingTrackAtIndex(
+  track: Track,
+  insertIndex: number
+): Promise<boolean> {
+  let inserted = false;
+  const run = async () => {
+    await setupPlayer();
+    const [queue, activeIdx] = await Promise.all([
+      TrackPlayer.getQueue(),
+      TrackPlayer.getActiveTrackIndex(),
+    ]);
+    const minIndex = activeIdx !== undefined && activeIdx >= 0 ? activeIdx + 1 : 0;
+    const clampedIndex = Math.max(minIndex, Math.min(queue.length, insertIndex));
+    const normalized = normalizeQueueTrack(track);
+    await withQueueMutation(async () => {
+      if (clampedIndex >= queue.length) {
+        await TrackPlayer.add(normalized);
+      } else {
+        await TrackPlayer.add(normalized, clampedIndex);
+      }
+    });
+    inserted = true;
+  };
+  queueMoveChain = queueMoveChain.then(run, run);
+  await queueMoveChain;
+  return inserted;
+}
+
+/**
  * Carrega uma lista completa de faixas no TrackPlayer, seleciona o índice inicial e reproduz.
  * Permite reprodução contínua (Up Next / Auto-Advance nativo do ExoPlayer).
  */
@@ -677,6 +748,14 @@ export async function getActiveTrack(): Promise<Track | undefined> {
 }
 
 /**
+ * Obtém o estado atual de reprodução no player nativo (Playing, Paused, Ended, Error, etc.).
+ */
+export async function getPlaybackState(): Promise<{ state: State }> {
+  await setupPlayer();
+  return TrackPlayer.getPlaybackState();
+}
+
+/**
  * Obtém o progresso atual de reprodução (posição, duração, buffer).
  */
 export async function getProgress(): Promise<{ position: number; duration: number; buffered: number }> {
@@ -690,6 +769,14 @@ export async function getProgress(): Promise<{ position: number; duration: numbe
 export async function pausePlayer(): Promise<void> {
   await setupPlayer();
   await TrackPlayer.pause();
+}
+
+/**
+ * Inicia ou retoma a reprodução nativa de forma idempotente (nunca pausa se já estiver tocando).
+ */
+export async function resumePlayer(): Promise<void> {
+  await setupPlayer();
+  await TrackPlayer.play();
 }
 
 /**

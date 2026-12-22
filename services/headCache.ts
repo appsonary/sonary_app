@@ -1,7 +1,8 @@
-import { AppState, NativeModules, Platform } from 'react-native';
+import { AppState, NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import * as api from './api';
 import { AudioStreamResult } from './api';
 import { isLocalDeviceTrackId } from './database';
+import { scheduleBackgroundTimer } from './backgroundTimer';
 import {
   getConnectionType,
   getNetworkStatus,
@@ -14,6 +15,7 @@ import { getDownloadQueue } from './storage';
 import { markPressIn } from './playbackTimeline';
 
 export const HEAD_CACHE_MAX_BYTES = 30 * 1024 * 1024; // 30 MB
+export const STREAM_PROXY_NEED_TAIL_EVENT = 'SonaryStreamProxyNeedTail';
 export const DEFAULT_PREWARM_INTERVAL_MS = 2000;
 export const CELLULAR_PREWARM_INTERVAL_MS = 3500;
 export const PREWARM_MAX_RECENT = 10;
@@ -139,9 +141,15 @@ let proxyToken = '';
 let isProxyReady = false;
 let initPromise: Promise<{ ready: boolean; port: number; cachedCount: number }> | null = null;
 
+interface InFlightTailEntry {
+  promise: Promise<AudioStreamResult | null>;
+  waiters: Set<() => boolean>;
+}
+
 const cachedHeadIds = new Set<string>();
 const knownDownloadedIds = new Set<string>();
 const inFlightHeadPrefetches = new Map<string, Promise<boolean>>();
+const inFlightTailResolutions = new Map<string, InFlightTailEntry>();
 const failedPrewarmAt = new Map<string, number>();
 const lastTouchPrefetchAt = new Map<string, number>();
 
@@ -176,7 +184,12 @@ let requestLogEnabled = false;
 let unsubNetwork: (() => void) | null = null;
 let unsubConnectionType: (() => void) | null = null;
 let unsubMediaProvider: (() => void) | null = null;
+let needTailSub: { remove?: () => void } | null = null;
+let attachedProxyModuleForEvents: NativeStreamProxySpec | null = null;
+let tailRetryDelayOverrideMs: number | null = null;
 let lastActiveConnectionType: string = 'unknown';
+
+const TAIL_RETRY_DELAY_MS = 600;
 
 function isRealConnectionType(connType: string): boolean {
   return Boolean(connType) && connType !== 'unknown' && connType !== 'none';
@@ -319,6 +332,148 @@ function isRateLimitError(err: unknown): boolean {
   return /\b429\b|rate\s*limit|too\s+many\s+requests|login_required|bot\b|sign\s+in\s+to\s+confirm/i.test(
     msg
   );
+}
+
+let isRateLimitCooldownFrom429 = false;
+
+async function resolveAndProvideTailStream(
+  trackId: string,
+  options?: {
+    forceRefresh?: boolean;
+    isCancelled?: () => boolean;
+  }
+): Promise<AudioStreamResult | null> {
+  const nativeMod = getNativeStreamProxy();
+  if (!nativeMod || !isProxyReady || !trackId || isLocalDeviceTrackId(trackId)) {
+    return null;
+  }
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const callerIsCancelled = options?.isCancelled ?? (() => false);
+
+  if (!forceRefresh) {
+    const existing = inFlightTailResolutions.get(trackId);
+    if (existing) {
+      // Registra este chamador na promise compartilhada para que o cancelamento do 1º chamador não aborte o 2º
+      existing.waiters.add(callerIsCancelled);
+      try {
+        const res = await existing.promise;
+        return callerIsCancelled() ? null : res;
+      } finally {
+        existing.waiters.delete(callerIsCancelled);
+      }
+    }
+  }
+
+  const startedGen = generation;
+  const waiters = new Set<() => boolean>([callerIsCancelled]);
+  const hasActiveWaiter = (): boolean => {
+    for (const checkCancelled of waiters) {
+      if (!checkCancelled()) return true;
+    }
+    return false;
+  };
+
+  let entryRef: InFlightTailEntry | null = null;
+  const run = (async (): Promise<AudioStreamResult | null> => {
+    const attemptFetch = async (invalidateFirst: boolean): Promise<AudioStreamResult> => {
+      if (invalidateFirst) {
+        try {
+          api.invalidateStreamCache(trackId);
+        } catch {
+          // ignore
+        }
+      }
+      return api.getAudioStream(trackId);
+    };
+
+    try {
+      let streamInfo: AudioStreamResult;
+      try {
+        streamInfo = await attemptFetch(forceRefresh);
+      } catch (firstErr) {
+        if (
+          startedGen !== generation ||
+          !hasActiveWaiter() ||
+          isCurrentlyOffline() ||
+          !api.isMediaProviderAvailable() ||
+          isRateLimitError(firstErr)
+        ) {
+          throw firstErr;
+        }
+        // Uma retentativa rápida com URL fresca cobre quedas transitórias / troca de IP em dados móveis
+        const delayMs = tailRetryDelayOverrideMs ?? TAIL_RETRY_DELAY_MS;
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => {
+            scheduleBackgroundTimer(resolve, delayMs);
+          });
+        }
+        if (startedGen !== generation || !hasActiveWaiter() || isCurrentlyOffline()) {
+          throw firstErr;
+        }
+        streamInfo = await attemptFetch(true);
+      }
+
+      if (startedGen !== generation) return null;
+      const headersJson = serializeStreamHeaders(streamInfo);
+      const tailRes = await nativeMod.provideTailStream(
+        trackId,
+        streamInfo.streamUrl,
+        headersJson,
+        streamInfo.contentLength ?? 0
+      );
+      if (tailRes && typeof tailRes === 'object' && tailRes.headValid === false) {
+        cachedHeadIds.delete(trackId);
+      }
+      return streamInfo;
+    } catch (err: unknown) {
+      if (startedGen === generation && hasActiveWaiter()) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await nativeMod.failTailStream(trackId, msg).catch(() => {});
+      }
+      return null;
+    }
+  })();
+
+  entryRef = { promise: run, waiters };
+  inFlightTailResolutions.set(trackId, entryRef);
+  void run.finally(() => {
+    if (inFlightTailResolutions.get(trackId) === entryRef) {
+      inFlightTailResolutions.delete(trackId);
+    }
+  });
+
+  try {
+    const res = await run;
+    return callerIsCancelled() ? null : res;
+  } finally {
+    waiters.delete(callerIsCancelled);
+  }
+}
+
+function ensureNeedTailListenerAttached(nativeMod: NativeStreamProxySpec): void {
+  if (attachedProxyModuleForEvents === nativeMod && needTailSub) {
+    return;
+  }
+  needTailSub?.remove?.();
+  attachedProxyModuleForEvents = nativeMod;
+  try {
+    const emitter = new NativeEventEmitter(nativeMod as never);
+    needTailSub = emitter.addListener(
+      STREAM_PROXY_NEED_TAIL_EVENT,
+      (payload: { videoId?: unknown; forceRefresh?: unknown } | null | undefined) => {
+        const videoId = typeof payload?.videoId === 'string' ? payload.videoId.trim() : '';
+        if (!videoId || !isProxyReady) return;
+        const forceRefresh = Boolean(payload?.forceRefresh);
+        if (isCurrentlyOffline() || !api.isMediaProviderAvailable()) {
+          void nativeMod.failTailStream(videoId, 'Offline or media provider unavailable').catch(() => {});
+          return;
+        }
+        void resolveAndProvideTailStream(videoId, { forceRefresh });
+      }
+    );
+  } catch {
+    needTailSub = null;
+  }
 }
 
 function canRunPrewarmerNow(now: number = Date.now()): boolean {
@@ -521,11 +676,13 @@ async function runNextPrewarmStep(runGen: number): Promise<void> {
       prewarmWindowTimestamps.push(Date.now());
       if (ok) {
         consecutivePrewarmFailures = 0;
+        isRateLimitCooldownFrom429 = false;
       } else {
         failedPrewarmAt.set(nextTrackId, Date.now());
         consecutivePrewarmFailures += 1;
         if (consecutivePrewarmFailures >= CONSECUTIVE_FAILURE_LIMIT) {
           rateLimitPausedUntil = Date.now() + FAILURE_BURST_COOLDOWN_MS;
+          isRateLimitCooldownFrom429 = false;
         }
       }
     }
@@ -536,8 +693,10 @@ async function runNextPrewarmStep(runGen: number): Promise<void> {
       consecutivePrewarmFailures += 1;
       if (isRateLimitError(err)) {
         rateLimitPausedUntil = failNow + RATE_LIMIT_COOLDOWN_MS;
+        isRateLimitCooldownFrom429 = true;
       } else if (consecutivePrewarmFailures >= CONSECUTIVE_FAILURE_LIMIT) {
         rateLimitPausedUntil = failNow + FAILURE_BURST_COOLDOWN_MS;
+        isRateLimitCooldownFrom429 = false;
       }
     }
   } finally {
@@ -593,6 +752,7 @@ export async function initGenjutsuProxy(): Promise<{
         }
       }
       isProxyReady = true;
+      ensureNeedTailListenerAttached(nativeMod);
       isAppActive = (AppState?.currentState || 'active') === 'active';
       const bootConnType = getConnectionType();
       if (isRealConnectionType(bootConnType)) {
@@ -603,6 +763,11 @@ export async function initGenjutsuProxy(): Promise<{
         unsubNetwork = subscribeNetworkStatus((snap) => {
           if (snap.reconnected) {
             invalidateSignedStreamsOnNetworkChange();
+            consecutivePrewarmFailures = 0;
+            failedPrewarmAt.clear();
+            if (!isRateLimitCooldownFrom429) {
+              rateLimitPausedUntil = 0;
+            }
           }
           if (canRunPrewarmerNow()) {
             schedulePrewarmTick();
@@ -678,30 +843,13 @@ export function tryBuildGenjutsuPlaybackUrl(trackId: string): GenjutsuPlaybackHa
 
   const proxyUrl = `http://127.0.0.1:${proxyPort}/stream/${encodeURIComponent(trackId)}?token=${encodeURIComponent(proxyToken)}`;
 
-  const resolveTailInBackground = async (options?: {
+  const resolveTailInBackground = (options?: {
     isCancelled?: () => boolean;
-  }): Promise<AudioStreamResult | null> => {
-    try {
-      const streamInfo = await api.getAudioStream(trackId);
-      const headersJson = serializeStreamHeaders(streamInfo);
-      const tailRes = await nativeMod.provideTailStream(
-        trackId,
-        streamInfo.streamUrl,
-        headersJson,
-        streamInfo.contentLength ?? 0
-      );
-      if (tailRes && typeof tailRes === 'object' && tailRes.headValid === false) {
-        cachedHeadIds.delete(trackId);
-      }
-      return options?.isCancelled?.() ? null : streamInfo;
-    } catch (err: unknown) {
-      if (!options?.isCancelled?.()) {
-        const msg = err instanceof Error ? err.message : String(err);
-        await nativeMod.failTailStream(trackId, msg).catch(() => {});
-      }
-      return null;
-    }
-  };
+  }): Promise<AudioStreamResult | null> =>
+    resolveAndProvideTailStream(trackId, {
+      forceRefresh: false,
+      isCancelled: options?.isCancelled,
+    });
 
   return {
     proxyUrl,
@@ -955,6 +1103,10 @@ export function setPrewarmBudgetForTest(maxPerWindow: number | null): void {
   prewarmBudgetOverride = maxPerWindow;
 }
 
+export function setTailRetryDelayForTest(ms: number | null): void {
+  tailRetryDelayOverrideMs = ms;
+}
+
 export function getPrewarmQueueForTest(): string[] {
   return [...priorityQueue];
 }
@@ -980,6 +1132,14 @@ export function resetHeadCacheForTest(): void {
     } catch {}
     unsubMediaProvider = null;
   }
+  if (needTailSub) {
+    try {
+      needTailSub.remove?.();
+    } catch {}
+    needTailSub = null;
+  }
+  attachedProxyModuleForEvents = null;
+  tailRetryDelayOverrideMs = null;
   proxyPort = 0;
   proxyToken = '';
   isProxyReady = false;
@@ -987,6 +1147,7 @@ export function resetHeadCacheForTest(): void {
   cachedHeadIds.clear();
   knownDownloadedIds.clear();
   inFlightHeadPrefetches.clear();
+  inFlightTailResolutions.clear();
   failedPrewarmAt.clear();
   lastTouchPrefetchAt.clear();
   recentBucket = [];
@@ -1005,6 +1166,7 @@ export function resetHeadCacheForTest(): void {
   prewarmWindowTimestamps = [];
   consecutivePrewarmFailures = 0;
   rateLimitPausedUntil = 0;
+  isRateLimitCooldownFrom429 = false;
   lastActiveConnectionType = 'unknown';
   if (playbackStartWindow?.timer) {
     clearTimeout(playbackStartWindow.timer);

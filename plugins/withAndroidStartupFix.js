@@ -91,6 +91,42 @@ function applyBlackSplashTheme(resDir) {
 }
 
 /**
+ * Configura timeouts finitos no OkHttpClientProvider padrão do React Native (que usa 0 = infinito).
+ * Garante que chamadas `fetch()` (incluindo extensões em segundo plano) nunca fiquem presas
+ * indefinidamente com a tela bloqueada mesmo se o agendador JS for suspenso.
+ */
+function patchMainApplicationOkHttpTimeouts(contents) {
+  let next = contents;
+
+  if (!next.includes('import com.facebook.react.modules.network.OkHttpClientProvider')) {
+    next = next.replace(
+      /(package\s+[\w\.]+)/,
+      `$1\n\nimport com.facebook.react.modules.network.OkHttpClientProvider\nimport java.util.concurrent.TimeUnit`
+    );
+  } else if (!next.includes('import java.util.concurrent.TimeUnit')) {
+    next = next.replace(
+      /(import com\.facebook\.react\.modules\.network\.OkHttpClientProvider)/,
+      `$1\nimport java.util.concurrent.TimeUnit`
+    );
+  }
+
+  if (!next.includes('OkHttpClientProvider.setOkHttpClientFactory')) {
+    const factorySnippet = [
+      '    OkHttpClientProvider.setOkHttpClientFactory {',
+      '      OkHttpClientProvider.createClientBuilder()',
+      '        .connectTimeout(15, TimeUnit.SECONDS)',
+      '        .readTimeout(25, TimeUnit.SECONDS)',
+      '        .writeTimeout(15, TimeUnit.SECONDS)',
+      '        .build()',
+      '    }',
+    ].join('\n');
+    next = next.replace(/(super\.onCreate\(\))/, `$1\n${factorySnippet}`);
+  }
+
+  return next;
+}
+
+/**
  * Expo Config Plugin para Android 14+ (API 34) Startup & Deadlock Fix
  *
  * 1. Desativa popups flutuantes nativos do DevLoadingView no MainActivity e MainApplication
@@ -182,6 +218,9 @@ const withAndroidStartupFix = (config) => {
       );
     }
 
+    // Configura timeouts finitos no OkHttpClientProvider do RN para fetch() em segundo plano
+    contents = patchMainApplicationOkHttpTimeouts(contents);
+
     modConfig.modResults.contents = contents;
     return modConfig;
   });
@@ -212,5 +251,6 @@ const withAndroidStartupFix = (config) => {
 };
 
 withAndroidStartupFix.applyBlackSplashTheme = applyBlackSplashTheme;
+withAndroidStartupFix.patchMainApplicationOkHttpTimeouts = patchMainApplicationOkHttpTimeouts;
 module.exports = withAndroidStartupFix;
 

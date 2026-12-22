@@ -187,10 +187,14 @@ import {
   disableShuffle,
   skipToIndex,
   getActiveTrack,
+  getPlaybackState,
   getPlayWhenReady,
   getProgress,
   replaceActiveTrackSource,
+  replaceUpcomingTrackAtIndex,
+  insertUpcomingTrackAtIndex,
   pausePlayer,
+  resumePlayer,
   replaceUpcomingQueue,
   Track,
   getFreshQueueSnapshot,
@@ -325,11 +329,20 @@ import {
   useAuthState,
 } from './services/auth';
 import {
+  getConnectionType,
   getNetworkSnapshot,
   isCurrentlyOffline,
+  isWifiConnection,
   reportRemoteBuffering,
+  subscribeConnectionType,
   subscribeNetworkStatus,
+  subscribeSilentReconnect,
 } from './services/networkStatus';
+import {
+  BackgroundTimerHandle,
+  cancelBackgroundTimer,
+  scheduleBackgroundTimer,
+} from './services/backgroundTimer';
 import {
   beginPlaybackStartWindow,
   cacheHeadFromStream,
@@ -406,6 +419,81 @@ const RECOVERY_PROGRESS_SEC = 3;
 const INTERRUPTED_RETRYING_MESSAGE = 'Conexão instável. Tentando retomar a música...';
 const INTERRUPTED_GAVE_UP_MESSAGE =
   'Não foi possível retomar a música. Toque em Play para tentar de novo.';
+const DEFAULT_BUFFERING_STALL_WATCHDOG_MS = 18_000;
+const PLAYLIST_REMAINDER_RETRY_DELAYS_MS = [3000, 7000, 15_000];
+const AWAITING_NEXT_TRACK_RETRY_DELAYS_MS = [2000, 5000, 10_000, 20_000, 30_000];
+const PLAYLIST_INFLIGHT_WAIT_TIMEOUT_MS = 20_000;
+const MAX_PLAYLIST_TRACK_RETRIES = 2;
+const MAX_CONSECUTIVE_FAILED_BATCHES = 2;
+const UPCOMING_URL_REFRESH_COUNT = 2;
+
+const PERMANENT_TRACK_REASON_REGEX =
+  /video unavailable|track unavailable|song unavailable|content unavailable|media unavailable|private video|vídeo privado|removed by|removido|deleted video|video deleted|copyright|direitos autorais|age[- ]?restrict|geo[- ]?restrict|\bunplayable\b|video not found|track not found|corrompido|no audio stream|no playable|\b410\b/;
+
+const TEMPORARY_TRACK_REASON_REGEX =
+  /service unavailable|temporar(?:y|ily)|login_required|sign in to confirm|bot\b|rate[- ]?limit|too many requests|try again|network|offline|timeout|timed out|abort|fetch|socket|econn|enotfound|dns|internet|connection|conexão|webview|provider|rpc|\b403\b|\b408\b|\b425\b|\b429\b|\b5\d{2}\b/;
+
+function extractInstanceErrorReasons(err: unknown): string[] | null {
+  if (!err || typeof err !== 'object') return null;
+  const candidate = err as { instanceErrors?: unknown };
+  if (
+    candidate.instanceErrors &&
+    typeof candidate.instanceErrors === 'object' &&
+    !Array.isArray(candidate.instanceErrors)
+  ) {
+    const values = Object.values(candidate.instanceErrors as Record<string, unknown>)
+      .map((v) => String(v ?? '').trim())
+      .filter(Boolean);
+    if (values.length > 0) return values;
+  }
+  return null;
+}
+
+function isReasonPermanentUnplayable(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  // LOGIN_REQUIRED, 403 e 429 nunca indicam faixa permanentemente indisponível
+  if (/login_required|\b403\b|\b429\b/.test(lower)) return false;
+  return PERMANENT_TRACK_REASON_REGEX.test(lower);
+}
+
+function isTemporaryTrackError(err: unknown): boolean {
+  if (isCurrentlyOffline() || err instanceof NoMediaProviderInstalledError) {
+    return true;
+  }
+  const instanceReasons = extractInstanceErrorReasons(err);
+  if (instanceReasons) {
+    if (instanceReasons.some((reason) => isReasonPermanentUnplayable(reason))) {
+      return false;
+    }
+    return true;
+  }
+  if (err instanceof AllInstancesFailedError) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return TEMPORARY_TRACK_REASON_REGEX.test(msg);
+}
+
+function isPermanentTrackError(err: unknown): boolean {
+  if (isCurrentlyOffline() || err instanceof NoMediaProviderInstalledError) {
+    return false;
+  }
+  // Inspeciona instanceErrors primeiro: um motivo claro de vídeo irreproduzível prevalece
+  // mesmo quando instâncias de fallback retornaram 5xx ou timeout.
+  const instanceReasons = extractInstanceErrorReasons(err);
+  if (instanceReasons) {
+    return instanceReasons.some((reason) => isReasonPermanentUnplayable(reason));
+  }
+  if (err instanceof AllInstancesFailedError || isTemporaryTrackError(err)) {
+    return false;
+  }
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return isReasonPermanentUnplayable(msg);
+}
+
+function isNetworkLikeError(err: unknown): boolean {
+  return isTemporaryTrackError(err);
+}
 
 interface InterruptedPlayback {
   track: Track;
@@ -415,11 +503,29 @@ interface InterruptedPlayback {
   /** O servidor recusou também a URL renovada: baixa a faixa em vez de tocar o stream. */
   useDownload: boolean;
   inFlight: boolean;
+  /** Intenção explícita de Play do usuário: ignora playWhenReady=false prévio, mas respeita pausa posterior. */
+  manualPlayRequested?: boolean;
+  cancelledByPause?: boolean;
 }
 
 let interruptedRetryDelayOverrideMs: number | null = null;
 export function setInterruptedRetryDelayForTest(ms: number | null): void {
   interruptedRetryDelayOverrideMs = ms;
+}
+
+let bufferingStallWatchdogOverrideMs: number | null = null;
+export function setBufferingStallWatchdogForTest(ms: number | null): void {
+  bufferingStallWatchdogOverrideMs = ms;
+}
+
+let playlistRemainderRetryDelayOverrideMs: number | null = null;
+export function setPlaylistRemainderRetryDelayForTest(ms: number | null): void {
+  playlistRemainderRetryDelayOverrideMs = ms;
+}
+
+let awaitingNextTrackRetryDelayOverrideMs: number | null = null;
+export function setAwaitingNextTrackRetryDelayForTest(ms: number | null): void {
+  awaitingNextTrackRetryDelayOverrideMs = ms;
 }
 
 let postPlayQueueDelayOverrideMs: number | null = null;
@@ -777,6 +883,7 @@ export default function App() {
   // Rastreamento de IDs já enfileirados no player nativo e geração da fila
   const queuedTrackIdsRef = React.useRef<Set<string>>(new Set());
   const inFlightQueueIdsRef = React.useRef<Set<string>>(new Set());
+  const permanentlyFailedPlaylistIdsRef = React.useRef<Set<string>>(new Set());
   const queueGenerationRef = React.useRef<number>(0);
   const selectionHandledRef = React.useRef<{ epoch: number; trackId: string } | null>(null);
   // Epoch da seleção cujo início (toque -> play nativo) ainda está em andamento
@@ -829,8 +936,48 @@ export default function App() {
   }, [nativeActiveTrack?.id, optimisticTrack]);
   // Stream interrompido por erro, aguardando rede ou nova tentativa
   const interruptedPlaybackRef = React.useRef<InterruptedPlayback | null>(null);
-  const interruptedRetryTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const interruptedRetryTimerRef = React.useRef<BackgroundTimerHandle | null>(null);
   const recoverInterruptedPlaybackRef = React.useRef<() => Promise<void>>(async () => {});
+  const pendingPlaylistRemainderRef = React.useRef<{
+    epoch: number;
+    tracks: PlayableTrack[];
+    reconnectOnlyTracks: PlayableTrack[];
+    retries: number;
+    trackRetryCounts: Map<string, number>;
+  } | null>(null);
+  const playlistRetryTimerRef = React.useRef<BackgroundTimerHandle | null>(null);
+  const resumePendingPlaylistRef = React.useRef<
+    (options?: { includeReconnectOnly?: boolean }) => Promise<void>
+  >(async () => {});
+  const playlistEnqueueInFlightRef = React.useRef<{
+    epoch: number;
+    promise: Promise<void>;
+  } | null>(null);
+  const resumeQueueAndFillRef = React.useRef<
+    (
+      epoch: number,
+      seedTrack?: { id: string; title?: string; artist?: string },
+      options?: { includeReconnectOnly?: boolean }
+    ) => Promise<void>
+  >(async () => {});
+  const refreshUpcomingUrlsRef = React.useRef<() => Promise<void>>(async () => {});
+  const fillUpcomingQueueRef = React.useRef<
+    (epoch: number, seedTrack: { id: string; title?: string; artist?: string }) => Promise<number>
+  >(async () => 0);
+  const inFlightQueueFillRef = React.useRef<{
+    key: string;
+    promise: Promise<number>;
+  } | null>(null);
+  const awaitingNextTrackRef = React.useRef<{
+    epoch: number;
+    endedTrackId: string;
+    endedAt: number;
+    attempts: number;
+  } | null>(null);
+  const awaitingNextTrackRetryTimerRef = React.useRef<BackgroundTimerHandle | null>(null);
+  const advancingEndedQueueRef = React.useRef<boolean>(false);
+  const isShuffleActiveRef = React.useRef<boolean>(false);
+  const refreshUpcomingUrlsInFlightRef = React.useRef<boolean>(false);
   const lastPlaybackRecoveryRef = React.useRef<{
     epoch: number;
     trackId: string;
@@ -1013,6 +1160,141 @@ export default function App() {
     }
   };
 
+  const clearAwaitingNextTrack = () => {
+    awaitingNextTrackRef.current = null;
+    if (awaitingNextTrackRetryTimerRef.current) {
+      cancelBackgroundTimer(awaitingNextTrackRetryTimerRef.current);
+      awaitingNextTrackRetryTimerRef.current = null;
+    }
+  };
+
+  const resetAwaitingNextTrackBackoff = () => {
+    if (awaitingNextTrackRef.current) {
+      awaitingNextTrackRef.current.attempts = 0;
+    }
+    if (awaitingNextTrackRetryTimerRef.current) {
+      cancelBackgroundTimer(awaitingNextTrackRetryTimerRef.current);
+      awaitingNextTrackRetryTimerRef.current = null;
+    }
+  };
+
+  const scheduleAwaitingNextTrackRetry = () => {
+    const waiting = awaitingNextTrackRef.current;
+    if (
+      !waiting ||
+      isCurrentlyOffline() ||
+      !isMediaProviderAvailable() ||
+      queueGenerationRef.current !== waiting.epoch ||
+      repeatModeRef.current !== RepeatMode.Off ||
+      waiting.attempts >= AWAITING_NEXT_TRACK_RETRY_DELAYS_MS.length
+    ) {
+      return;
+    }
+    if (awaitingNextTrackRetryTimerRef.current) {
+      cancelBackgroundTimer(awaitingNextTrackRetryTimerRef.current);
+      awaitingNextTrackRetryTimerRef.current = null;
+    }
+    const delayMs =
+      awaitingNextTrackRetryDelayOverrideMs ??
+      AWAITING_NEXT_TRACK_RETRY_DELAYS_MS[waiting.attempts];
+    waiting.attempts += 1;
+    const expectedEpoch = waiting.epoch;
+    awaitingNextTrackRetryTimerRef.current = scheduleBackgroundTimer(() => {
+      awaitingNextTrackRetryTimerRef.current = null;
+      const current = awaitingNextTrackRef.current;
+      if (
+        !current ||
+        current !== waiting ||
+        queueGenerationRef.current !== expectedEpoch ||
+        repeatModeRef.current !== RepeatMode.Off ||
+        isCurrentlyOffline() ||
+        !isMediaProviderAvailable()
+      ) {
+        return;
+      }
+      void resumeQueueAndFillRef.current(expectedEpoch);
+    }, delayMs);
+  };
+
+  /**
+   * Aguarda uma resolução de playlist em andamento na mesma época com teto de tempo,
+   * evitando que uma playlist presa bloqueie a fila indefinidamente.
+   */
+  const awaitPlaylistEnqueueIfActive = async (epoch: number): Promise<boolean> => {
+    const inFlight = playlistEnqueueInFlightRef.current;
+    if (!inFlight || inFlight.epoch !== epoch) return true;
+    let timedOut = false;
+    let guardTimer: BackgroundTimerHandle | null = null;
+    try {
+      await Promise.race([
+        inFlight.promise,
+        new Promise<void>((resolve) => {
+          guardTimer = scheduleBackgroundTimer(() => {
+            timedOut = true;
+            resolve();
+          }, PLAYLIST_INFLIGHT_WAIT_TIMEOUT_MS);
+        }),
+      ]);
+      return !timedOut;
+    } finally {
+      if (guardTimer) cancelBackgroundTimer(guardTimer);
+    }
+  };
+
+  const hasPendingTimedPlaylistWork = (epoch: number): boolean => {
+    if (playlistEnqueueInFlightRef.current?.epoch === epoch) return true;
+    const pending = pendingPlaylistRemainderRef.current;
+    return Boolean(pending && pending.epoch === epoch && pending.tracks.length > 0);
+  };
+
+  /**
+   * Se a fila chegou ao fim (PlaybackQueueEnded) e uma próxima faixa acabou de entrar por qualquer
+   * caminho, avança uma única vez sem esperar o lote inteiro terminar.
+   * Confirma que o player continua em State.Ended para nunca interromper um replay do usuário.
+   */
+  const tryAdvanceAwaitingNextTrack = async (expectedEpoch?: number): Promise<boolean> => {
+    const waiting = awaitingNextTrackRef.current;
+    if (!waiting || advancingEndedQueueRef.current) return false;
+    if (expectedEpoch !== undefined && waiting.epoch !== expectedEpoch) return false;
+    if (queueGenerationRef.current !== waiting.epoch || repeatModeRef.current !== RepeatMode.Off) {
+      clearAwaitingNextTrack();
+      return false;
+    }
+
+    advancingEndedQueueRef.current = true;
+    try {
+      const [q, activeIdx, pbState] = await Promise.all([
+        getQueue().catch(() => [] as Track[]),
+        getActiveTrackIndex().catch(() => undefined),
+        getPlaybackState().catch(() => null),
+      ]);
+      if (
+        awaitingNextTrackRef.current !== waiting ||
+        queueGenerationRef.current !== waiting.epoch ||
+        repeatModeRef.current !== RepeatMode.Off
+      ) {
+        return false;
+      }
+      // Se o usuário retomou/reproduziu a mesma faixa (ou pausou/parou), nunca interrompe
+      if (pbState && pbState.state !== State.Ended) {
+        clearAwaitingNextTrack();
+        return false;
+      }
+      if (activeIdx === undefined || activeIdx < 0 || activeIdx >= q.length - 1) {
+        return false;
+      }
+      clearAwaitingNextTrack();
+      const advanced = await skipToNext().catch(() => false);
+      if (advanced && queueGenerationRef.current === waiting.epoch) {
+        await resumePlayer().catch(() => {});
+        return true;
+      }
+      return false;
+    } finally {
+      advancingEndedQueueRef.current = false;
+    }
+  };
+
   /**
    * Pré-carrega e adiciona a próxima faixa à fila nativa sem interromper o áudio ativo
    */
@@ -1031,7 +1313,10 @@ export default function App() {
     inFlightQueueIdsRef.current.add(track.id);
     try {
       const localUri = await getLocalTrackUri(track.id);
-      if (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) {
+      if (
+        (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) ||
+        queuedTrackIdsRef.current.has(track.id)
+      ) {
         return false;
       }
       if (localUri) {
@@ -1047,16 +1332,26 @@ export default function App() {
           },
         ]);
         await syncPlayerQueue();
+        void tryAdvanceAwaitingNextTrack(expectedEpoch);
         return true;
       }
       if (isLocalDeviceTrackId(track.id)) {
         return false;
       }
       const streamInfo = await getAudioStream(track.id);
-      if (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) {
+      if (
+        (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) ||
+        queuedTrackIdsRef.current.has(track.id)
+      ) {
         return false;
       }
       const reconciled = await reconcileStreamMetadataAsync(track, streamInfo);
+      if (
+        (expectedEpoch !== undefined && queueGenerationRef.current !== expectedEpoch) ||
+        queuedTrackIdsRef.current.has(track.id)
+      ) {
+        return false;
+      }
       if (reconciled.artist !== track.artist) {
         trackArtistsMapRef.current.delete(track.id);
       } else {
@@ -1077,6 +1372,7 @@ export default function App() {
         },
       ]);
       await syncPlayerQueue();
+      void tryAdvanceAwaitingNextTrack(expectedEpoch);
       return true;
     } catch (err) {
       console.warn('[Queue] Erro ao pré-enfileirar próxima faixa:', err);
@@ -1093,112 +1389,224 @@ export default function App() {
    * Fora de playlists ativas (ou ao chegar na última faixa), preenche com pelo menos 5
    * faixas aleatórias relacionadas à música atual, mesmo com o modo Repetir ativado.
    */
-  const fillUpcomingQueueIfEmpty = async (
+  const fillUpcomingQueueIfEmpty = (
     epoch: number,
     seedTrack: { id: string; title?: string; artist?: string }
-  ) => {
-    try {
-      const q = await getQueue();
-      const idx = await getActiveTrackIndex();
-      if (queueGenerationRef.current !== epoch) return;
+  ): Promise<number> => {
+    const fillKey = `${epoch}:${seedTrack.id}`;
+    if (inFlightQueueFillRef.current?.key === fillKey) {
+      return inFlightQueueFillRef.current.promise;
+    }
+    let fillPromise: Promise<number> | null = null;
+    fillPromise = (async (): Promise<number> => {
+      try {
+        const q = await getQueue();
+        const idx = await getActiveTrackIndex();
+        if (queueGenerationRef.current !== epoch) return 0;
 
-      const upcomingCount =
-        idx !== undefined && idx >= 0 ? Math.max(0, q.length - 1 - idx) : 0;
-      if (upcomingCount > 0) return;
+        const upcomingCount =
+          idx !== undefined && idx >= 0 ? Math.max(0, q.length - 1 - idx) : 0;
+        if (upcomingCount > 0) return 0;
 
-      if (activePlaylistRef.current.type === 'playlist') {
-        const list = activePlaylistRef.current.tracks;
-        const activeIdx = list.findIndex((t) => t.id === seedTrack.id);
-        if (activeIdx >= 0 && activeIdx < list.length - 1) {
-          const addedFirst = await preloadAndQueueTrack(list[activeIdx + 1], epoch);
-          if (queueGenerationRef.current !== epoch) return;
-          let addedSecond = false;
-          if (activeIdx + 2 < list.length) {
-            addedSecond = await preloadAndQueueTrack(list[activeIdx + 2], epoch);
+        if (activePlaylistRef.current.type === 'playlist') {
+          if (playlistEnqueueInFlightRef.current?.epoch === epoch) {
+            const finishedInTime = await awaitPlaylistEnqueueIfActive(epoch);
+            if (queueGenerationRef.current !== epoch) return 0;
+            const afterQ = await getQueue().catch(() => [] as Track[]);
+            const afterIdx = await getActiveTrackIndex().catch(() => undefined);
+            const afterUpcoming =
+              afterIdx !== undefined && afterIdx >= 0 ? Math.max(0, afterQ.length - 1 - afterIdx) : 0;
+            if (afterUpcoming > 0) return 0;
+            if (!finishedInTime && awaitingNextTrackRef.current?.epoch !== epoch) return 0;
           }
-          if (addedFirst || addedSecond) return;
+          // Não injeta rádio enquanto ainda houver faixas da playlist pendentes de resolução/retry
+          if (hasPendingTimedPlaylistWork(epoch)) {
+            return 0;
+          }
+
+          const list = activePlaylistRef.current.tracks;
+          const activeIdx = list.findIndex((t) => t.id === seedTrack.id);
+          if (activeIdx >= 0 && activeIdx < list.length - 1) {
+            const skipIds = new Set<string>(permanentlyFailedPlaylistIdsRef.current);
+            const pendingNow = pendingPlaylistRemainderRef.current;
+            if (pendingNow?.epoch === epoch) {
+              for (const t of pendingNow.reconnectOnlyTracks) {
+                if (t?.id) skipIds.add(t.id);
+              }
+            }
+            let addedPlaylist = 0;
+            for (let k = activeIdx + 1; k < list.length && addedPlaylist < 2; k += 1) {
+              const candidate = list[k];
+              if (!candidate?.id || skipIds.has(candidate.id)) continue;
+              const added = await preloadAndQueueTrack(candidate, epoch);
+              if (added) addedPlaylist += 1;
+              if (queueGenerationRef.current !== epoch) return addedPlaylist;
+            }
+            if (addedPlaylist > 0) return addedPlaylist;
+          }
+        }
+
+        const seenIds = new Set<string>([
+          seedTrack.id,
+          ...Array.from(queuedTrackIdsRef.current),
+          ...Array.from(inFlightQueueIdsRef.current),
+        ]);
+        const collectUnique = (items: TrackSummary[] | undefined) => {
+          const fresh: TrackSummary[] = [];
+          for (const item of items || []) {
+            if (!item?.id || seenIds.has(item.id)) continue;
+            seenIds.add(item.id);
+            fresh.push(item);
+          }
+          return fresh;
+        };
+
+        const radioBatch = await getTrackRadio(
+          seedTrack.id,
+          radioContinuationRef.current,
+          seedTrack.title,
+          seedTrack.artist
+        );
+        if (queueGenerationRef.current !== epoch) return 0;
+
+        // Re-checa se o usuário não inseriu músicas na fila enquanto a recomendação carregava
+        const latestQ = await getQueue();
+        const latestIdx = await getActiveTrackIndex();
+        const latestUpcomingCount =
+          latestIdx !== undefined && latestIdx >= 0
+            ? Math.max(0, latestQ.length - 1 - latestIdx)
+            : 0;
+        if (latestUpcomingCount > 0) return 0;
+
+        if (radioBatch.continuationToken) {
+          radioContinuationRef.current = radioBatch.continuationToken;
+        }
+
+        let pool = collectUnique(radioBatch.tracks);
+        let fetchedRelatedFallback = false;
+        if (pool.length < RECOMMENDED_UPCOMING_TARGET) {
+          fetchedRelatedFallback = true;
+          const related = await getRelatedTracks(
+            seedTrack.id,
+            seedTrack.title,
+            seedTrack.artist
+          );
+          if (queueGenerationRef.current !== epoch) return 0;
+          pool = pool.concat(collectUnique(related));
+        }
+
+        let addedCount = 0;
+        const tryQueueBatch = async (candidates: TrackSummary[]) => {
+          const shuffled = shuffleArray(candidates);
+          for (const rel of shuffled) {
+            if (queueGenerationRef.current !== epoch) return false;
+            if (addedCount >= RECOMMENDED_UPCOMING_TARGET) return true;
+            const ok = await preloadAndQueueTrack(rel, epoch);
+            if (ok) addedCount += 1;
+          }
+          return true;
+        };
+
+        if (!(await tryQueueBatch(pool))) return addedCount;
+
+        if (addedCount < RECOMMENDED_UPCOMING_TARGET && !fetchedRelatedFallback) {
+          const related = await getRelatedTracks(
+            seedTrack.id,
+            seedTrack.title,
+            seedTrack.artist
+          );
+          if (queueGenerationRef.current !== epoch) return addedCount;
+          const extra = collectUnique(related);
+          if (extra.length > 0) {
+            await tryQueueBatch(extra);
+          }
+        }
+        return addedCount;
+      } catch (radioErr) {
+        console.warn('[Radio] Falha ao autogerar fila infinita:', radioErr);
+        return 0;
+      } finally {
+        if (inFlightQueueFillRef.current?.promise === fillPromise) {
+          inFlightQueueFillRef.current = null;
         }
       }
+    })();
+    inFlightQueueFillRef.current = { key: fillKey, promise: fillPromise };
+    return fillPromise;
+  };
+  fillUpcomingQueueRef.current = fillUpcomingQueueIfEmpty;
 
-      const seenIds = new Set<string>([
-        seedTrack.id,
-        ...Array.from(queuedTrackIdsRef.current),
-        ...Array.from(inFlightQueueIdsRef.current),
-      ]);
-      const collectUnique = (items: TrackSummary[] | undefined) => {
-        const fresh: TrackSummary[] = [];
-        for (const item of items || []) {
-          if (!item?.id || seenIds.has(item.id)) continue;
-          seenIds.add(item.id);
-          fresh.push(item);
-        }
-        return fresh;
-      };
+  /**
+   * Serializa a retomada da playlist pendente antes de acionar o preenchimento genérico de fila,
+   * evitando duplicatas na reconexão, impedindo rádio no meio de playlists em resolução e
+   * reagendando nova tentativa com backoff caso o fim da fila falhe temporariamente.
+   */
+  const resumeQueueAndFillIfNeeded = async (
+    epoch: number,
+    seedTrack?: { id: string; title?: string; artist?: string },
+    options?: { includeReconnectOnly?: boolean }
+  ): Promise<void> => {
+    if (isCurrentlyOffline() || !isMediaProviderAvailable()) return;
+    if (queueGenerationRef.current !== epoch) return;
 
-      const radioBatch = await getTrackRadio(
-        seedTrack.id,
-        radioContinuationRef.current,
-        seedTrack.title,
-        seedTrack.artist
-      );
+    let playlistFinishedInTime = true;
+    if (playlistEnqueueInFlightRef.current?.epoch === epoch) {
+      playlistFinishedInTime = await awaitPlaylistEnqueueIfActive(epoch);
       if (queueGenerationRef.current !== epoch) return;
+    }
 
-      // Re-checa se o usuário não inseriu músicas na fila enquanto a recomendação carregava
-      const latestQ = await getQueue();
-      const latestIdx = await getActiveTrackIndex();
-      const latestUpcomingCount =
-        latestIdx !== undefined && latestIdx >= 0
-          ? Math.max(0, latestQ.length - 1 - latestIdx)
-          : 0;
-      if (latestUpcomingCount > 0) return;
+    const pendingPl = pendingPlaylistRemainderRef.current;
+    const hasPendingPlaylistToResume = Boolean(
+      pendingPl &&
+        pendingPl.epoch === epoch &&
+        (pendingPl.tracks.length > 0 ||
+          (options?.includeReconnectOnly && pendingPl.reconnectOnlyTracks.length > 0))
+    );
+    if (hasPendingPlaylistToResume) {
+      await resumePendingPlaylistRef.current({
+        includeReconnectOnly: Boolean(options?.includeReconnectOnly),
+      });
+      if (queueGenerationRef.current !== epoch) return;
+    }
 
-      if (radioBatch.continuationToken) {
-        radioContinuationRef.current = radioBatch.continuationToken;
+    if (await tryAdvanceAwaitingNextTrack(epoch)) {
+      return;
+    }
+
+    const [q, idx] = await Promise.all([
+      getQueue().catch(() => [] as Track[]),
+      getActiveTrackIndex().catch(() => undefined),
+    ]);
+    if (queueGenerationRef.current !== epoch) return;
+    const hasUpcoming = idx !== undefined && idx >= 0 && q.length - 1 - idx > 0;
+    const playlistStillPending = hasPendingTimedPlaylistWork(epoch) && playlistFinishedInTime;
+    if (!hasUpcoming && !playlistStillPending) {
+      const active =
+        seedTrack ??
+        (await getActiveTrack().catch(() => undefined)) ??
+        (idx !== undefined && idx >= 0 ? q[idx] : undefined);
+      if (active?.id && queueGenerationRef.current === epoch) {
+        await fillUpcomingQueueRef.current(epoch, {
+          id: active.id,
+          title: active.title,
+          artist: active.artist,
+        });
       }
+    }
 
-      let pool = collectUnique(radioBatch.tracks);
-      let fetchedRelatedFallback = false;
-      if (pool.length < RECOMMENDED_UPCOMING_TARGET) {
-        fetchedRelatedFallback = true;
-        const related = await getRelatedTracks(
-          seedTrack.id,
-          seedTrack.title,
-          seedTrack.artist
-        );
-        if (queueGenerationRef.current !== epoch) return;
-        pool = pool.concat(collectUnique(related));
+    if (queueGenerationRef.current === epoch) {
+      const advanced = await tryAdvanceAwaitingNextTrack(epoch);
+      if (
+        !advanced &&
+        awaitingNextTrackRef.current?.epoch === epoch &&
+        !isCurrentlyOffline() &&
+        isMediaProviderAvailable()
+      ) {
+        scheduleAwaitingNextTrackRetry();
       }
-
-      let addedCount = 0;
-      const tryQueueBatch = async (candidates: TrackSummary[]) => {
-        const shuffled = shuffleArray(candidates);
-        for (const rel of shuffled) {
-          if (queueGenerationRef.current !== epoch) return false;
-          if (addedCount >= RECOMMENDED_UPCOMING_TARGET) return true;
-          const ok = await preloadAndQueueTrack(rel, epoch);
-          if (ok) addedCount += 1;
-        }
-        return true;
-      };
-
-      if (!(await tryQueueBatch(pool))) return;
-
-      if (addedCount < RECOMMENDED_UPCOMING_TARGET && !fetchedRelatedFallback) {
-        const related = await getRelatedTracks(
-          seedTrack.id,
-          seedTrack.title,
-          seedTrack.artist
-        );
-        if (queueGenerationRef.current !== epoch) return;
-        const extra = collectUnique(related);
-        if (extra.length > 0) {
-          await tryQueueBatch(extra);
-        }
-      }
-    } catch (radioErr) {
-      console.warn('[Radio] Falha ao autogerar fila infinita:', radioErr);
     }
   };
+  resumeQueueAndFillRef.current = resumeQueueAndFillIfNeeded;
 
   /**
    * Inicia explicitamente a Rádio da Música atual: substitui a fila futura por 20+ faixas similares
@@ -1211,6 +1619,8 @@ export default function App() {
       if (!resumed) return;
     }
     const radioEpoch = ++queueGenerationRef.current;
+    clearAwaitingNextTrack();
+    permanentlyFailedPlaylistIdsRef.current.clear();
     inFlightQueueIdsRef.current.clear();
     setIsLoadingRadio(true);
     try {
@@ -1259,6 +1669,8 @@ export default function App() {
       if (!resumed) return;
     }
     const radioEpoch = ++queueGenerationRef.current;
+    clearAwaitingNextTrack();
+    permanentlyFailedPlaylistIdsRef.current.clear();
     inFlightQueueIdsRef.current.clear();
     setIsLoadingRadio(true);
     try {
@@ -1470,10 +1882,20 @@ export default function App() {
       if (!offlineNow && snap.reconnected) {
         setIsOfflineBannerDismissed(false);
         showToast(RECONNECTED_TOAST_MESSAGE, 'success');
-        if (interruptedPlaybackRef.current) {
-          interruptedPlaybackRef.current.attempts = 0;
-          void recoverInterruptedPlaybackRef.current();
-        }
+        resetAwaitingNextTrackBackoff();
+        const recoveryPromise = interruptedPlaybackRef.current
+          ? ((interruptedPlaybackRef.current.attempts = 0),
+            recoverInterruptedPlaybackRef.current())
+          : Promise.resolve();
+        void recoveryPromise
+          .catch(() => {})
+          .finally(() => {
+            void refreshUpcomingUrlsRef.current();
+          });
+        // Serializa playlist pendente (incluindo erros desconhecidos) antes do preenchimento de fila
+        void resumeQueueAndFillRef.current(queueGenerationRef.current, undefined, {
+          includeReconnectOnly: true,
+        });
         void syncSessionOnResume();
         void ensureDefaultExtensionInstalledIfNeeded();
         if (needsUpdateCheckOnReconnectRef.current) {
@@ -1489,20 +1911,111 @@ export default function App() {
 
     const unsubscribe = subscribeNetworkStatus(syncSnapshot);
     syncSnapshot(getNetworkSnapshot());
-    return unsubscribe;
+
+    // Ao trocar de rede real (ex.: Wi-Fi <-> 5G), renova as próximas URLs assinadas na fila nativa
+    let lastRealConnType = getConnectionType();
+    const isRealConn = (t: string) => Boolean(t) && t !== 'unknown' && t !== 'none';
+    const unsubscribeConn = subscribeConnectionType((nextType) => {
+      if (isRealConn(nextType)) {
+        if (isRealConn(lastRealConnType) && lastRealConnType !== nextType) {
+          void refreshUpcomingUrlsRef.current();
+        }
+        lastRealConnType = nextType;
+      }
+    });
+
+    const unsubscribeSilentReconnect = subscribeSilentReconnect(() => {
+      if (isCurrentlyOffline()) return;
+      if (interruptedPlaybackRef.current && !interruptedPlaybackRef.current.inFlight) {
+        interruptedPlaybackRef.current.attempts = 0;
+        interruptedPlaybackRef.current.interruptedAt = Date.now();
+        void recoverInterruptedPlaybackRef.current();
+      }
+      if (awaitingNextTrackRef.current) {
+        resetAwaitingNextTrackBackoff();
+        void resumeQueueAndFillRef.current(queueGenerationRef.current, undefined, {
+          includeReconnectOnly: true,
+        });
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeConn();
+      unsubscribeSilentReconnect();
+    };
   }, [showToast, runAutoUpdateCheck]);
 
-  // Telemetria passiva de buffering contínuo em streams remotos e pausa do pre-warmer Genjutsu
+  // Telemetria passiva de buffering contínuo em streams remotos, pausa do pre-warmer e watchdog de trava
   useEffect(() => {
     const isRemoteActive =
       typeof nativeActiveTrack?.url === 'string' &&
       /^https?:\/\//i.test(nativeActiveTrack.url);
     reportRemoteBuffering(Boolean(isBuffering && isRemoteActive));
     setGenjutsuPlaybackBuffering(isBuffering);
+
+    let stallTimer: BackgroundTimerHandle | null = null;
+    if (isBuffering && isRemoteActive && nativeActiveTrack?.id) {
+      const watchedTrack = nativeActiveTrack;
+      const watchedEpoch = queueGenerationRef.current;
+      const watchdogMs =
+        bufferingStallWatchdogOverrideMs ?? DEFAULT_BUFFERING_STALL_WATCHDOG_MS;
+      let startPosition = -1;
+      void getProgress()
+        .then((p) => {
+          startPosition = p?.position ?? 0;
+        })
+        .catch(() => {
+          startPosition = 0;
+        });
+
+      stallTimer = scheduleBackgroundTimer(() => {
+        stallTimer = null;
+        if (
+          queueGenerationRef.current !== watchedEpoch ||
+          interruptedPlaybackRef.current?.inFlight ||
+          isCurrentlyOffline()
+        ) {
+          return;
+        }
+        void Promise.all([
+          getActiveTrack().catch(() => undefined),
+          getPlayWhenReady().catch(() => false),
+          getProgress().catch(() => null),
+        ]).then(([currentTrack, playWhenReady, progress]) => {
+          if (
+            queueGenerationRef.current !== watchedEpoch ||
+            !playWhenReady ||
+            !currentTrack ||
+            currentTrack.id !== watchedTrack.id ||
+            interruptedPlaybackRef.current?.inFlight ||
+            isCurrentlyOffline()
+          ) {
+            return;
+          }
+          const currentPos = progress?.position ?? 0;
+          const baselinePos = startPosition >= 0 ? startPosition : currentPos;
+          // Se a posição não avançou nada durante o watchdog inteiro, renova o stream sem perder a fila
+          if (Math.abs(currentPos - baselinePos) < 0.5) {
+            console.warn(
+              `[App] Buffering travado há ${watchdogMs}ms em ${currentTrack.id} (${currentPos.toFixed(1)}s) — acionando recuperação.`
+            );
+            registerInterruptedPlayback(
+              currentTrack,
+              watchedEpoch,
+              currentPos,
+              'buffering-stall-timeout'
+            );
+          }
+        });
+      }, watchdogMs);
+    }
+
     return () => {
       reportRemoteBuffering(false);
+      if (stallTimer) cancelBackgroundTimer(stallTimer);
     };
-  }, [isBuffering, nativeActiveTrack?.url]);
+  }, [isBuffering, nativeActiveTrack?.id, nativeActiveTrack?.url]);
 
   // Cronometragem TTFA (Tap -> 1º Som) para observabilidade do Genjutsu.
   // O timestamp é capturado direto no listener do evento nativo (fora do ciclo de render do React);
@@ -1532,13 +2045,49 @@ export default function App() {
     invalidateQueueMirror();
     const unsubscribe = subscribePlaybackStateEvents((state, at) => {
       markPlaybackStateForTimeline(state, at);
+      if (state === State.Paused) {
+        clearAwaitingNextTrack();
+        if (playlistRetryTimerRef.current) {
+          cancelBackgroundTimer(playlistRetryTimerRef.current);
+          playlistRetryTimerRef.current = null;
+        }
+        if (interruptedPlaybackRef.current?.manualPlayRequested) {
+          interruptedPlaybackRef.current.cancelledByPause = true;
+          clearInterruptedPlayback();
+        } else if (interruptedRetryTimerRef.current) {
+          cancelBackgroundTimer(interruptedRetryTimerRef.current);
+          interruptedRetryTimerRef.current = null;
+        }
+        return;
+      }
+      if (state === State.Stopped || state === State.None) {
+        clearAwaitingNextTrack();
+        clearInterruptedPlayback();
+        clearPendingPlaylistRemainder();
+        return;
+      }
       if (state === State.Error) {
         endPlaybackStartWindow();
         return;
       }
       if (state !== State.Playing) return;
-      // Voltou a tocar (recuperação ou Play do usuário): cancela tentativas pendentes
-      interruptedPlaybackRef.current = null;
+      // Voltou a tocar (recuperação ou Play do usuário): cancela tentativas e timers pendentes
+      clearInterruptedPlayback();
+      // Se a mesma faixa voltou a tocar após PlaybackQueueEnded (replay), cancela espera de avanço;
+      // confirma com getPlaybackState() para ignorar evento Playing atrasado anterior ao fim da fila.
+      const waitingAtPlay = awaitingNextTrackRef.current;
+      if (waitingAtPlay && !advancingEndedQueueRef.current) {
+        void getPlaybackState()
+          .then((pbState) => {
+            if (
+              pbState?.state === State.Playing &&
+              awaitingNextTrackRef.current === waitingAtPlay
+            ) {
+              clearAwaitingNextTrack();
+            }
+          })
+          .catch(() => {});
+      }
       // Libera head-chunks adiados e o pre-warmer assim que o áudio começa
       endPlaybackStartWindow();
       if (isDevModeEnabled()) {
@@ -1583,7 +2132,7 @@ export default function App() {
   const clearInterruptedPlayback = () => {
     interruptedPlaybackRef.current = null;
     if (interruptedRetryTimerRef.current) {
-      clearTimeout(interruptedRetryTimerRef.current);
+      cancelBackgroundTimer(interruptedRetryTimerRef.current);
       interruptedRetryTimerRef.current = null;
     }
   };
@@ -1602,16 +2151,14 @@ export default function App() {
     // Sem rede quem retoma é o evento de reconexão; esgotadas as tentativas, reconexão ou Play
     if (isCurrentlyOffline() || pending.attempts > INTERRUPTED_RETRY_DELAYS_MS.length) return;
     if (interruptedRetryTimerRef.current) {
-      clearTimeout(interruptedRetryTimerRef.current);
+      cancelBackgroundTimer(interruptedRetryTimerRef.current);
     }
     const delayMs =
       interruptedRetryDelayOverrideMs ?? INTERRUPTED_RETRY_DELAYS_MS[pending.attempts - 1];
-    const timer = setTimeout(() => {
+    interruptedRetryTimerRef.current = scheduleBackgroundTimer(() => {
       interruptedRetryTimerRef.current = null;
       void recoverInterruptedPlaybackRef.current();
     }, delayMs);
-    interruptedRetryTimerRef.current = timer;
-    (timer as { unref?: () => void }).unref?.();
   };
 
   /**
@@ -1623,15 +2170,26 @@ export default function App() {
     track: Track,
     epoch: number,
     positionSec: number,
-    errorCode: string
+    errorCode: string,
+    options?: { manualPlay?: boolean }
   ) => {
+    const manualPlay = Boolean(options?.manualPlay);
     const last = lastPlaybackRecoveryRef.current;
     const failedWithoutProgress =
+      !manualPlay &&
       last !== null &&
       last.epoch === epoch &&
       last.trackId === track.id &&
       Math.abs(positionSec - last.positionSec) <= RECOVERY_PROGRESS_SEC;
-    const isNetworkError = errorCode.includes('network-connection');
+    const isLocalProxySource =
+      typeof track.url === 'string' && track.url.startsWith('http://127.0.0.1:');
+    const isTransientNetworkError =
+      manualPlay ||
+      isLocalProxySource ||
+      errorCode === 'manual-retry' ||
+      errorCode === 'buffering-stall-timeout' ||
+      errorCode.includes('network-connection') ||
+      errorCode.includes('timeout');
 
     clearInterruptedPlayback();
     const pending: InterruptedPlayback = {
@@ -1639,15 +2197,17 @@ export default function App() {
       epoch,
       interruptedAt: Date.now(),
       attempts: failedWithoutProgress ? last.attempts + 1 : 0,
-      useDownload: failedWithoutProgress && !isNetworkError,
+      useDownload: !manualPlay && failedWithoutProgress && !isTransientNetworkError,
       inFlight: false,
+      manualPlayRequested: manualPlay,
+      cancelledByPause: false,
     };
     interruptedPlaybackRef.current = pending;
 
     if (isCurrentlyOffline()) {
       revealOfflineBanner();
     }
-    if (failedWithoutProgress && isNetworkError) {
+    if (failedWithoutProgress && isTransientNetworkError) {
       if (!isCurrentlyOffline()) {
         showInterruptedRetryMessage(pending);
       }
@@ -1755,7 +2315,7 @@ export default function App() {
         getProgress().catch(() => null),
       ]);
       if (isStale()) return;
-      if (!playWhenReady) {
+      if (pending.manualPlayRequested ? pending.cancelledByPause : !playWhenReady) {
         clearInterruptedPlayback();
         return;
       }
@@ -1794,20 +2354,45 @@ export default function App() {
   };
   recoverInterruptedPlaybackRef.current = recoverInterruptedPlayback;
 
-  useEffect(() => clearInterruptedPlayback, []);
+  useEffect(() => {
+    return () => {
+      clearInterruptedPlayback();
+      clearPendingPlaylistRemainder();
+      clearAwaitingNextTrack();
+    };
+  }, []);
 
-  // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO) e sincronização de eventos
+  // Tratamento resiliente de erro de reprodução nativo (ExoPlayer 403 / IO), fim de fila e sincronização
   useTrackPlayerEvents(
     [
       Event.PlaybackError,
       Event.PlaybackActiveTrackChanged,
+      Event.PlaybackQueueEnded,
+      Event.RemoteSeek,
+      Event.RemoteJumpForward,
+      Event.RemoteJumpBackward,
     ],
     async (event) => {
+      if (
+        event.type === Event.RemoteSeek ||
+        event.type === Event.RemoteJumpForward ||
+        event.type === Event.RemoteJumpBackward
+      ) {
+        clearAwaitingNextTrack();
+        return;
+      }
       if (event.type === Event.PlaybackActiveTrackChanged) {
         invalidateQueueMirror();
         const interrupted = interruptedPlaybackRef.current;
         if (interrupted && event.track?.id !== interrupted.track.id) {
           clearInterruptedPlayback();
+        }
+        if (
+          awaitingNextTrackRef.current &&
+          event.track?.id &&
+          event.track.id !== awaitingNextTrackRef.current.endedTrackId
+        ) {
+          clearAwaitingNextTrack();
         }
         // Durante o início de uma faixa, não disputa a main thread com add/skip/play:
         // a seleção sincroniza a fila logo após o play nativo resolver.
@@ -1816,6 +2401,54 @@ export default function App() {
           return;
         }
         await syncPlayerQueue();
+        // Em segundo plano (tela bloqueada), garante preenchimento proativo sem depender do render React
+        const changedTrack = event.track as Track | null | undefined;
+        const currentEpoch = queueGenerationRef.current;
+        const handled = selectionHandledRef.current;
+        const isBackgroundNow = Boolean(
+          AppState?.currentState && AppState.currentState !== 'active'
+        );
+        if (
+          isBackgroundNow &&
+          changedTrack?.id &&
+          !(handled && handled.epoch === currentEpoch && handled.trackId === changedTrack.id)
+        ) {
+          void fillUpcomingQueueIfEmpty(currentEpoch, {
+            id: changedTrack.id,
+            title: changedTrack.title,
+            artist: changedTrack.artist,
+          });
+        }
+        return;
+      }
+
+      if (event.type === Event.PlaybackQueueEnded) {
+        if (repeatModeRef.current !== RepeatMode.Off) {
+          clearAwaitingNextTrack();
+          return;
+        }
+        const endedEpoch = queueGenerationRef.current;
+        const endedTrack =
+          (await getActiveTrack().catch(() => undefined)) ?? nativeActiveTrack;
+        if (!endedTrack?.id || queueGenerationRef.current !== endedEpoch) {
+          return;
+        }
+        // Marca intenção de avançar mesmo offline/sem provider ou com preenchimento já em curso
+        clearAwaitingNextTrack();
+        awaitingNextTrackRef.current = {
+          epoch: endedEpoch,
+          endedTrackId: endedTrack.id,
+          endedAt: Date.now(),
+          attempts: 0,
+        };
+        if (isCurrentlyOffline() || !isMediaProviderAvailable()) {
+          return;
+        }
+        await resumeQueueAndFillRef.current(endedEpoch, {
+          id: endedTrack.id,
+          title: endedTrack.title,
+          artist: endedTrack.artist,
+        });
         return;
       }
 
@@ -2002,6 +2635,13 @@ export default function App() {
           setExtensionRuntimeStatus(snap.status === 'active' ? 'not_installed' : snap.status);
         }
       });
+      if (
+        hasProvider &&
+        !isCurrentlyOffline() &&
+        (awaitingNextTrackRef.current || pendingPlaylistRemainderRef.current)
+      ) {
+        void resumeQueueAndFillRef.current(queueGenerationRef.current);
+      }
     });
     const unsubExtManager = subscribeExtensionManager((snap) => {
       batchUiUpdates(() => {
@@ -2390,8 +3030,17 @@ export default function App() {
           hasMediaProvider: isMediaProviderAvailable(),
           onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
         }).catch(() => {});
-        if (!isFastTestBoot && cameFromBackground) {
-          void syncSessionOnResume();
+        if (cameFromBackground && !isCurrentlyOffline()) {
+          // Retoma recuperação de áudio ou preenchimento de fila que tenha esgotado/pausado em segundo plano
+          if (interruptedPlaybackRef.current && !interruptedPlaybackRef.current.inFlight) {
+            interruptedPlaybackRef.current.attempts = 0;
+            void recoverInterruptedPlaybackRef.current();
+          }
+          resetAwaitingNextTrackBackoff();
+          void resumeQueueAndFillRef.current(queueGenerationRef.current);
+          if (!isFastTestBoot) {
+            void syncSessionOnResume();
+          }
         }
       }
     });
@@ -3379,48 +4028,471 @@ export default function App() {
     };
   };
 
+  const clearPendingPlaylistRemainder = () => {
+    pendingPlaylistRemainderRef.current = null;
+    if (playlistRetryTimerRef.current) {
+      cancelBackgroundTimer(playlistRetryTimerRef.current);
+      playlistRetryTimerRef.current = null;
+    }
+  };
+
   /**
    * Resolve e adiciona em ordem todas as faixas restantes de uma playlist logo após a faixa escolhida.
-   * Interrompe imediatamente se a geração da fila mudar (troca de faixa/playlist pelo usuário).
+   * Interrompe imediatamente se a geração da fila mudar. Registra TODA execução em
+   * `playlistEnqueueInFlightRef` para impedir que a rádio entre no meio da playlist.
+   * Em falhas temporárias/rede retém para retentativa; em erros desconhecidos não bloqueia as
+   * seguintes e retenta na próxima reconexão; em falhas permanentes descarta sem bloquear.
    */
-  const enqueuePlaylistRemainingTracks = async (
+  const enqueuePlaylistRemainingTracks = (
     epoch: number,
-    remainingTracks: PlayableTrack[]
-  ) => {
-    if (!remainingTracks || remainingTracks.length === 0) return;
+    remainingTracks: PlayableTrack[],
+    retryAttempt: number = 0,
+    trackRetryCounts: Map<string, number> = new Map(),
+    existingReconnectOnlyTracks: PlayableTrack[] = []
+  ): Promise<void> => {
+    if (!remainingTracks || remainingTracks.length === 0) return Promise.resolve();
+    if (queueGenerationRef.current !== epoch) return Promise.resolve();
+    if (playlistEnqueueInFlightRef.current?.epoch === epoch) {
+      return playlistEnqueueInFlightRef.current.promise;
+    }
 
-    const BATCH_SIZE = 4;
-    for (let i = 0; i < remainingTracks.length; i += BATCH_SIZE) {
-      if (queueGenerationRef.current !== epoch) return;
-      const chunk = remainingTracks.slice(i, i + BATCH_SIZE);
+    let runPromise: Promise<void> | null = null;
+    runPromise = (async () => {
+      let notifyAwaitingRadioFallback = false;
+      try {
+        const batchSize = isWifiConnection() ? 4 : 2;
+        const failedTracks: PlayableTrack[] = [];
+        const reconnectOnlyTracks: PlayableTrack[] = [...existingReconnectOnlyTracks];
+        const reconnectOnlyIds = new Set(reconnectOnlyTracks.map((t) => t.id));
+        let haltedIndex = remainingTracks.length;
+        let consecutiveFailedBatches = 0;
 
-      const resolvedChunk = await Promise.all(
-        chunk.map(async (item): Promise<Track | null> => {
-          if (!item?.id || queuedTrackIdsRef.current.has(item.id)) {
-            return null;
+        const insertResolvedBatch = async (validTracks: Track[]) => {
+          if (validTracks.length === 0) return;
+          const shouldPreserveOrder =
+            activePlaylistRef.current.type === 'playlist' && !isShuffleActiveRef.current;
+
+          if (shouldPreserveOrder) {
+            const orderMap = new Map<string, number>();
+            activePlaylistRef.current.tracks.forEach((t, idx) => {
+              if (t?.id && !orderMap.has(t.id)) orderMap.set(t.id, idx);
+            });
+            const [currentQ, currentActiveIdx] = await Promise.all([
+              getQueue().catch(() => [] as Track[]),
+              getActiveTrackIndex().catch(() => undefined),
+            ]);
+            if (queueGenerationRef.current !== epoch) return;
+
+            const hasOutOfOrderTrack =
+              currentActiveIdx !== undefined &&
+              currentActiveIdx >= 0 &&
+              validTracks.some((track) => {
+                const origIdx = orderMap.get(track.id);
+                if (origIdx === undefined) return false;
+                for (let j = currentActiveIdx + 1; j < currentQ.length; j += 1) {
+                  const queuedOrigIdx = orderMap.get(currentQ[j].id);
+                  if (queuedOrigIdx !== undefined && queuedOrigIdx > origIdx) return true;
+                }
+                return false;
+              });
+
+            if (hasOutOfOrderTrack) {
+              for (const track of validTracks) {
+                if (queueGenerationRef.current !== epoch) return;
+                const [qNow, activeNow] = await Promise.all([
+                  getQueue().catch(() => [] as Track[]),
+                  getActiveTrackIndex().catch(() => undefined),
+                ]);
+                if (queueGenerationRef.current !== epoch) return;
+                const origIdx = orderMap.get(track.id);
+                const activeOrigIdx =
+                  activeNow !== undefined && activeNow >= 0
+                    ? orderMap.get(qNow[activeNow]?.id)
+                    : undefined;
+                let insertAt = -1;
+                if (
+                  origIdx !== undefined &&
+                  activeNow !== undefined &&
+                  activeNow >= 0 &&
+                  (activeOrigIdx === undefined || activeOrigIdx < origIdx)
+                ) {
+                  for (let j = activeNow + 1; j < qNow.length; j += 1) {
+                    const queuedOrigIdx = orderMap.get(qNow[j].id);
+                    if (queuedOrigIdx !== undefined && queuedOrigIdx > origIdx) {
+                      insertAt = j;
+                      break;
+                    }
+                  }
+                }
+                if (insertAt >= 0) {
+                  await insertUpcomingTrackAtIndex(track, insertAt);
+                } else {
+                  await addTracksToQueue([track]);
+                }
+              }
+              return;
+            }
           }
-          try {
-            return await resolvePlayableToTrack(item);
-          } catch (err) {
-            console.warn('[PlaylistQueue] Falha ao resolver faixa da playlist:', item.id, err);
-            return null;
+
+          await addTracksToQueue(validTracks);
+        };
+
+        for (let i = 0; i < remainingTracks.length; i += batchSize) {
+          if (queueGenerationRef.current !== epoch) return;
+          if (isCurrentlyOffline()) {
+            haltedIndex = i;
+            break;
           }
-        })
-      );
 
-      if (queueGenerationRef.current !== epoch) return;
+          const chunk = remainingTracks.slice(i, i + batchSize);
+          const batchOutcomes = await Promise.all(
+            chunk.map(
+              async (
+                item
+              ): Promise<{
+                item: PlayableTrack;
+                track: Track | null;
+                retryable: boolean;
+                networkError: boolean;
+                deferUntilReconnect: boolean;
+              }> => {
+                if (
+                  !item?.id ||
+                  queuedTrackIdsRef.current.has(item.id) ||
+                  inFlightQueueIdsRef.current.has(item.id)
+                ) {
+                  return {
+                    item,
+                    track: null,
+                    retryable: false,
+                    networkError: false,
+                    deferUntilReconnect: false,
+                  };
+                }
+                inFlightQueueIdsRef.current.add(item.id);
+                try {
+                  const resolved = await resolvePlayableToTrack(item);
+                  return {
+                    item,
+                    track: resolved,
+                    retryable: false,
+                    networkError: false,
+                    deferUntilReconnect: false,
+                  };
+                } catch (err) {
+                  console.warn('[PlaylistQueue] Falha ao resolver faixa da playlist:', item.id, err);
+                  // Tentativas feitas offline não contam no limite individual nem descartam faixas
+                  if (isCurrentlyOffline()) {
+                    return {
+                      item,
+                      track: null,
+                      retryable: true,
+                      networkError: true,
+                      deferUntilReconnect: false,
+                    };
+                  }
+                  const isPermanent =
+                    isLocalDeviceTrackId(item.id) || isPermanentTrackError(err);
+                  if (isPermanent) {
+                    permanentlyFailedPlaylistIdsRef.current.add(item.id);
+                    return {
+                      item,
+                      track: null,
+                      retryable: false,
+                      networkError: false,
+                      deferUntilReconnect: false,
+                    };
+                  }
+                  const networkError = isNetworkLikeError(err);
+                  const prevRetries = trackRetryCounts.get(item.id) ?? 0;
+                  if (prevRetries >= MAX_PLAYLIST_TRACK_RETRIES) {
+                    // Limite atingido com a rede online (inclusive para erros temporários):
+                    // move para reconnectOnlyTracks sem descartar, liberando o restante e a rádio
+                    return {
+                      item,
+                      track: null,
+                      retryable: false,
+                      networkError,
+                      deferUntilReconnect: true,
+                    };
+                  }
+                  trackRetryCounts.set(item.id, prevRetries + 1);
+                  return {
+                    item,
+                    track: null,
+                    retryable: true,
+                    networkError,
+                    deferUntilReconnect: false,
+                  };
+                } finally {
+                  inFlightQueueIdsRef.current.delete(item.id);
+                }
+              }
+            )
+          );
 
-      const validTracks = resolvedChunk.filter((t): t is Track => {
-        if (!t || queuedTrackIdsRef.current.has(t.id)) return false;
-        queuedTrackIdsRef.current.add(t.id);
-        return true;
-      });
+          if (queueGenerationRef.current !== epoch) return;
 
-      if (validTracks.length > 0) {
-        await addTracksToQueue(validTracks);
+          const validTracks: Track[] = [];
+          let chunkRetryableFailures = 0;
+          let chunkNetworkFailures = 0;
+          for (const outcome of batchOutcomes) {
+            if (outcome.track && !queuedTrackIdsRef.current.has(outcome.track.id)) {
+              queuedTrackIdsRef.current.add(outcome.track.id);
+              validTracks.push(outcome.track);
+            } else if (outcome.retryable) {
+              failedTracks.push(outcome.item);
+              chunkRetryableFailures += 1;
+              if (outcome.networkError) {
+                chunkNetworkFailures += 1;
+              }
+            } else if (
+              outcome.deferUntilReconnect &&
+              outcome.item?.id &&
+              !reconnectOnlyIds.has(outcome.item.id)
+            ) {
+              reconnectOnlyIds.add(outcome.item.id);
+              reconnectOnlyTracks.push(outcome.item);
+              if (outcome.networkError) {
+                chunkNetworkFailures += 1;
+              }
+            }
+          }
+
+          if (validTracks.length > 0) {
+            consecutiveFailedBatches = 0;
+            await insertResolvedBatch(validTracks);
+            if (queueGenerationRef.current !== epoch) return;
+            await syncPlayerQueue();
+            void tryAdvanceAwaitingNextTrack(epoch);
+          } else if (isCurrentlyOffline()) {
+            haltedIndex = i + batchSize;
+            break;
+          } else if (chunkNetworkFailures > 0) {
+            consecutiveFailedBatches += 1;
+            // Limita sondagem durante queda real sem travar eternamente nas primeiras faixas
+            if (consecutiveFailedBatches >= MAX_CONSECUTIVE_FAILED_BATCHES) {
+              haltedIndex = i + batchSize;
+              break;
+            }
+          }
+        }
+
         if (queueGenerationRef.current !== epoch) return;
+
+        // Começa pelas faixas ainda não tentadas no próximo ciclo, garantindo que toda faixa seja alcançada
+        const unqueuedRemainder = [
+          ...remainingTracks.slice(haltedIndex),
+          ...failedTracks,
+        ].filter((t) => Boolean(t?.id) && !queuedTrackIdsRef.current.has(t.id));
+
+        const unqueuedReconnectOnly = reconnectOnlyTracks.filter(
+          (t) => Boolean(t?.id) && !queuedTrackIdsRef.current.has(t.id)
+        );
+
+        if (unqueuedRemainder.length === 0 && unqueuedReconnectOnly.length === 0) {
+          if (pendingPlaylistRemainderRef.current?.epoch === epoch) {
+            clearPendingPlaylistRemainder();
+          }
+          if (awaitingNextTrackRef.current?.epoch === epoch) {
+            notifyAwaitingRadioFallback = true;
+          }
+          return;
+        }
+
+        pendingPlaylistRemainderRef.current = {
+          epoch,
+          tracks: unqueuedRemainder,
+          reconnectOnlyTracks: unqueuedReconnectOnly,
+          retries: retryAttempt,
+          trackRetryCounts,
+        };
+
+        if (unqueuedRemainder.length === 0) {
+          if (awaitingNextTrackRef.current?.epoch === epoch) {
+            notifyAwaitingRadioFallback = true;
+          }
+          return;
+        }
+
+        if (
+          !isCurrentlyOffline() &&
+          retryAttempt < PLAYLIST_REMAINDER_RETRY_DELAYS_MS.length
+        ) {
+          const delayMs =
+            playlistRemainderRetryDelayOverrideMs ??
+            PLAYLIST_REMAINDER_RETRY_DELAYS_MS[retryAttempt];
+          if (playlistRetryTimerRef.current) {
+            cancelBackgroundTimer(playlistRetryTimerRef.current);
+          }
+          playlistRetryTimerRef.current = scheduleBackgroundTimer(() => {
+            playlistRetryTimerRef.current = null;
+            const pending = pendingPlaylistRemainderRef.current;
+            if (!pending || pending.epoch !== epoch || queueGenerationRef.current !== epoch) {
+              return;
+            }
+            if (pending.tracks.length === 0) return;
+            pendingPlaylistRemainderRef.current = null;
+            void enqueuePlaylistRemainingTracks(
+              epoch,
+              pending.tracks,
+              retryAttempt + 1,
+              pending.trackRetryCounts,
+              pending.reconnectOnlyTracks
+            );
+          }, delayMs);
+        }
+      } finally {
+        if (playlistEnqueueInFlightRef.current?.promise === runPromise) {
+          playlistEnqueueInFlightRef.current = null;
+        }
+        if (
+          notifyAwaitingRadioFallback &&
+          queueGenerationRef.current === epoch &&
+          awaitingNextTrackRef.current?.epoch === epoch &&
+          !isCurrentlyOffline() &&
+          isMediaProviderAvailable()
+        ) {
+          void resumeQueueAndFillRef.current(epoch);
+        }
+      }
+    })();
+
+    playlistEnqueueInFlightRef.current = { epoch, promise: runPromise };
+    return runPromise;
+  };
+
+  resumePendingPlaylistRef.current = async (options?: { includeReconnectOnly?: boolean }) => {
+    const currentEpoch = queueGenerationRef.current;
+    if (playlistEnqueueInFlightRef.current?.epoch === currentEpoch) {
+      await playlistEnqueueInFlightRef.current.promise;
+    }
+    const pending = pendingPlaylistRemainderRef.current;
+    if (!pending || isCurrentlyOffline() || !isMediaProviderAvailable()) return;
+    if (pending.epoch !== queueGenerationRef.current) {
+      clearPendingPlaylistRemainder();
+      return;
+    }
+    const includeReconnectOnly = Boolean(options?.includeReconnectOnly);
+    const tracksToRun: PlayableTrack[] = [...pending.tracks];
+    const remainingReconnectOnly: PlayableTrack[] = [];
+    if (includeReconnectOnly) {
+      // Reconexão real: restaura também reconnectOnlyTracks, zera o limite individual e recompõe ordem original
+      const seen = new Set(tracksToRun.map((t) => t.id));
+      for (const t of pending.reconnectOnlyTracks) {
+        if (t?.id && !seen.has(t.id)) {
+          seen.add(t.id);
+          tracksToRun.push(t);
+        }
+      }
+      pending.trackRetryCounts.clear();
+      if (activePlaylistRef.current.type === 'playlist') {
+        const orderMap = new Map<string, number>();
+        activePlaylistRef.current.tracks.forEach((t, idx) => {
+          if (t?.id && !orderMap.has(t.id)) orderMap.set(t.id, idx);
+        });
+        tracksToRun.sort(
+          (a, b) => (orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+        );
+      }
+    } else {
+      remainingReconnectOnly.push(...pending.reconnectOnlyTracks);
+    }
+    if (tracksToRun.length === 0) return;
+    clearPendingPlaylistRemainder();
+    await enqueuePlaylistRemainingTracks(
+      pending.epoch,
+      tracksToRun,
+      includeReconnectOnly ? 0 : pending.retries,
+      pending.trackRetryCounts,
+      remainingReconnectOnly
+    );
+  };
+
+  /**
+   * Renova as URLs assinadas das próximas faixas remotas na fila nativa após reconexão ou
+   * troca Wi-Fi <-> dados móveis, evitando erro 403/delay quando a música atual terminar.
+   */
+  refreshUpcomingUrlsRef.current = async () => {
+    if (
+      refreshUpcomingUrlsInFlightRef.current ||
+      interruptedPlaybackRef.current?.inFlight ||
+      isCurrentlyOffline() ||
+      !isMediaProviderAvailable()
+    ) {
+      return;
+    }
+    const epoch = queueGenerationRef.current;
+    refreshUpcomingUrlsInFlightRef.current = true;
+    try {
+      const [queue, activeIdx] = await Promise.all([
+        getQueue().catch(() => [] as Track[]),
+        getActiveTrackIndex().catch(() => undefined),
+      ]);
+      if (
+        queueGenerationRef.current !== epoch ||
+        activeIdx === undefined ||
+        activeIdx < 0 ||
+        activeIdx >= queue.length - 1
+      ) {
+        return;
+      }
+
+      const candidates = queue
+        .slice(activeIdx + 1, activeIdx + 1 + UPCOMING_URL_REFRESH_COUNT)
+        .map((track, offset) => ({ track, index: activeIdx + 1 + offset }))
+        .filter(
+          ({ track }) =>
+            Boolean(track?.id) &&
+            !isLocalDeviceTrackId(track.id) &&
+            typeof track.url === 'string' &&
+            /^https:\/\//i.test(track.url)
+        );
+
+      let updatedAny = false;
+      for (const { track, index } of candidates) {
+        if (queueGenerationRef.current !== epoch || isCurrentlyOffline()) break;
+        try {
+          const localUri = await getLocalTrackUri(track.id).catch(() => null);
+          if (queueGenerationRef.current !== epoch) break;
+          if (localUri) {
+            const ok = await replaceUpcomingTrackAtIndex(index, track.id, {
+              id: track.id,
+              url: localUri,
+              title: track.title || 'Música',
+              artist: track.artist || 'Artista',
+              artwork: typeof track.artwork === 'string' ? track.artwork : undefined,
+              duration: track.duration,
+            });
+            if (ok) updatedAny = true;
+            continue;
+          }
+          invalidateStreamCache(track.id);
+          const streamInfo = await getAudioStream(track.id);
+          if (queueGenerationRef.current !== epoch) break;
+          const ok = await replaceUpcomingTrackAtIndex(index, track.id, {
+            id: track.id,
+            url: buildUnthrottledPlaybackUrl(streamInfo.streamUrl, streamInfo.contentLength),
+            title: track.title || streamInfo.title || 'Música',
+            artist: track.artist || streamInfo.artist || 'Artista',
+            artwork:
+              (typeof track.artwork === 'string' && track.artwork) ||
+              streamInfo.thumbnailUrl,
+            duration: streamInfo.duration || track.duration,
+            userAgent: streamInfo.userAgent,
+            headers: streamInfo.headers,
+            contentType: streamInfo.mimeType,
+          });
+          if (ok) updatedAny = true;
+        } catch {
+          // Melhor esforço: se falhar agora, o PlaybackError da transição assume
+        }
+      }
+      if (updatedAny && queueGenerationRef.current === epoch) {
         await syncPlayerQueue();
       }
+    } finally {
+      refreshUpcomingUrlsInFlightRef.current = false;
     }
   };
 
@@ -3620,6 +4692,9 @@ export default function App() {
     const tapStartedAt = Date.now();
     const selectionEpoch = ++queueGenerationRef.current;
     clearPostPlayQueueTimer();
+    clearPendingPlaylistRemainder();
+    clearAwaitingNextTrack();
+    permanentlyFailedPlaylistIdsRef.current.clear();
     const isPlaylistReset = Boolean(options?.resetQueueForPlaylist);
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
     const isLocalTrack = isLocalDeviceTrackId(track.id);
@@ -3810,6 +4885,7 @@ export default function App() {
         queuedTrackIdsRef.current = new Set(queueTracks.map((t) => t.id));
         radioContinuationRef.current = undefined;
         originalQueueRef.current = [];
+        isShuffleActiveRef.current = false;
         batchUiUpdates(() => {
           setIsShuffleActive(false);
           setRestoredSession(null);
@@ -4078,6 +5154,7 @@ export default function App() {
           }
           if (nativeResolvedOk && queueGenerationRef.current === selectionEpoch) {
             // Libera estado de loading assim que o play disparou, antes de sincronizar fila em background
+            isShuffleActiveRef.current = Boolean(options?.initialShuffle);
             setIsLoadingAudio(false);
             setRestoredSession(null);
             setIsShuffleActive(Boolean(options?.initialShuffle));
@@ -4111,8 +5188,26 @@ export default function App() {
         const remainingPlaylistTracks =
           currentIndex >= 0 ? activeList.slice(currentIndex + 1) : [];
         if (remainingPlaylistTracks.length > 0) {
+          pendingPlaylistRemainderRef.current = {
+            epoch: selectionEpoch,
+            tracks: remainingPlaylistTracks,
+            reconnectOnlyTracks: [],
+            retries: 0,
+            trackRetryCounts: new Map(),
+          };
           schedulePostPlayQueueWork(selectionEpoch, () => {
-            void enqueuePlaylistRemainingTracks(selectionEpoch, remainingPlaylistTracks);
+            const pending = pendingPlaylistRemainderRef.current;
+            if (!pending || pending.epoch !== selectionEpoch || queueGenerationRef.current !== selectionEpoch) {
+              return;
+            }
+            clearPendingPlaylistRemainder();
+            void enqueuePlaylistRemainingTracks(
+              selectionEpoch,
+              pending.tracks,
+              0,
+              pending.trackRetryCounts,
+              pending.reconnectOnlyTracks
+            );
           });
           return;
         }
@@ -4240,6 +5335,34 @@ export default function App() {
         await resumeRestoredSession(restoredSession);
         return;
       }
+      // Se o stream estava interrompido (ou em erro após esgotar tentativas), Play renova a fonte direto
+      if (interruptedPlaybackRef.current && !interruptedPlaybackRef.current.inFlight) {
+        if (!isCurrentlyOffline()) {
+          interruptedPlaybackRef.current.attempts = 0;
+          interruptedPlaybackRef.current.interruptedAt = Date.now();
+          interruptedPlaybackRef.current.useDownload = false;
+          interruptedPlaybackRef.current.manualPlayRequested = true;
+          interruptedPlaybackRef.current.cancelledByPause = false;
+          void recoverInterruptedPlaybackRef.current();
+          return;
+        }
+      } else if (
+        playbackState.state === State.Error &&
+        nativeActiveTrack &&
+        typeof nativeActiveTrack.url === 'string' &&
+        /^https?:\/\//i.test(nativeActiveTrack.url) &&
+        !isCurrentlyOffline()
+      ) {
+        const progress = await getProgress().catch(() => null);
+        registerInterruptedPlayback(
+          nativeActiveTrack,
+          queueGenerationRef.current,
+          progress?.position || 0,
+          'manual-retry',
+          { manualPlay: true }
+        );
+        return;
+      }
       await togglePlayback();
     } catch (err) {
       console.error('Erro ao alternar reprodução:', err);
@@ -4247,6 +5370,7 @@ export default function App() {
   };
 
   const handleSeekTo = async (positionInSeconds: number) => {
+    clearAwaitingNextTrack();
     if (!nativeActiveTrack && restoredSession) {
       const duration = restoredSession.track.duration || 0;
       const clamped =
@@ -4262,6 +5386,7 @@ export default function App() {
   };
 
   const handleSeekRelative = async (seconds: number) => {
+    clearAwaitingNextTrack();
     if (!nativeActiveTrack && restoredSession) {
       await handleSeekTo(restoredSession.positionSec + seconds);
       return;
@@ -4332,6 +5457,9 @@ export default function App() {
             ? RepeatMode.Track
             : RepeatMode.Off;
       repeatModeRef.current = nextMode;
+      if (nextMode !== RepeatMode.Off) {
+        clearAwaitingNextTrack();
+      }
       setRepeatModeState(nextMode);
       await setRepeatMode(nextMode);
     } catch (err) {
@@ -4342,6 +5470,7 @@ export default function App() {
   const handleToggleShuffle = async () => {
     try {
       const nextState = !isShuffleActive;
+      isShuffleActiveRef.current = nextState;
       setIsShuffleActive(nextState);
       if (nextState) {
         const [currentQueue, nativeIdx] = await Promise.all([
