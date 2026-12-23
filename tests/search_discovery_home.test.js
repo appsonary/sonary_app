@@ -6,14 +6,18 @@ const TestRenderer = require('react-test-renderer');
 const { dbInstance } = require('./mocks/sqliteMock');
 
 const {
+  addTrackToPlaylist,
+  createPlaylist,
   exportUserDatabaseSnapshot,
   FAVORITES_PLAYLIST_ID,
   getAppSetting,
+  getDiscoveryLibrarySignals,
   getPlaybackHistory,
   importUserDatabaseSnapshot,
   incrementPlaybackHistoryPlayCount,
   invalidateDatabaseCaches,
   recordPlaybackHistory,
+  saveDownloadedTrack,
   setAppSetting,
 } = require('../services/database');
 const { validateAndNormalizeBackupJson } = require('../services/backup');
@@ -24,15 +28,18 @@ const {
   DISCOVERY_CACHE_KEY,
   DISCOVERY_CACHE_TTL_MS,
   fetchPersonalizedRecommendations,
+  getAnchorRecommendationSeedKeys,
   getCachedRecommendations,
   resolveFavoriteArtistAvatars,
   selectRecommendationSeeds,
   shouldRefreshRecommendations,
+  userPrefersNoiseTracks,
 } = require('../services/searchDiscovery');
 const {
   getMediaProvider,
   reconcileStreamMetadata,
   registerMediaProvider,
+  resetMediaProvider,
 } = require('../services/mediaProvider');
 const { SearchDiscoveryHome } = require('../components/SearchDiscoveryHome');
 const App = require('../App').default;
@@ -279,13 +286,13 @@ test('SearchDiscovery: computeFavoriteArtists pontua por playCount + Curtidas, l
   }
 });
 
-test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para local_*, deduplica/exclui recentes, respeita force/TTL/fallback e resolve avatares sem alucinação', async () => {
+test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para local_* e getTrackRadio primário com fallback getRelatedTracks, deduplica/exclui recentes, respeita force/TTL/fallback e resolve avatares sem alucinação', async () => {
   const prevProvider = getMediaProvider();
   const relatedCalls = [];
   const trackRadioCalls = [];
   const artistRadioCalls = [];
   let shouldFailNetwork = false;
-  let returnEmptyRelated = false;
+  let returnEmptyRadio = false;
 
   const makeTrack = (id, title, artist) => ({
     id,
@@ -301,24 +308,24 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     async getRelatedTracks(mediaId) {
       relatedCalls.push(mediaId);
       if (shouldFailNetwork) throw new Error('Offline');
-      if (returnEmptyRelated) return [];
-      return [
-        makeTrack('recent_excluded', 'Already Recent', 'Recent Artist'),
-        makeTrack('shared_dup', 'Shared Song', 'Shared Artist'),
-        ...Array.from({ length: 8 }, (_, i) =>
-          makeTrack(`rel_${mediaId}_${i}`, `Related ${i}`, `Artist ${i}`)
-        ),
-      ];
+      return Array.from({ length: 6 }, (_, i) =>
+        makeTrack(`rel_${mediaId}_${i}`, `Related Fallback ${i}`, `Fallback Artist ${i}`)
+      );
     },
     async getTrackRadio(mediaId) {
       trackRadioCalls.push(mediaId);
       if (shouldFailNetwork) throw new Error('Offline');
+      if (returnEmptyRadio) return { seedId: mediaId, title: 'Rádio', tracks: [] };
       return {
         seedId: mediaId,
         title: 'Rádio da Música',
-        tracks: Array.from({ length: 6 }, (_, i) =>
-          makeTrack(`tradio_${i}`, `Track Radio ${i}`, `Radio Artist ${i}`)
-        ),
+        tracks: [
+          makeTrack('recent_excluded', 'Already Recent', 'Recent Artist'),
+          makeTrack('shared_dup', 'Shared Song', 'Shared Artist'),
+          ...Array.from({ length: 8 }, (_, i) =>
+            makeTrack(`tradio_${mediaId}_${i}`, `Track Radio ${i}`, `Radio Artist ${i}`)
+          ),
+        ],
       };
     },
     async getArtistRadio(artistName) {
@@ -359,14 +366,14 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
       { id: '2', trackId: 'trk_seed1', title: 'HEEL', artist: 'Leon Thomas', duration: 236, thumbnailUrl: '', playedAt: now - 1000, playCount: 4 },
     ];
 
-    const seeds = selectRecommendationSeeds(history, [], now);
+    const seeds = selectRecommendationSeeds(history, [], now, 3, undefined, { random: () => 0 });
     assert.strictEqual(seeds.length, 2);
     assert.strictEqual(seeds[0].isLocalDevice, true);
 
     const first = await fetchPersonalizedRecommendations(
       seeds,
       new Set(['trk_seed1', 'local_fav', 'recent_excluded']),
-      { nowMs: now }
+      { nowMs: now, random: () => 0.1 }
     );
     assert.strictEqual(first.fromCache, false);
     assert.strictEqual(first.tracks.length, 10);
@@ -376,7 +383,9 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
       1,
       'Faixa repetida entre sementes deve ser deduplicada'
     );
-    assert.deepStrictEqual(relatedCalls, ['trk_seed1']);
+    assert.strictEqual(first.tracks[0].id, 'shared_dup', 'Co-ocorrência entre 2 sementes deve subir para o topo');
+    assert.deepStrictEqual(trackRadioCalls, ['trk_seed1']);
+    assert.deepStrictEqual(relatedCalls, []);
     assert.deepStrictEqual(artistRadioCalls, ['Silence Tell Stories']);
 
     // Segunda chamada dentro do TTL usa cache SQLite sem bater na rede
@@ -384,10 +393,10 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
       nowMs: now + 60_000,
     });
     assert.strictEqual(second.fromCache, true);
-    assert.strictEqual(relatedCalls.length, 1);
+    assert.strictEqual(trackRadioCalls.length, 1);
     assert.strictEqual(artistRadioCalls.length, 1);
 
-    // Regra de mudança de sementes: 1 de 3 não invalida, >= 2 de 3 invalida
+    // Regra de mudança de âncoras: 1 de 3 não invalida, >= 2 de 3 invalida
     const threeSeedCache = {
       tracks: first.tracks,
       seedKeys: ['s1', 's2', 's3'],
@@ -396,17 +405,18 @@ test('SearchDiscovery: fetchPersonalizedRecommendations usa getArtistRadio para 
     assert.strictEqual(shouldRefreshRecommendations(threeSeedCache, ['s1', 's2', 's4'], now + 1000), false);
     assert.strictEqual(shouldRefreshRecommendations(threeSeedCache, ['s1', 's4', 's5'], now + 1000), true);
 
-    // force: true ignora TTL e aciona fallback getTrackRadio quando getRelatedTracks vem vazio
-    returnEmptyRelated = true;
+    // force: true ignora TTL e aciona fallback getRelatedTracks quando getTrackRadio vem vazio
+    returnEmptyRadio = true;
     const forced = await fetchPersonalizedRecommendations(seeds, new Set(['trk_seed1', 'local_fav']), {
       force: true,
       nowMs: now + 120_000,
+      random: () => 0.1,
     });
     assert.strictEqual(forced.fromCache, false);
-    assert.strictEqual(relatedCalls.length, 2);
-    assert.deepStrictEqual(trackRadioCalls, ['trk_seed1']);
-    assert.ok(forced.tracks.some((t) => t.id.startsWith('tradio_')));
-    returnEmptyRelated = false;
+    assert.strictEqual(trackRadioCalls.length, 2);
+    assert.deepStrictEqual(relatedCalls, ['trk_seed1']);
+    assert.ok(forced.tracks.some((t) => t.id.startsWith('rel_trk_seed1_')));
+    returnEmptyRadio = false;
 
     // Após TTL expirado em modo offline: preserva cache anterior silenciosamente sem erro
     const cached = await getCachedRecommendations();
@@ -752,6 +762,258 @@ test('MediaProvider Core Fallbacks: reconcileStreamMetadata heals generic artist
     // 4. artistCandidateMatchesTarget does not fall back to raw label when provider strips synthetic label to empty
     assert.strictEqual(artistCandidateMatchesTarget('Synthetic Label', 'Synthetic Label'), false);
   } finally {
+    registerMediaProvider(prevProvider);
+  }
+});
+
+test('SearchDiscovery: decaimento temporal supera playCount antigo, desconta skips e incorpora playlists/downloads via getDiscoveryLibrarySignals', async () => {
+  const now = 1_750_000_000_000;
+  const DAY = 24 * 60 * 60 * 1000;
+
+  const pl1 = await createPlaylist('Indie & Dream Pop');
+  const pl2 = await createPlaylist('Favoritas da Semana');
+  await addTrackToPlaylist(pl1.id, {
+    id: 'trk_pl_curated',
+    title: 'Perspective',
+    artist: 'Cafuné',
+    duration: 210,
+    thumbnailUrl: 'https://cdn.example.com/cafune.jpg',
+  });
+  await addTrackToPlaylist(pl2.id, {
+    id: 'trk_pl_curated',
+    title: 'Perspective',
+    artist: 'Cafuné',
+    duration: 210,
+    thumbnailUrl: 'https://cdn.example.com/cafune.jpg',
+  });
+  await saveDownloadedTrack(
+    {
+      id: 'trk_pl_curated',
+      title: 'Perspective',
+      artist: 'Cafuné',
+      duration: 210,
+      thumbnailUrl: 'https://cdn.example.com/cafune.jpg',
+    },
+    'file:///offline/cafune.m4a'
+  );
+
+  const signals = await getDiscoveryLibrarySignals();
+  assert.strictEqual(signals.playlistTracks.length, 1);
+  assert.strictEqual(signals.playlistTracks[0].trackId, 'trk_pl_curated');
+  assert.strictEqual(signals.playlistTracks[0].playlistCount, 2);
+  assert.strictEqual(signals.downloadedTrackIds.has('trk_pl_curated'), true);
+
+  const history = [
+    // Antiga com muitos plays (90 dias atrás)
+    { id: 'h1', trackId: 'trk_old_binge', title: 'Save The World', artist: 'Swedish House Mafia', duration: 214, thumbnailUrl: '', playedAt: now - 90 * DAY, playCount: 15 },
+    // Recente curtida com poucos plays
+    { id: 'h2', trackId: 'trk_recent_fav', title: 'Tek It', artist: 'Cafuné Alt', duration: 192, thumbnailUrl: '', playedAt: now - 2 * DAY, playCount: 3 },
+    // Pulo rápido hoje (playCount = 1, sem curtida nem playlist)
+    { id: 'h3', trackId: 'trk_skip', title: 'Random Skip', artist: 'Skip Artist', duration: 180, thumbnailUrl: '', playedAt: now, playCount: 1 },
+    // Audição real (playCount = 2)
+    { id: 'h4', trackId: 'trk_real', title: 'Real Listen', artist: 'Real Artist', duration: 205, thumbnailUrl: '', playedAt: now - 3 * DAY, playCount: 2 },
+    // Ruído / mix longo não deve virar semente quando há opções limpas
+    { id: 'h5', trackId: 'trk_noise_seed', title: 'Some Song (Cover)', artist: 'Cover Guy', duration: 200, thumbnailUrl: '', playedAt: now, playCount: 20 },
+    { id: 'h6', trackId: 'trk_long_mix', title: '1 Hour Lo-Fi Mix', artist: 'Mix Channel', duration: 3600, thumbnailUrl: '', playedAt: now, playCount: 20 },
+  ];
+
+  const favorites = [
+    {
+      playlistId: FAVORITES_PLAYLIST_ID,
+      id: 'trk_recent_fav',
+      trackId: 'trk_recent_fav',
+      title: 'Tek It',
+      artist: 'Cafuné Alt',
+      duration: 192,
+      thumbnailUrl: '',
+      position: 0,
+      addedAt: now - 1 * DAY,
+      isDownloaded: false,
+    },
+  ];
+
+  const anchors = getAnchorRecommendationSeedKeys(history, favorites, now, 3, undefined, {
+    playlistTracks: signals.playlistTracks,
+    downloadedTrackIds: signals.downloadedTrackIds,
+  });
+
+  // Top 3 âncoras devem priorizar curtida recente + curadoria em playlists/download + audição real,
+  // superando a antiga de 90 dias, o pulo rápido e os ruídos/mixes
+  assert.strictEqual(anchors[0], 'trk_recent_fav');
+  assert.strictEqual(anchors[1], 'trk_pl_curated');
+  assert.strictEqual(anchors[2], 'trk_real');
+  assert.strictEqual(anchors.includes('trk_noise_seed'), false);
+  assert.strictEqual(anchors.includes('trk_long_mix'), false);
+  assert.strictEqual(anchors.includes('trk_skip'), false);
+  assert.strictEqual(anchors.includes('trk_old_binge'), false);
+  assert.strictEqual(userPrefersNoiseTracks(history, favorites), false);
+});
+
+test('SearchDiscovery: re-ranking filtra covers/duplicatas canônicas, aplica teto por artista/conhecidos e rotaciona sem repetir no force refresh', async () => {
+  const prevProvider = getMediaProvider();
+  const makeTrack = (id, title, artist) => ({
+    id,
+    title,
+    artist,
+    duration: 200,
+    formattedDuration: '3:20',
+    thumbnailUrl: `https://cdn.example.com/${id}.jpg`,
+  });
+
+  registerMediaProvider({
+    ...prevProvider,
+    async getTrackRadio(mediaId) {
+      if (mediaId === 'seed_a') {
+        return {
+          seedId: mediaId,
+          title: 'Radio A',
+          tracks: [
+            makeTrack('noise_cover', 'Like I Want You (Cover)', 'Joseph Solomon'),
+            makeTrack('noise_slowed', 'Track Slowed + Reverb', 'Edit Channel'),
+            makeTrack('dup_vid', 'Starlight (Official Video)', 'Indie Band'),
+            makeTrack('known_1', 'Known Hit 1', 'Known Artist 1'),
+            makeTrack('known_2', 'Known Hit 2', 'Known Artist 2'),
+            makeTrack('known_3', 'Known Hit 3', 'Known Artist 3'),
+            makeTrack('known_4', 'Known Hit 4', 'Known Artist 4'),
+            makeTrack('known_5', 'Known Hit 5', 'Known Artist 5'),
+            makeTrack('same_art_1', 'Song One', 'Repeat Artist'),
+            makeTrack('same_art_2', 'Song Two', 'Repeat Artist'),
+            ...Array.from({ length: 12 }, (_, i) =>
+              makeTrack(`fresh_a_${i}`, `Fresh A ${i}`, `New Artist A${i}`)
+            ),
+          ],
+        };
+      }
+      return {
+        seedId: mediaId,
+        title: 'Radio B',
+        tracks: [
+          // Versão limpa da mesma música canônica de dup_vid (co-ocorrência + prefere versão sem Official Video e herda duração)
+          { id: 'dup_clean', title: 'Starlight', artist: 'Indie Band', duration: 0, formattedDuration: '', thumbnailUrl: 'https://cdn.example.com/dup_clean.jpg' },
+          // Faixa vinda do MPTRt_ sem duração não deve virar "0:00"
+          { id: 'fresh_b_nodur', title: 'Fresh No Duration', artist: 'New Artist NoDur', duration: 0, formattedDuration: '', thumbnailUrl: 'https://cdn.example.com/nodur.jpg' },
+          ...Array.from({ length: 12 }, (_, i) =>
+            makeTrack(`fresh_b_${i}`, `Fresh B ${i}`, `New Artist B${i}`)
+          ),
+        ],
+      };
+    },
+  });
+
+  try {
+    const now = 1_750_000_000_000;
+    const seeds = [
+      { key: 'seed_a', trackId: 'seed_a', title: 'Seed A', artistName: 'Seed Artist A', isLocalDevice: false, score: 5 },
+      { key: 'seed_b', trackId: 'seed_b', title: 'Seed B', artistName: 'Seed Artist B', isLocalDevice: false, score: 4 },
+    ];
+    const knownArtistKeys = new Set([
+      'known artist 1',
+      'known artist 2',
+      'known artist 3',
+      'known artist 4',
+      'known artist 5',
+    ]);
+
+    const first = await fetchPersonalizedRecommendations(seeds, new Set(), {
+      nowMs: now,
+      knownArtistKeys,
+      random: () => 0.1,
+    });
+
+    assert.strictEqual(first.tracks.length, 10);
+    // Covers e slowed filtrados
+    assert.strictEqual(first.tracks.some((t) => t.id === 'noise_cover' || t.id === 'noise_slowed'), false);
+    // Co-ocorrência sobe ao topo, escolhe versão limpa em vez de (Official Video) e herda duração real
+    assert.strictEqual(first.tracks[0].id, 'dup_clean');
+    assert.strictEqual(first.tracks[0].duration, 200);
+    assert.strictEqual(first.tracks[0].formattedDuration, '3:20');
+    assert.strictEqual(first.tracks.some((t) => t.id === 'dup_vid'), false);
+    // Faixa vinda do MPTRt_ sem duração mantém formattedDuration vazio (nunca "0:00")
+    const noDurTrack = first.tracks.find((t) => t.id === 'fresh_b_nodur');
+    assert.ok(noDurTrack);
+    assert.strictEqual(noDurTrack.formattedDuration, '');
+    // Máximo 1 faixa por artista
+    assert.ok(first.tracks.filter((t) => t.artist === 'Repeat Artist').length <= 1);
+    // Teto de artistas conhecidos (<= 3 de 10, >= 70% descoberta)
+    const knownCount = first.tracks.filter((t) => knownArtistKeys.has(t.artist.toLowerCase())).length;
+    assert.ok(knownCount <= 3, `Esperado <= 3 faixas de artistas conhecidos, veio ${knownCount}`);
+
+    // Refresh manual (force: true) evita repetir as 10 faixas anteriores via recentShownIds
+    const firstIds = new Set(first.tracks.map((t) => t.id));
+    const second = await fetchPersonalizedRecommendations(seeds, new Set(), {
+      force: true,
+      nowMs: now + 5_000,
+      recentShownIds: firstIds,
+      knownArtistKeys,
+      random: () => 0.2,
+    });
+
+    assert.strictEqual(second.fromCache, false);
+    assert.strictEqual(second.tracks.length, 10);
+    const overlap = second.tracks.filter((t) => firstIds.has(t.id));
+    assert.strictEqual(overlap.length, 0, 'Refresh com pool suficiente não deve repetir faixas recém-exibidas');
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
+});
+
+test('App integration: hidrata "Para você" automaticamente quando o MediaProvider fica pronto após o boot', async () => {
+  resetAllMocks();
+  const prevProvider = getMediaProvider();
+  resetMediaProvider();
+
+  let tree;
+  try {
+    await recordPlaybackHistory({
+      id: 'seed_late_boot',
+      title: 'Perspective',
+      artist: 'Cafuné',
+      duration: 210,
+      thumbnailUrl: 'https://cdn.example.com/cafune.jpg',
+    });
+
+    // Monta o App ANTES de o MediaProvider estar registrado (simula WebView subindo)
+    await actAsync(async () => {
+      tree = TestRenderer.create(React.createElement(App));
+    });
+    await actAsync(async () => {});
+    assert.strictEqual(tree.root.findAllByProps({ testID: 'search-recommendations' }).length, 0);
+
+    // Agora a WebView conclui boot e registra o MediaProvider
+    let radioCalled = false;
+    await actAsync(async () => {
+      registerMediaProvider({
+        ...prevProvider,
+        async getTrackRadio(mediaId) {
+          radioCalled = true;
+          return {
+            seedId: mediaId,
+            title: 'Radio',
+            tracks: Array.from({ length: 6 }, (_, i) => ({
+              id: `late_reco_${i}`,
+              title: `Late Reco ${i}`,
+              artist: `Late Artist ${i}`,
+              duration: 200,
+              formattedDuration: '3:20',
+              thumbnailUrl: `https://cdn.example.com/late_${i}.jpg`,
+            })),
+          };
+        },
+        async searchArtists(query) {
+          return [{ id: `UC_${query}`, name: query, thumbnailUrl: `https://cdn.example.com/${query}.jpg` }];
+        },
+      });
+    });
+    await actAsync(async () => {});
+
+    assert.strictEqual(radioCalled, true, 'Deve disparar busca de recomendações assim que o MediaProvider ativa');
+    assert.ok(tree.root.findByProps({ testID: 'search-recommendations' }));
+  } finally {
+    if (tree) {
+      await actAsync(async () => {
+        tree.unmount();
+      });
+    }
     registerMediaProvider(prevProvider);
   }
 });

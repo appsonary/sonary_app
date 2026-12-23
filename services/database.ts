@@ -1258,6 +1258,75 @@ export async function getFavoriteTracks(): Promise<PlaylistTrackItem[]> {
   return detail ? detail.tracks : [];
 }
 
+export interface DiscoveryPlaylistTrackSignal {
+  trackId: string;
+  title: string;
+  artist: string;
+  duration: number;
+  thumbnailUrl: string;
+  playlistCount: number;
+  latestAddedAt: number;
+}
+
+export interface DiscoveryLibrarySignals {
+  playlistTracks: DiscoveryPlaylistTrackSignal[];
+  downloadedTrackIds: Set<string>;
+}
+
+/**
+ * Coleta sinais de gosto já existentes na biblioteca local (playlists do usuário + baixadas)
+ * sem alterar schema nem duplicar leituras de disco.
+ */
+export async function getDiscoveryLibrarySignals(): Promise<DiscoveryLibrarySignals> {
+  await initDatabase();
+  const db = await getDatabase();
+  const [rows, downloaded] = await Promise.all([
+    db.getAllAsync<{
+      trackId: string;
+      title: string;
+      artist: string;
+      duration: number;
+      thumbnailUrl: string | null;
+      addedAt: number;
+    }>(
+      `SELECT trackId, title, artist, duration, thumbnailUrl, addedAt FROM playlist_tracks WHERE playlistId != ? ORDER BY addedAt DESC;`,
+      [FAVORITES_PLAYLIST_ID]
+    ),
+    getDownloadedTracks().catch(() => [] as DownloadedTrack[]),
+  ]);
+
+  const byTrackId = new Map<string, DiscoveryPlaylistTrackSignal>();
+  for (const row of rows || []) {
+    if (!row?.trackId) continue;
+    const existing = byTrackId.get(row.trackId);
+    const addedAt = Number(row.addedAt || 0);
+    if (!existing) {
+      byTrackId.set(row.trackId, {
+        trackId: row.trackId,
+        title: row.title || 'Música',
+        artist: row.artist || 'Artista',
+        duration: Math.max(0, Math.floor(Number(row.duration || 0))),
+        thumbnailUrl: row.thumbnailUrl || '',
+        playlistCount: 1,
+        latestAddedAt: addedAt,
+      });
+    } else {
+      existing.playlistCount += 1;
+      if (addedAt > existing.latestAddedAt) {
+        existing.latestAddedAt = addedAt;
+      }
+      if (!existing.thumbnailUrl && row.thumbnailUrl) {
+        existing.thumbnailUrl = row.thumbnailUrl;
+      }
+    }
+  }
+
+  return {
+    playlistTracks: Array.from(byTrackId.values()),
+    downloadedTrackIds: new Set<string>(downloaded.map((d) => d.id)),
+  };
+}
+
 /* ==========================================================================
    PLAYLIST DUPLICATE DETECTION (DETECÇÃO DE DUPLICATAS)
    ========================================================================== */

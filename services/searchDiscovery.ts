@@ -20,6 +20,7 @@ import {
   TrackSummary,
 } from './api';
 import {
+  DiscoveryPlaylistTrackSignal,
   getAppSetting,
   HistoryTrackItem,
   isLocalDeviceTrackId,
@@ -31,21 +32,35 @@ import {
 export const DISCOVERY_CACHE_KEY = 'search_discovery_cache_v1';
 export const ARTIST_AVATARS_CACHE_KEY = 'search_artist_avatars_v1';
 
-export const DISCOVERY_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
+export const DISCOVERY_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 horas
 export const ARTIST_AVATAR_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 
 export const RECENT_TRACKS_LIMIT = 5;
 export const TOP_ARTISTS_LIMIT = 8;
 export const RECOMMENDATIONS_LIMIT = 10;
+export const DEFAULT_RECOMMENDATION_SEEDS = 4;
 
 const FAVORITE_BONUS_SCORE = 1.5;
 const RECENCY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000; // 14 dias
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SEED_HALF_LIFE_DAYS = 14;
+const LIBRARY_HALF_LIFE_DAYS = 30;
+const SEED_POOL_LIMIT = 24;
+const SEED_MAX_DURATION_SEC = 600;
+const RECENT_SHOWN_IDS_LIMIT = 40;
+const RECENT_SEED_KEYS_LIMIT = 8;
 const MAX_AVATAR_CACHE_ENTRIES = 60;
 
 const GENERIC_ARTIST_REGEX =
   /^(?:artista(?:\s+desconhecido)?|various artists|v[aá]rios artistas|<unknown>|unknown(?:\s+artist)?|desconhecido|null|undefined|none|n\/a|\?+|-+)$/i;
 
 const TRIBUTE_OR_COVER_REGEX = /\b(?:tribute|tributo|cover|karaoke|instrumental)\b/;
+const NOISE_TRACK_REGEX =
+  /\b(?:tribute|tributo|cover|karaoke|sped\s*up|slowed(?:\s*(?:\+|&|and)\s*reverb)?|nightcore|8d\s*audio|reaction|react|1\s*hour|full\s*album|megamix|nonstop\s*mix)\b/i;
+const OFFICIAL_VIDEO_TITLE_REGEX =
+  /(?:\(|\[)\s*(?:official\s*(?:music\s*)?video|clipe\s*oficial|v[ií]deo\s*oficial|lyric\s*video)\s*(?:\)|\])/i;
+const VERSION_DECORATION_REGEX =
+  /\s*[\(\[]\s*(?:radio\s*edit|remaster(?:ed)?(?:\s*\d{4})?|explicit|clean|album\s*version|single\s*version)\s*[\)\]]/gi;
 const ARTIST_HANDLE_SUFFIX_REGEX =
   /\s*(?:[\(\[]\s*(?:official(?:\s+(?:channel|music|artist|audio|video))?|oficial|music)\s*[\)\]]|official(?:\s+(?:channel|music|artist|audio|video))?|oficial|music)$/i;
 
@@ -166,14 +181,27 @@ export interface RecommendationSeed {
   trackId: string;
   title: string;
   artistName: string;
+  channelId?: string;
   isLocalDevice: boolean;
   score: number;
+  isRecent?: boolean;
+  isLibrary?: boolean;
+}
+
+export interface SelectRecommendationSeedsOptions {
+  playlistTracks?: DiscoveryPlaylistTrackSignal[];
+  downloadedTrackIds?: Set<string>;
+  recentSeedKeys?: string[];
+  avatarCache?: Record<string, ArtistAvatarCacheEntry>;
+  random?: () => number;
 }
 
 export interface CachedRecommendations {
   tracks: TrackSummary[];
   seedKeys: string[];
   updatedAt: number;
+  recentShownIds?: string[];
+  recentSeedKeys?: string[];
 }
 
 export interface ArtistAvatarCacheEntry {
@@ -203,6 +231,73 @@ function computeRecencyBoost(timestampMs: number, nowMs: number): number {
   const ageMs = Math.max(0, nowMs - timestampMs);
   if (ageMs >= RECENCY_WINDOW_MS) return 1;
   return 1 + 0.35 * (1 - ageMs / RECENCY_WINDOW_MS);
+}
+
+function computeHalfLifeDecay(
+  timestampMs: number,
+  nowMs: number,
+  halfLifeDays: number = SEED_HALF_LIFE_DAYS
+): number {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return 0.2;
+  const ageDays = Math.max(0, (nowMs - timestampMs) / DAY_MS);
+  return 0.15 + 0.85 * Math.pow(0.5, ageDays / halfLifeDays);
+}
+
+function isNoiseTrackLabel(title?: string, artist?: string): boolean {
+  return NOISE_TRACK_REGEX.test(title || '') || NOISE_TRACK_REGEX.test(artist || '');
+}
+
+function buildCanonicalTrackKey(title?: string, artist?: string): string {
+  const meta = extractTrackMetadata(title, artist);
+  const cleanTitle = (meta.cleanTitle || title || '')
+    .replace(VERSION_DECORATION_REGEX, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/gi, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  const cleanArtist = normalizeArtistKey(meta.primaryArtist || artist || '');
+  if (!cleanTitle || !cleanArtist) return '';
+  return `${cleanTitle}|${cleanArtist}`;
+}
+
+function pickWeightedRandom<T>(
+  pool: T[],
+  getWeight: (item: T) => number,
+  rand: () => number
+): T | null {
+  if (pool.length === 0) return null;
+  let total = 0;
+  const weights = pool.map((item) => {
+    const w = Math.max(0.01, getWeight(item));
+    total += w;
+    return w;
+  });
+  let target = Math.min(0.999999, Math.max(0, rand())) * total;
+  for (let i = 0; i < pool.length; i += 1) {
+    target -= weights[i];
+    if (target <= 0) return pool[i];
+  }
+  return pool[pool.length - 1];
+}
+
+function dedupeCappedStrings(
+  primary: Iterable<string>,
+  secondary: Iterable<string> = [],
+  cap: number = RECENT_SHOWN_IDS_LIMIT
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const source of [primary, secondary]) {
+    for (const val of source) {
+      if (typeof val !== 'string' || !val || seen.has(val)) continue;
+      seen.add(val);
+      out.push(val);
+      if (out.length >= cap) return out;
+    }
+  }
+  return out;
 }
 
 function extractCleanArtistName(rawTitle?: string, rawArtist?: string): string | null {
@@ -385,83 +480,250 @@ export function computeFavoriteArtists(
     });
 }
 
-/**
- * Seleciona até `maxSeeds` sementes diversas (artistas distintos) para gerar recomendações "Para você".
- * Faixas locais (`local_*`) são aceitas quando possuem nome de artista válido (e consultam rádio do artista).
- */
-export function selectRecommendationSeeds(
+interface ScoredSeedCandidate extends RecommendationSeed {
+  artistKey: string;
+  isCleanSeed: boolean;
+}
+
+function buildScoredSeedCandidates(
   history: HistoryTrackItem[],
   favoriteTracks: PlaylistTrackItem[] = [],
   nowMs: number = Date.now(),
-  maxSeeds: number = 3,
-  localDeviceTracks?: LocalDeviceTrack[]
-): RecommendationSeed[] {
+  localDeviceTracks?: LocalDeviceTrack[],
+  options?: SelectRecommendationSeedsOptions
+): ScoredSeedCandidate[] {
   const localById = buildLocalTrackIndex(localDeviceTracks);
-  const favoriteIdSet = new Set<string>(
-    (favoriteTracks || []).map((t) => t.trackId || t.id).filter(Boolean)
-  );
-  const seenIds = new Set<string>();
-  const candidates: RecommendationSeed[] = [];
+  const avatarCache = options?.avatarCache || {};
+  const downloadedIds = options?.downloadedTrackIds;
 
-  for (const h of history || []) {
-    if (!h?.trackId || seenIds.has(h.trackId)) continue;
-    const resolved = resolveAvailableTrackMeta(h.trackId, h, localById);
-    if (!resolved) continue;
-    const artistName = extractCleanArtistName(resolved.title, resolved.artist);
-    if (resolved.isLocal && !artistName) {
-      continue;
+  const favoriteById = new Map<string, PlaylistTrackItem>();
+  for (const fav of favoriteTracks || []) {
+    const id = fav.trackId || fav.id;
+    if (id) favoriteById.set(id, fav);
+  }
+
+  const playlistById = new Map<string, DiscoveryPlaylistTrackSignal>();
+  for (const pl of options?.playlistTracks || []) {
+    if (pl?.trackId) playlistById.set(pl.trackId, pl);
+  }
+
+  const seenIds = new Set<string>();
+  const candidates: ScoredSeedCandidate[] = [];
+
+  const pushCandidate = (params: {
+    trackId: string;
+    fallback: { title?: string; artist?: string; thumbnailUrl?: string; duration?: number };
+    historyItem?: HistoryTrackItem;
+    favItem?: PlaylistTrackItem;
+    plItem?: DiscoveryPlaylistTrackSignal;
+  }) => {
+    const { trackId, fallback, historyItem, favItem, plItem } = params;
+    if (!trackId || seenIds.has(trackId)) return;
+    const resolved = resolveAvailableTrackMeta(trackId, fallback, localById);
+    if (!resolved) return;
+
+    const cleanArtist = extractCleanArtistName(resolved.title, resolved.artist);
+    if (resolved.isLocal && !cleanArtist) return;
+
+    seenIds.add(trackId);
+    const artistName = cleanArtist || resolved.artist || '';
+    const artistKey = artistName ? normalizeArtistKey(artistName) : '';
+    const isFav = Boolean(favItem);
+    const playlistCount = plItem ? Math.max(1, plItem.playlistCount) : 0;
+    const isDownloaded = Boolean(downloadedIds?.has(trackId));
+
+    let score = 0;
+    if (historyItem) {
+      const playCount = Math.max(1, Number(historyItem.playCount || 1));
+      // playCount === 1 sem sinal explícito costuma ser pulo rápido ou 1ª audição rasa
+      const effectivePlayWeight =
+        playCount <= 1 && !isFav && playlistCount === 0 && !isDownloaded
+          ? 0.35
+          : Math.log2(1 + playCount);
+      score += effectivePlayWeight * computeHalfLifeDecay(historyItem.playedAt, nowMs, SEED_HALF_LIFE_DAYS);
     }
-    seenIds.add(h.trackId);
-    const playCount = Math.max(1, Number(h.playCount || 1));
-    const recency = computeRecencyBoost(h.playedAt, nowMs);
-    const favBonus = favoriteIdSet.has(h.trackId) ? FAVORITE_BONUS_SCORE : 0;
-    const score = playCount * recency + favBonus;
+
+    if (favItem) {
+      const favDecay = computeHalfLifeDecay(favItem.addedAt || 0, nowMs, LIBRARY_HALF_LIFE_DAYS);
+      score += 3.0 * (0.55 + 0.45 * favDecay);
+    }
+
+    if (plItem) {
+      const plDecay = computeHalfLifeDecay(plItem.latestAddedAt || 0, nowMs, LIBRARY_HALF_LIFE_DAYS);
+      const multiPlBonus = Math.min(2, playlistCount - 1) * 0.4;
+      score += (1.6 + multiPlBonus) * (0.65 + 0.35 * plDecay);
+    }
+
+    if (isDownloaded) {
+      score += 1.0;
+    }
+
+    const latestInteractionAt = Math.max(
+      historyItem?.playedAt || 0,
+      favItem?.addedAt || 0,
+      plItem?.latestAddedAt || 0
+    );
+    const isRecent =
+      latestInteractionAt > 0 && nowMs - latestInteractionAt <= RECENCY_WINDOW_MS;
+    const isLibrary = isFav || playlistCount > 0 || isDownloaded;
+    const isCleanSeed =
+      Boolean(cleanArtist) &&
+      (resolved.duration === 0 || resolved.duration <= SEED_MAX_DURATION_SEC) &&
+      !isNoiseTrackLabel(resolved.title, resolved.artist);
+
+    const cachedAvatar = artistKey ? avatarCache[artistKey] : undefined;
+    const channelId =
+      cachedAvatar && nowMs - cachedAvatar.updatedAt < ARTIST_AVATAR_TTL_MS
+        ? cachedAvatar.channelId
+        : undefined;
+
     candidates.push({
-      key: resolved.isLocal ? `local_artist:${normalizeArtistKey(artistName!)}` : h.trackId,
-      trackId: h.trackId,
+      key: resolved.isLocal ? `local_artist:${normalizeArtistKey(cleanArtist!)}` : trackId,
+      trackId,
       title: resolved.title,
-      artistName: artistName || resolved.artist || '',
+      artistName,
+      channelId,
       isLocalDevice: resolved.isLocal,
       score,
+      isRecent,
+      isLibrary,
+      artistKey,
+      isCleanSeed,
+    });
+  };
+
+  for (const h of history || []) {
+    if (!h?.trackId) continue;
+    pushCandidate({
+      trackId: h.trackId,
+      fallback: h,
+      historyItem: h,
+      favItem: favoriteById.get(h.trackId),
+      plItem: playlistById.get(h.trackId),
     });
   }
 
   for (const fav of favoriteTracks || []) {
     const id = fav.trackId || fav.id;
     if (!id || seenIds.has(id)) continue;
-    const resolved = resolveAvailableTrackMeta(id, fav, localById);
-    if (!resolved) continue;
-    const artistName = extractCleanArtistName(resolved.title, resolved.artist);
-    if (resolved.isLocal && !artistName) continue;
-    seenIds.add(id);
-    candidates.push({
-      key: resolved.isLocal ? `local_artist:${normalizeArtistKey(artistName!)}` : id,
+    pushCandidate({
       trackId: id,
-      title: resolved.title,
-      artistName: artistName || resolved.artist || '',
-      isLocalDevice: resolved.isLocal,
-      score: FAVORITE_BONUS_SCORE + computeRecencyBoost(fav.addedAt || 0, nowMs) * 0.25,
+      fallback: fav,
+      favItem: fav,
+      plItem: playlistById.get(id),
+    });
+  }
+
+  for (const pl of options?.playlistTracks || []) {
+    if (!pl?.trackId || seenIds.has(pl.trackId)) continue;
+    pushCandidate({
+      trackId: pl.trackId,
+      fallback: pl,
+      plItem: pl,
     });
   }
 
   candidates.sort((a, b) => b.score - a.score);
+  return candidates;
+}
 
-  const selected: RecommendationSeed[] = [];
-  const usedArtistKeys = new Set<string>();
+/**
+ * Retorna as chaves determinísticas das principais âncoras de gosto (para validar cache TTL
+ * sem causar invalidação espúria pelo sorteio ponderado de sementes).
+ */
+export function getAnchorRecommendationSeedKeys(
+  history: HistoryTrackItem[],
+  favoriteTracks: PlaylistTrackItem[] = [],
+  nowMs: number = Date.now(),
+  maxAnchors: number = 3,
+  localDeviceTracks?: LocalDeviceTrack[],
+  options?: SelectRecommendationSeedsOptions
+): string[] {
+  const candidates = buildScoredSeedCandidates(
+    history,
+    favoriteTracks,
+    nowMs,
+    localDeviceTracks,
+    options
+  );
+  const clean = candidates.filter((c) => c.isCleanSeed);
+  const source = clean.length > 0 ? clean : candidates;
+  const keys: string[] = [];
+  const usedArtists = new Set<string>();
+  for (const cand of source) {
+    if (keys.length >= maxAnchors) break;
+    if (cand.artistKey && usedArtists.has(cand.artistKey)) continue;
+    if (cand.artistKey) usedArtists.add(cand.artistKey);
+    keys.push(cand.key);
+  }
+  return keys;
+}
 
-  // 1ª passada: prioriza artistas distintos para diversificar o feed
-  for (const cand of candidates) {
-    if (selected.length >= maxSeeds) break;
-    const artistKey = cand.artistName ? normalizeArtistKey(cand.artistName) : '';
-    if (artistKey && usedArtistKeys.has(artistKey)) continue;
-    if (artistKey) usedArtistKeys.add(artistKey);
-    selected.push(cand);
+/**
+ * Seleciona até `maxSeeds` sementes diversas (artistas distintos) usando decaimento temporal,
+ * sinais da biblioteca (curtidas, playlists, downloads) e amostragem ponderada com cooldown
+ * para garantir relevância real + variedade entre atualizações.
+ */
+export function selectRecommendationSeeds(
+  history: HistoryTrackItem[],
+  favoriteTracks: PlaylistTrackItem[] = [],
+  nowMs: number = Date.now(),
+  maxSeeds: number = DEFAULT_RECOMMENDATION_SEEDS,
+  localDeviceTracks?: LocalDeviceTrack[],
+  options?: SelectRecommendationSeedsOptions
+): RecommendationSeed[] {
+  const candidates = buildScoredSeedCandidates(
+    history,
+    favoriteTracks,
+    nowMs,
+    localDeviceTracks,
+    options
+  );
+  if (candidates.length === 0 || maxSeeds <= 0) return [];
+
+  const cleanCandidates = candidates.filter((c) => c.isCleanSeed);
+  const primaryPoolSource = cleanCandidates.length >= maxSeeds ? cleanCandidates : candidates;
+
+  // Monta pool top-N com 1 faixa representante por artista distinto
+  const distinctArtistPool: ScoredSeedCandidate[] = [];
+  const seenArtists = new Set<string>();
+  for (const cand of primaryPoolSource) {
+    if (distinctArtistPool.length >= SEED_POOL_LIMIT) break;
+    if (cand.artistKey && seenArtists.has(cand.artistKey)) continue;
+    if (cand.artistKey) seenArtists.add(cand.artistKey);
+    distinctArtistPool.push(cand);
   }
 
-  // 2ª passada: completa se o usuário tiver menos de `maxSeeds` artistas distintos
+  const rand = options?.random ?? Math.random;
+  const recentSeedSet = new Set<string>(options?.recentSeedKeys || []);
+  const getSamplingWeight = (cand: ScoredSeedCandidate): number =>
+    Math.max(0.05, cand.score) * (recentSeedSet.has(cand.key) ? 0.15 : 1);
+
+  const selected: ScoredSeedCandidate[] = [];
+  const selectedKeys = new Set<string>();
+
+  const pickFrom = (predicate: (cand: ScoredSeedCandidate) => boolean, count: number) => {
+    for (let i = 0; i < count && selected.length < maxSeeds; i += 1) {
+      const eligible = distinctArtistPool.filter(
+        (c) => !selectedKeys.has(c.key) && predicate(c)
+      );
+      const chosen = pickWeightedRandom(eligible, getSamplingWeight, rand);
+      if (!chosen) break;
+      selectedKeys.add(chosen.key);
+      selected.push(chosen);
+    }
+  };
+
+  // Faixa 1: Momento atual (até 2 sementes recentes dos últimos 14 dias)
+  pickFrom((c) => Boolean(c.isRecent), Math.min(2, maxSeeds));
+  // Faixa 2: Perfil / Biblioteca (1 semente de curtidas, playlists ou downloads)
+  pickFrom((c) => Boolean(c.isLibrary), 1);
+  // Faixa 3: Redescoberta / Variedade (completa a partir do restante do pool)
+  pickFrom(() => true, maxSeeds - selected.length);
+
+  // Fallback se o usuário tiver menos de `maxSeeds` artistas distintos
   if (selected.length < maxSeeds) {
-    const selectedKeys = new Set(selected.map((s) => s.key));
-    for (const cand of candidates) {
+    for (const cand of primaryPoolSource) {
       if (selected.length >= maxSeeds) break;
       if (selectedKeys.has(cand.key)) continue;
       selectedKeys.add(cand.key);
@@ -469,7 +731,33 @@ export function selectRecommendationSeeds(
     }
   }
 
-  return selected;
+  return selected.map(({ artistKey: _ak, isCleanSeed: _cs, ...seed }) => seed);
+}
+
+/**
+ * Infere se o próprio usuário consome majoritariamente faixas estilo cover/slowed/karaoke
+ * para não filtrar esse conteúdo caso seja preferência explícita dele.
+ */
+export function userPrefersNoiseTracks(
+  history: HistoryTrackItem[],
+  favoriteTracks: PlaylistTrackItem[] = []
+): boolean {
+  const seen = new Set<string>();
+  let noiseCount = 0;
+  const scan = (items: Array<{ trackId?: string; id?: string; title?: string; artist?: string }>) => {
+    for (const item of items) {
+      const id = item.trackId || item.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (isNoiseTrackLabel(item.title, item.artist)) {
+        noiseCount += 1;
+      }
+    }
+  };
+  scan((history || []).slice(0, 30));
+  scan((favoriteTracks || []).slice(0, 30));
+  if (seen.size < 5 || noiseCount < 3) return false;
+  return noiseCount / seen.size >= 0.25;
 }
 
 export function shouldRefreshRecommendations(
@@ -491,7 +779,7 @@ export function shouldRefreshRecommendations(
     if (!cachedSet.has(key)) changedSeeds += 1;
   }
 
-  // Atualiza silenciosamente quando a maior parte das sementes mudou
+  // Atualiza silenciosamente quando a maior parte das âncoras mudou
   const threshold = currentSeedKeys.length >= 2 ? 2 : 1;
   return changedSeeds >= threshold;
 }
@@ -515,6 +803,16 @@ export async function getCachedRecommendations(
         ? parsed.seedKeys.filter((k): k is string => typeof k === 'string')
         : [],
       updatedAt: Number(parsed.updatedAt || 0),
+      recentShownIds: Array.isArray(parsed.recentShownIds)
+        ? parsed.recentShownIds
+            .filter((k): k is string => typeof k === 'string')
+            .slice(0, RECENT_SHOWN_IDS_LIMIT)
+        : [],
+      recentSeedKeys: Array.isArray(parsed.recentSeedKeys)
+        ? parsed.recentSeedKeys
+            .filter((k): k is string => typeof k === 'string')
+            .slice(0, RECENT_SEED_KEYS_LIMIT)
+        : [],
     };
   } catch {
     return null;
@@ -636,34 +934,77 @@ export async function resolveFavoriteArtistAvatars(
   });
 }
 
+export interface FetchRecommendationsOptions {
+  force?: boolean;
+  nowMs?: number;
+  limit?: number;
+  anchorSeedKeys?: string[];
+  recentShownIds?: Iterable<string>;
+  knownTrackIds?: Iterable<string>;
+  knownArtistKeys?: Set<string>;
+  allowNoiseTracks?: boolean;
+  random?: () => number;
+}
+
 async function fetchBatchForSeed(seed: RecommendationSeed): Promise<TrackSummary[]> {
   try {
     if (seed.isLocalDevice) {
       if (!seed.artistName) return [];
-      const radio = await getArtistRadio(seed.artistName, undefined, seed.title);
+      const radio = await getArtistRadio(seed.artistName, seed.channelId, seed.title);
       return radio?.tracks || [];
     }
 
-    const related = await getRelatedTracks(seed.trackId, seed.title, seed.artistName);
-    if (Array.isArray(related) && related.length > 0) {
-      return related;
+    const collected: TrackSummary[] = [];
+    const seen = new Set<string>();
+    const appendTracks = (list?: TrackSummary[] | null) => {
+      for (const item of list || []) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        collected.push(item);
+      }
+    };
+
+    try {
+      const radio = await getTrackRadio(seed.trackId, undefined, seed.title, seed.artistName);
+      appendTracks(radio?.tracks);
+    } catch {
+      // Segue para fallback getRelatedTracks
     }
 
-    const radio = await getTrackRadio(seed.trackId, undefined, seed.title, seed.artistName);
-    return radio?.tracks || [];
+    if (collected.length < 6) {
+      try {
+        const related = await getRelatedTracks(seed.trackId, seed.title, seed.artistName);
+        appendTracks(related);
+      } catch {
+        // Preserva o que já veio do getTrackRadio
+      }
+    }
+
+    return collected;
   } catch {
     return [];
   }
 }
 
+interface AggregatedCandidate {
+  track: TrackSummary;
+  canonicalKey: string;
+  artistKey: string;
+  seedIndices: Set<number>;
+  primarySeedIndex: number;
+  bestRank: number;
+  isKnownArtist: boolean;
+  score: number;
+}
+
 /**
- * Busca e curadoria de até 10 faixas recomendadas ("Para você") a partir das sementes mais ouvidas,
- * respeitando o cache SQLite (TTL 12h) e degradando silenciosamente no modo offline.
+ * Busca e curadoria de até 10 faixas recomendadas ("Para você") com re-ranking por co-ocorrência,
+ * filtro de covers/ruído, deduplicação por faixa canônica, teto por artista e memória anti-repetição.
  */
 export async function fetchPersonalizedRecommendations(
   seeds: RecommendationSeed[],
   excludeTrackIds: Set<string>,
-  options: { force?: boolean; nowMs?: number; limit?: number } = {}
+  options: FetchRecommendationsOptions = {}
 ): Promise<{ tracks: TrackSummary[]; fromCache: boolean }> {
   const nowMs = options.nowMs ?? Date.now();
   const limit = options.limit ?? RECOMMENDATIONS_LIMIT;
@@ -673,42 +1014,216 @@ export async function fetchPersonalizedRecommendations(
     return { tracks: [], fromCache: true };
   }
 
-  const seedKeys = seeds.map((s) => s.key);
-  if (!options.force && !shouldRefreshRecommendations(cached, seedKeys, nowMs)) {
+  const sampledSeedKeys = seeds.map((s) => s.key);
+  const anchorKeys =
+    options.anchorSeedKeys && options.anchorSeedKeys.length > 0
+      ? options.anchorSeedKeys
+      : sampledSeedKeys;
+
+  if (!options.force && !shouldRefreshRecommendations(cached, anchorKeys, nowMs)) {
     return { tracks: cached ? cached.tracks.slice(0, limit) : [], fromCache: true };
   }
 
   const batches = await Promise.all(seeds.map((seed) => fetchBatchForSeed(seed)));
+  const rand = options.random ?? Math.random;
+  const allowNoise = Boolean(options.allowNoiseTracks);
 
-  const blocked = new Set<string>(excludeTrackIds);
+  const hardBlockedIds = new Set<string>(excludeTrackIds);
+  const hardBlockedCanonical = new Set<string>();
   for (const seed of seeds) {
-    blocked.add(seed.trackId);
+    hardBlockedIds.add(seed.trackId);
+    const seedCanon = buildCanonicalTrackKey(seed.title, seed.artistName);
+    if (seedCanon) hardBlockedCanonical.add(seedCanon);
   }
 
-  // Intercala resultados entre sementes (round-robin) para variedade
-  const curated: TrackSummary[] = [];
-  const seenIds = new Set<string>(blocked);
-  const maxLen = batches.reduce((acc, b) => Math.max(acc, b.length), 0);
+  const softRecentShown = new Set<string>([
+    ...(cached?.recentShownIds || []),
+    ...(options.recentShownIds || []),
+  ]);
+  const softKnownLibrary = new Set<string>(options.knownTrackIds || []);
+  const knownArtistKeys = options.knownArtistKeys;
 
-  for (let i = 0; i < maxLen && curated.length < limit; i += 1) {
-    for (const batch of batches) {
-      if (curated.length >= limit) break;
-      const track = batch[i];
-      if (!track || !track.id || seenIds.has(track.id)) continue;
+  const aggregated = new Map<string, AggregatedCandidate>();
+
+  batches.forEach((batch, seedIdx) => {
+    for (let pos = 0; pos < batch.length; pos += 1) {
+      const track = batch[pos];
+      if (!track || !track.id) continue;
       if (!isValidMusicTrack(track)) continue;
-      seenIds.add(track.id);
-      curated.push({
-        ...track,
-        formattedDuration: track.formattedDuration || formatDurationSeconds(track.duration),
-      });
+      if (!allowNoise && isNoiseTrackLabel(track.title, track.artist)) continue;
+
+      const canonicalKey = buildCanonicalTrackKey(track.title, track.artist) || track.id;
+      if (hardBlockedIds.has(track.id) || hardBlockedCanonical.has(canonicalKey)) continue;
+
+      const cleanArtist = extractCleanArtistName(track.title, track.artist) || track.artist || '';
+      const artistKey = cleanArtist ? normalizeArtistKey(cleanArtist) : '';
+      const existing = aggregated.get(canonicalKey);
+
+      const normalizeDisplayDuration = (
+        target: TrackSummary,
+        fallbackDuration = 0,
+        fallbackFormatted = ''
+      ): TrackSummary => {
+        const duration = target.duration > 0 ? target.duration : fallbackDuration;
+        const formattedDuration =
+          target.formattedDuration ||
+          fallbackFormatted ||
+          (duration > 0 ? formatDurationSeconds(duration) : '');
+        return { ...target, duration, formattedDuration };
+      };
+
+      if (!existing) {
+        aggregated.set(canonicalKey, {
+          track: normalizeDisplayDuration(track),
+          canonicalKey,
+          artistKey,
+          seedIndices: new Set<number>([seedIdx]),
+          primarySeedIndex: seedIdx,
+          bestRank: pos,
+          isKnownArtist: Boolean(artistKey && knownArtistKeys?.has(artistKey)),
+          score: 0,
+        });
+      } else {
+        existing.seedIndices.add(seedIdx);
+        if (pos < existing.bestRank) {
+          existing.bestRank = pos;
+          existing.primarySeedIndex = seedIdx;
+        }
+        // Prefere versão limpa de catálogo quando a duplicata atual era (Official Video)
+        if (
+          OFFICIAL_VIDEO_TITLE_REGEX.test(existing.track.title) &&
+          !OFFICIAL_VIDEO_TITLE_REGEX.test(track.title)
+        ) {
+          existing.track = normalizeDisplayDuration(
+            track,
+            existing.track.duration,
+            existing.track.formattedDuration
+          );
+        } else if (existing.track.duration === 0 && track.duration > 0) {
+          existing.track = normalizeDisplayDuration(
+            existing.track,
+            track.duration,
+            track.formattedDuration
+          );
+        }
+      }
     }
+  });
+
+  const ranked = Array.from(aggregated.values());
+  for (const cand of ranked) {
+    const coOccurrenceBonus = (cand.seedIndices.size - 1) * 3.5;
+    const rankScore = 2.5 / (1 + cand.bestRank * 0.15);
+    const knownArtistBonus = cand.isKnownArtist ? 0.9 : 0;
+    const videoPenalty = OFFICIAL_VIDEO_TITLE_REGEX.test(cand.track.title) ? -1.2 : 0;
+    const jitter = rand() * 0.85;
+    cand.score = coOccurrenceBonus + rankScore + knownArtistBonus + videoPenalty + jitter;
+  }
+  ranked.sort((a, b) => b.score - a.score);
+
+  const curated: TrackSummary[] = [];
+  const chosenIds = new Set<string>();
+  const artistCounts = new Map<string, number>();
+  const seedCounts = new Map<number, number>();
+  let knownArtistSelectedCount = 0;
+
+  const maxKnownArtistTracks = Math.max(1, Math.floor(limit * 0.3));
+  const maxPerSeed = Math.max(3, Math.ceil(limit / Math.max(2, Math.min(seeds.length, 3))));
+
+  const runSelectionPass = (rules: {
+    skipRecentShown: boolean;
+    skipKnownLibrary: boolean;
+    maxPerArtist: number;
+    enforceKnownArtistCap: boolean;
+    enforceSeedCap: boolean;
+  }) => {
+    for (const cand of ranked) {
+      if (curated.length >= limit) break;
+      const id = cand.track.id;
+      if (chosenIds.has(id)) continue;
+      if (rules.skipRecentShown && softRecentShown.has(id)) continue;
+      if (rules.skipKnownLibrary && softKnownLibrary.has(id)) continue;
+
+      if (cand.artistKey) {
+        const count = artistCounts.get(cand.artistKey) || 0;
+        if (count >= rules.maxPerArtist) continue;
+      }
+      if (rules.enforceKnownArtistCap && cand.isKnownArtist && knownArtistSelectedCount >= maxKnownArtistTracks) {
+        continue;
+      }
+      if (rules.enforceSeedCap) {
+        const sCount = seedCounts.get(cand.primarySeedIndex) || 0;
+        if (sCount >= maxPerSeed) continue;
+      }
+
+      chosenIds.add(id);
+      curated.push(cand.track);
+      if (cand.artistKey) {
+        artistCounts.set(cand.artistKey, (artistCounts.get(cand.artistKey) || 0) + 1);
+      }
+      if (cand.isKnownArtist) {
+        knownArtistSelectedCount += 1;
+      }
+      seedCounts.set(cand.primarySeedIndex, (seedCounts.get(cand.primarySeedIndex) || 0) + 1);
+    }
+  };
+
+  // Passada 1: descoberta estrita (1/artista, sem recentes exibidas, sem biblioteca, >=70% artistas novos)
+  runSelectionPass({
+    skipRecentShown: true,
+    skipKnownLibrary: true,
+    maxPerArtist: 1,
+    enforceKnownArtistCap: true,
+    enforceSeedCap: true,
+  });
+  // Passada 2: relaxa teto de artista conhecido e semente (até 2/artista)
+  if (curated.length < limit) {
+    runSelectionPass({
+      skipRecentShown: true,
+      skipKnownLibrary: true,
+      maxPerArtist: 2,
+      enforceKnownArtistCap: false,
+      enforceSeedCap: false,
+    });
+  }
+  // Passada 3: permite faixas da biblioteca antiga se o pool ainda estiver curto
+  if (curated.length < limit) {
+    runSelectionPass({
+      skipRecentShown: true,
+      skipKnownLibrary: false,
+      maxPerArtist: 2,
+      enforceKnownArtistCap: false,
+      enforceSeedCap: false,
+    });
+  }
+  // Passada 4: relaxa histórico de exibidas recentes para nunca devolver lista vazia
+  if (curated.length < limit) {
+    runSelectionPass({
+      skipRecentShown: false,
+      skipKnownLibrary: false,
+      maxPerArtist: limit,
+      enforceKnownArtistCap: false,
+      enforceSeedCap: false,
+    });
   }
 
   if (curated.length > 0) {
+    const nextRecentShownIds = dedupeCappedStrings(
+      curated.map((t) => t.id),
+      [...(options.recentShownIds || []), ...(cached?.recentShownIds || [])],
+      RECENT_SHOWN_IDS_LIMIT
+    );
+    const nextRecentSeedKeys = dedupeCappedStrings(
+      sampledSeedKeys,
+      cached?.recentSeedKeys || [],
+      RECENT_SEED_KEYS_LIMIT
+    );
     await saveCachedRecommendations({
       tracks: curated,
-      seedKeys,
+      seedKeys: anchorKeys,
       updatedAt: nowMs,
+      recentShownIds: nextRecentShownIds,
+      recentSeedKeys: nextRecentSeedKeys,
     });
     return { tracks: curated, fromCache: false };
   }

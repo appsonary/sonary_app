@@ -675,6 +675,26 @@ class InMemorySQLiteDatabase {
         }));
     }
 
+    // 4c. Playlist tracks across non-system playlists for discovery signals
+    if (
+      cleanSql.includes('FROM playlist_tracks') &&
+      cleanSql.includes('WHERE playlistId != ?') &&
+      cleanSql.includes('ORDER BY addedAt DESC')
+    ) {
+      const [excludedPlaylistId] = params;
+      return [...this.playlistTracks]
+        .filter((t) => t.playlistId !== excludedPlaylistId)
+        .sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
+        .map((t) => ({
+          trackId: t.trackId,
+          title: t.title,
+          artist: t.artist,
+          duration: t.duration,
+          thumbnailUrl: t.thumbnailUrl,
+          addedAt: t.addedAt,
+        }));
+    }
+
     // 4. Playlist tracks for specific playlist
     if (cleanSql.includes('FROM playlist_tracks pt') && cleanSql.includes('WHERE pt.playlistId = ?')) {
       const [playlistId] = params;

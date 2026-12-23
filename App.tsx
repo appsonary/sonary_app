@@ -251,6 +251,7 @@ import {
   getFavoriteTrackIds,
   TrackInput,
   createPlaylist,
+  getDiscoveryLibrarySignals,
   getPlaybackHistory,
   incrementPlaybackHistoryPlayCount,
   markPlaylistPlayed,
@@ -277,15 +278,18 @@ import {
   ARTIST_AVATARS_CACHE_KEY,
   buildRecentTracks,
   computeFavoriteArtists,
+  DEFAULT_RECOMMENDATION_SEEDS,
   DISCOVERY_CACHE_KEY,
   FavoriteArtistItem,
   fetchPersonalizedRecommendations,
+  getAnchorRecommendationSeedKeys,
   getCachedArtistAvatars,
   getCachedRecommendations,
   RecentDiscoveryTrack,
   resolveFavoriteArtistAvatars,
   selectRecommendationSeeds,
   shouldRefreshRecommendations,
+  userPrefersNoiseTracks,
 } from './services/searchDiscovery';
 import {
   checkLocalAudioPermission,
@@ -568,6 +572,8 @@ export default function App() {
   const [recentHistoryTracks, setRecentHistoryTracks] = useState<RecentDiscoveryTrack[]>([]);
   const [favoriteArtists, setFavoriteArtists] = useState<FavoriteArtistItem[]>([]);
   const [recommendedTracks, setRecommendedTracks] = useState<TrackSummary[]>([]);
+  const recommendedTracksRef = useRef<TrackSummary[]>([]);
+  recommendedTracksRef.current = recommendedTracks;
   const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(false);
   const [isRefreshingRecommendations, setIsRefreshingRecommendations] = useState(false);
   // Épocas separadas impedem que hidratações locais (`skipNetwork: true`) cancelem ou travem fetches de rede em andamento
@@ -579,23 +585,29 @@ export default function App() {
       const localEpoch = ++discoveryLocalEpochRef.current;
       let netEpoch: number | null = null;
       try {
-        const [history, favDetail, localTracks, avatarCache, cachedReco] = await Promise.all([
-          getPlaybackHistory(500).catch(() => []),
-          getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
-          getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
-          getCachedArtistAvatars().catch(() => ({})),
-          getCachedRecommendations().catch(() => null),
-          hydrateArtworkLetterboxCache().catch(() => {}),
-        ]);
+        const [history, favDetail, localTracks, avatarCache, cachedReco, librarySignals] =
+          await Promise.all([
+            getPlaybackHistory(500).catch(() => []),
+            getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
+            getLocalDeviceTracks({ includeHidden: true, includeCorrupted: true }).catch(() => []),
+            getCachedArtistAvatars().catch(() => ({})),
+            getCachedRecommendations().catch(() => null),
+            getDiscoveryLibrarySignals().catch(() => ({
+              playlistTracks: [],
+              downloadedTrackIds: new Set<string>(),
+            })),
+            hydrateArtworkLetterboxCache().catch(() => {}),
+          ]);
         if (localEpoch !== discoveryLocalEpochRef.current) return;
 
+        const now = Date.now();
         const favTracks = favDetail?.tracks || [];
         const recent = buildRecentTracks(history, localTracks);
         const topArtists = computeFavoriteArtists(
           history,
           favTracks,
           avatarCache,
-          Date.now(),
+          now,
           undefined,
           localTracks
         );
@@ -608,12 +620,27 @@ export default function App() {
           }
         });
 
+        const seedOptions = {
+          playlistTracks: librarySignals.playlistTracks,
+          downloadedTrackIds: librarySignals.downloadedTrackIds,
+          recentSeedKeys: cachedReco?.recentSeedKeys || [],
+          avatarCache,
+        };
+        const anchorSeedKeys = getAnchorRecommendationSeedKeys(
+          history,
+          favTracks,
+          now,
+          3,
+          localTracks,
+          seedOptions
+        );
         const seeds = selectRecommendationSeeds(
           history,
           favTracks,
-          Date.now(),
-          3,
-          localTracks
+          now,
+          DEFAULT_RECOMMENDATION_SEEDS,
+          localTracks,
+          seedOptions
         );
         if (seeds.length === 0) {
           discoveryNetworkEpochRef.current += 1;
@@ -653,7 +680,7 @@ export default function App() {
 
         const force = Boolean(options?.forceRefreshRecommendations);
         const needsReco =
-          force || shouldRefreshRecommendations(cachedReco, seeds.map((s) => s.key));
+          force || shouldRefreshRecommendations(cachedReco, anchorSeedKeys, now);
         if (!needsReco) {
           setIsLoadingRecommendations(false);
           setIsRefreshingRecommendations(false);
@@ -667,8 +694,31 @@ export default function App() {
         }
 
         try {
-          const excludeIds = new Set(recent.map((r) => r.id));
-          const res = await fetchPersonalizedRecommendations(seeds, excludeIds, { force });
+          const excludeIds = new Set<string>([
+            ...recent.map((r) => r.id),
+            ...history.slice(0, 15).map((h) => h.trackId),
+          ]);
+          const knownTrackIds = new Set<string>([
+            ...history.slice(15).map((h) => h.trackId),
+            ...favTracks.map((t) => t.trackId || t.id),
+            ...librarySignals.playlistTracks.map((t) => t.trackId),
+            ...librarySignals.downloadedTrackIds,
+          ]);
+          const knownArtistKeys = new Set<string>(topArtists.map((a) => a.key));
+          const recentShownIds = force
+            ? recommendedTracksRef.current.map((t) => t.id)
+            : undefined;
+          const allowNoiseTracks = userPrefersNoiseTracks(history, favTracks);
+
+          const res = await fetchPersonalizedRecommendations(seeds, excludeIds, {
+            force,
+            nowMs: now,
+            anchorSeedKeys,
+            recentShownIds,
+            knownTrackIds,
+            knownArtistKeys,
+            allowNoiseTracks,
+          });
           if (activeNetEpoch !== discoveryNetworkEpochRef.current) return;
           setRecommendedTracks(res.tracks);
         } finally {
@@ -2644,6 +2694,9 @@ export default function App() {
       ) {
         void resumeQueueAndFillRef.current(queueGenerationRef.current);
       }
+      if (hasProvider && !isCurrentlyOffline()) {
+        void loadDiscoveryHome();
+      }
     });
     const unsubExtManager = subscribeExtensionManager((snap) => {
       batchUiUpdates(() => {
@@ -2890,7 +2943,7 @@ export default function App() {
         onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
       }).catch(() => {});
 
-      if (hasDiscoverySeeds && !isCurrentlyOffline()) {
+      if (hasDiscoverySeeds && !isCurrentlyOffline() && isMediaProviderAvailable()) {
         void loadDiscoveryHome();
       }
 
@@ -3423,7 +3476,9 @@ export default function App() {
       } else if (nextTab === 'downloads') {
         loadOfflineTracks();
       } else if (nextTab === 'search') {
-        void loadDiscoveryHome({ skipNetwork: true });
+        void loadDiscoveryHome({
+          skipNetwork: isCurrentlyOffline() || !isMediaProviderAvailable(),
+        });
       }
 
       if (wasInPlaylistDetail) {
