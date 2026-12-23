@@ -320,7 +320,7 @@ test('falha de rede da fonte depois de páginas lidas retoma de onde parou e seg
     type: 'import_error',
     requestId: first.requestId,
     code: 'EXTRACTION_FAILED',
-    message: 'Não foi possível ler as faixas no Spotify.',
+    message: 'Não foi possível ler as faixas no serviço externo.',
   });
 
   const resumed = lastFetch();
@@ -421,7 +421,7 @@ test('fonte recusa a retomada sem ler nada: volta ao começo uma única vez, e s
     type: 'import_error',
     requestId: resumed.requestId,
     code: 'EXTRACTION_FAILED',
-    message: 'Não foi possível ler as faixas no Spotify.',
+    message: 'Não foi possível ler as faixas no serviço externo.',
   });
   const restart = lastFetch();
   assert.strictEqual(restart.playlistId, 'pl_big');
@@ -436,7 +436,7 @@ test('fonte recusa a retomada sem ler nada: volta ao começo uma única vez, e s
     type: 'import_error',
     requestId: afterRestart.requestId,
     code: 'EXTRACTION_FAILED',
-    message: 'Não foi possível ler as faixas no Spotify.',
+    message: 'Não foi possível ler as faixas no serviço externo.',
   });
   const next = lastFetch();
   assert.strictEqual(next.playlistId, 'pl_small', 'só volta ao começo uma vez por playlist');

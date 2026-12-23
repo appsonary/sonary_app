@@ -5,7 +5,7 @@
  * e as faixas novas. Juntando as páginas em sequência, o app sabe de onde pedir a leitura de novo se ela
  * cair no meio (renderer morto, prazo esgotado, rede instável), sem reler as páginas que já tinha.
  *
- * Uma página que recomeça num offset já visto (a fonte trocou de caminho, de Pathfinder para REST, por
+ * Uma página que recomeça num offset já visto (a fonte trocou de caminho, de GraphQL para REST, por
  * exemplo) descarta o que veio dali em diante. Uma página que deixaria um buraco é ignorada.
  */
 

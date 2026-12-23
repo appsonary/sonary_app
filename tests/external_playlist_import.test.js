@@ -2787,23 +2787,31 @@ test('Import source icon: comes from the extension, drops invalid payloads witho
 });
 
 test('Decoupling invariant: production files contain zero hardcoded third-party streaming platform names', () => {
-  const productionFiles = [
-    'services/mediaExtensionManager.ts',
-    'services/mediaProvider.ts',
-    'services/api.ts',
-    'services/trackMatcher.ts',
-    'services/externalImportQueue.ts',
-    'plugins/withPlaylistImportFGS.js',
-    'scripts/patch-android.js',
-    'components/MediaProviderWebViewHost.tsx',
-    'components/MediaProviderExtensionModal.tsx',
-    'components/ExternalImportModal.tsx',
-    'components/LibrarySection.tsx',
-    'components/ImportSourceIcon.tsx',
+  const rootFiles = [
     'App.tsx',
+    'index.ts',
+    'service.js',
+    'theme.ts',
+    'app.json',
+    'package.json',
+    'README.md',
+    'DESIGN.md',
   ];
+  const scanDirs = ['services', 'components', 'plugins', 'scripts'];
+  const productionFiles = [...rootFiles];
 
-  const forbiddenRegex = /\b(?:spotify|deezer|apple\s*music|tidal|youtube)\b/i;
+  for (const dir of scanDirs) {
+    const absDir = path.join(PROJECT_ROOT, dir);
+    if (!fs.existsSync(absDir)) continue;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.isFile() && /\.(?:ts|tsx|js|jsx|json|md)$/i.test(entry.name)) {
+        productionFiles.push(path.join(dir, entry.name));
+      }
+    }
+  }
+
+  const forbiddenRegex =
+    /\b(?:spotify|deezer|apple\s*music|amazon\s*music|tidal|youtube|ytmusic|soundcloud|pandora|qobuz|napster|innertube|invidious|piped|pathfinder|googlevideo|ytimg)\b|youtu\.be/i;
 
   for (const relPath of productionFiles) {
     const content = fs.readFileSync(path.join(PROJECT_ROOT, relPath), 'utf8');

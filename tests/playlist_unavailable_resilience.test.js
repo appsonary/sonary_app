@@ -45,8 +45,8 @@ const makeTrack = (id, title = `Title ${id}`) => ({
 
 function makeRealUnavailableError() {
   return new MediaProviderUnavailableError({
-    'innertube-visionos': 'Status do player InnerTube: UNPLAYABLE (Video unavailable)',
-    'piped-fallback': 'HTTP 500: Server Error',
+    'provider-primary': 'Status do player: UNPLAYABLE (Video unavailable)',
+    'provider-fallback': 'HTTP 500: Server Error',
   });
 }
 
@@ -337,17 +337,17 @@ test('Classificação: LOGIN_REQUIRED, 403 e 429 dentro de MediaProviderUnavaila
     if (failTransient && id !== 'np_a') {
       if (id === 'np_login') {
         throw new MediaProviderUnavailableError({
-          'innertube-visionos': 'Status do player InnerTube: LOGIN_REQUIRED (Sign in to confirm)',
-          'piped': 'HTTP 500: Server Error',
+          'provider-primary': 'Status do player: LOGIN_REQUIRED (Sign in to confirm)',
+          'provider-fallback': 'HTTP 500: Server Error',
         });
       }
       if (id === 'np_403') {
         throw new MediaProviderUnavailableError({
-          'innertube-visionos': 'HTTP 403 Forbidden',
+          'provider-primary': 'HTTP 403 Forbidden',
         });
       }
       throw new MediaProviderUnavailableError({
-        'innertube-visionos': 'HTTP 429 Too Many Requests',
+        'provider-primary': 'HTTP 429 Too Many Requests',
       });
     }
     return {
@@ -500,8 +500,8 @@ test('Avanço sem depender só de mensagem: 6 faixas com MediaProviderUnavailabl
   api.getAudioStream = async (id) => {
     if (id.startsWith('uf_b')) {
       throw new MediaProviderUnavailableError({
-        'innertube-visionos': 'HTTP 502 Bad Gateway',
-        'piped-fallback': 'Request timeout',
+        'provider-primary': 'HTTP 502 Bad Gateway',
+        'provider-fallback': 'Request timeout',
       });
     }
     return {
