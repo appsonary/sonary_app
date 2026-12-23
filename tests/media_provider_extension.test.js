@@ -33,6 +33,7 @@ const {
   isHostAllowedByAllowlist,
   inspectExtensionFromUrl,
   installReviewedExtension,
+  checkForExtensionUpdate,
   hydrateInstalledExtension,
   hydrateExtensionMetadataFast,
   hydrateExtensionBundleAndVerify,
@@ -1053,4 +1054,71 @@ test('Default provider bootstrap: rejects non-GitHub URL / tampered SHA-256 and 
     releaseYml.includes('EXPO_PUBLIC_DEFAULT_PROVIDER_URL: ${{ secrets.SONARY_DEFAULT_PROVIDER_URL }}'),
     'release.yml deve injetar EXPO_PUBLIC_DEFAULT_PROVIDER_URL via Secret SONARY_DEFAULT_PROVIDER_URL'
   );
+});
+
+test('checkForExtensionUpdate: bypasses HTTP cache on manifest/bundle and resolves pinned GitHub release tags to latest', async () => {
+  const { manifest: baseManifest, bundle: baseBundle } = getTestExtensionFixture();
+  const pinnedManifestUrl =
+    'https://github.com/example-org/example-provider/releases/download/v1.0.0/manifest.json';
+  const pinnedBundleUrl =
+    'https://github.com/example-org/example-provider/releases/download/v1.0.0/bundle.js';
+  const latestManifestUrl =
+    'https://github.com/example-org/example-provider/releases/latest/download/manifest.json';
+  const latestBundleUrl =
+    'https://github.com/example-org/example-provider/releases/latest/download/bundle.js';
+
+  const v2Bundle = `${baseBundle}\n// v2.0.0`;
+  const v2Sha256 = crypto.createHash('sha256').update(v2Bundle, 'utf8').digest('hex');
+  const v2Manifest = { ...baseManifest, version: '2.0.0', sha256: v2Sha256 };
+
+  const requests = [];
+  global.fetch = async (url, init = {}) => {
+    const s = String(url);
+    requests.push({ url: s, cache: init.cache, headers: init.headers || {} });
+    if (s === pinnedManifestUrl) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(baseManifest) };
+    }
+    if (s === pinnedBundleUrl) {
+      return { ok: true, status: 200, text: async () => baseBundle };
+    }
+    if (s === latestManifestUrl) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(v2Manifest) };
+    }
+    if (s === latestBundleUrl) {
+      return { ok: true, status: 200, text: async () => v2Bundle };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+
+  // 1. Instala a partir de uma URL de tag fixa
+  const initialReview = await inspectExtensionFromUrl(pinnedManifestUrl);
+  await installReviewedExtension(initialReview);
+  assert.strictEqual(getExtensionManagerSnapshot().installed?.manifestUrl, pinnedManifestUrl);
+
+  // 2. Procurar atualização consulta /releases/latest/download/manifest.json sem cache
+  requests.length = 0;
+  const check = await checkForExtensionUpdate();
+  assert.strictEqual(check.hasUpdate, true);
+  assert.strictEqual(check.review.manifest.version, '2.0.0');
+  assert.strictEqual(check.review.manifestUrl, latestManifestUrl);
+  assert.strictEqual(check.review.bundleUrl, latestBundleUrl);
+  assert.strictEqual(requests.length, 1);
+  assert.strictEqual(requests[0].url, latestManifestUrl);
+  assert.strictEqual(requests[0].cache, 'no-store');
+  assert.match(requests[0].headers['Cache-Control'] || '', /no-cache/i);
+  assert.match(requests[0].headers['Cache-Control'] || '', /no-store/i);
+  assert.strictEqual(requests[0].headers.Pragma, 'no-cache');
+
+  // 3. Confirmar atualização baixa bundle sem cache e passa a acompanhar /releases/latest/
+  await installReviewedExtension(check.review);
+  assert.strictEqual(requests.length, 2);
+  assert.strictEqual(requests[1].url, latestBundleUrl);
+  assert.strictEqual(requests[1].cache, 'no-store');
+  assert.match(requests[1].headers['Cache-Control'] || '', /no-store/i);
+  assert.strictEqual(getExtensionManagerSnapshot().installed?.manifest.version, '2.0.0');
+  assert.strictEqual(getExtensionManagerSnapshot().installed?.manifestUrl, latestManifestUrl);
+
+  // 4. Novo check já na v2.0.0 reporta hasUpdate=false
+  const secondCheck = await checkForExtensionUpdate();
+  assert.strictEqual(secondCheck.hasUpdate, false);
 });

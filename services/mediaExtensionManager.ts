@@ -632,9 +632,12 @@ async function fetchTextWithLimit(
     const response = await fetch(url, {
       method: 'GET',
       credentials: 'omit',
+      cache: 'no-store',
       signal: controller.signal,
       headers: {
         Accept: 'application/json, text/plain, */*',
+        'Cache-Control': 'no-cache, no-store, max-age=0',
+        Pragma: 'no-cache',
         'User-Agent': 'SonaryExtensionManager/1.0',
       },
     });
@@ -941,6 +944,23 @@ export async function setExtensionEnabled(enabled: boolean): Promise<ExtensionMa
   return hydrateInstalledExtension();
 }
 
+function resolveUpdateCheckManifestUrl(manifestUrl: string): string {
+  try {
+    const parsed = new URL(manifestUrl);
+    if (parsed.hostname.toLowerCase() === 'github.com') {
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      // URLs pinadas em uma tag (/releases/download/<tag>/<file>.json) devem checar /releases/latest/
+      if (parts.length >= 6 && parts[2] === 'releases' && parts[3] === 'download') {
+        const assetFile = parts.slice(5).join('/');
+        return `https://github.com/${parts[0]}/${parts[1]}/releases/latest/download/${assetFile}`;
+      }
+    }
+  } catch {
+    // Mantém a URL original
+  }
+  return manifestUrl;
+}
+
 export async function checkForExtensionUpdate(): Promise<{
   hasUpdate: boolean;
   review: PendingExtensionReview;
@@ -948,7 +968,8 @@ export async function checkForExtensionUpdate(): Promise<{
   if (!currentState.installed) {
     throw new Error('Nenhuma extensão instalada para verificar atualização.');
   }
-  const review = await inspectExtensionFromUrl(currentState.installed.manifestUrl);
+  const updateUrl = resolveUpdateCheckManifestUrl(currentState.installed.manifestUrl);
+  const review = await inspectExtensionFromUrl(updateUrl);
   const hasUpdate =
     review.manifest.sha256.toLowerCase() !==
       currentState.installed.manifest.sha256.toLowerCase() ||

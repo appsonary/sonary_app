@@ -677,7 +677,9 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
 
   const manifest = snapshot.installed?.manifest ?? null;
   const bundleCode = snapshot.bundleCode ?? null;
-  const bundleKey = manifest ? `${manifest.id}:${manifest.sha256}` : 'none';
+  const bundleKey = manifest
+    ? `${manifest.id}:${manifest.version}:${manifest.sha256}:${snapshot.installed?.updatedAt ?? 0}`
+    : 'none';
 
   const triggerWebViewRecovery = useCallback((reason: string) => {
     const now = Date.now();
