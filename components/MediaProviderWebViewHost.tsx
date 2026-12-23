@@ -10,13 +10,26 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, InteractionManager, StyleSheet, View } from 'react-native';
+import {
+  AppState,
+  findNodeHandle,
+  InteractionManager,
+  NativeModules,
+  Platform,
+  StyleSheet,
+  View,
+} from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import {
   BackgroundTimerHandle,
   cancelBackgroundTimer,
   scheduleBackgroundTimer,
 } from '../services/backgroundTimer';
+import {
+  ExternalImportJobState,
+  getExternalImportJobSnapshot,
+  subscribeExternalImportJob,
+} from '../services/externalImportQueue';
 import {
   createDeclarativeSyncHelpers,
   executeExtensionFetch,
@@ -34,6 +47,8 @@ import {
 import {
   ExternalImportScriptPayload,
   ExternalImportSource,
+  getMediaProvider,
+  hasRegisteredMediaProvider,
   InvalidMediaResponseError,
   MediaProvider,
   MediaProviderUnavailableError,
@@ -44,7 +59,11 @@ import {
 
 const RPC_TIMEOUT_MS = 15_000;
 const BOOT_DEFER_MS = 250;
-const PING_TIMEOUT_MS = 2500;
+export const READY_TIMEOUT_MS = 10_000;
+const PING_TIMEOUT_MS = 1200;
+const RECENT_SANDBOX_ACTIVITY_MS = 5000;
+const MAX_SANDBOX_TIMERS = 256;
+const MAX_SANDBOX_TIMER_DELAY_MS = 300_000;
 const MAX_AUTO_RECOVERIES_PER_WINDOW = 5;
 const AUTO_RECOVERY_WINDOW_MS = 60_000;
 const CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY = 2;
@@ -52,6 +71,8 @@ const CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY = 2;
 export interface WebViewRpcBridgeHandle {
   callMethod: <T = unknown>(method: string, args: unknown[]) => Promise<T>;
   ping: (timeoutMs?: number) => Promise<boolean>;
+  isReady: () => boolean;
+  getLastSandboxActivityAt: () => number;
   handleMessage: (rawData: string) => void;
   dispose: (reason?: string) => void;
 }
@@ -76,6 +97,8 @@ export function buildSandboxHtml(bundleCode: string): string {
   "use strict";
   var pendingFetches = Object.create(null);
   var fetchSeq = 1;
+  var pendingTimers = Object.create(null);
+  var timerSeq = 1000001;
   var activeProvider = null;
 
   function postToHost(msg) {
@@ -83,6 +106,31 @@ export function buildSandboxHtml(bundleCode: string): string {
       window.ReactNativeWebView.postMessage(JSON.stringify(msg));
     }
   }
+
+  function sandboxSetTimeout(fn, delay) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    var ms = Number(delay);
+    if (!isFinite(ms) || ms < 0) ms = 0;
+    var id = timerSeq++;
+    var cb = typeof fn === "function" ? fn : function() {};
+    pendingTimers[id] = function() {
+      cb.apply(globalThis, args);
+    };
+    postToHost({ type: "timer_set", id: id, delayMs: Math.round(ms) });
+    return id;
+  }
+
+  function sandboxClearTimeout(id) {
+    if (id != null && Object.prototype.hasOwnProperty.call(pendingTimers, id)) {
+      delete pendingTimers[id];
+      postToHost({ type: "timer_clear", id: id });
+    }
+  }
+
+  globalThis.setTimeout = sandboxSetTimeout;
+  window.setTimeout = sandboxSetTimeout;
+  globalThis.clearTimeout = sandboxClearTimeout;
+  window.clearTimeout = sandboxClearTimeout;
 
   function createHeadersMap(raw) {
     var map = Object.create(null);
@@ -202,6 +250,18 @@ export function buildSandboxHtml(bundleCode: string): string {
       postToHost({ type: "pong", id: msg.id });
       return;
     }
+    if (msg.type === "timer_fire") {
+      var timerCb = pendingTimers[msg.id];
+      if (timerCb) {
+        delete pendingTimers[msg.id];
+        try {
+          timerCb();
+        } catch (_err) {
+          // Isola exceção do timer para não derrubar o receptor de mensagens
+        }
+      }
+      return;
+    }
     if (msg.type === "http_fetch_result") {
       var entry = pendingFetches[msg.id];
       if (entry) {
@@ -311,9 +371,21 @@ export function createWebViewProviderBridge(options: {
   onReady?: () => void;
   onFatalError?: (message: string) => void;
   onUnresponsive?: (reason: string) => void;
+  onRpcSuccess?: () => void;
+  beforeCall?: () => Promise<void> | null;
+  onCallWhileDisposed?: <T = unknown>(method: string, args: unknown[]) => Promise<T> | null;
   rpcTimeoutMs?: number;
 }): { provider: MediaProvider; bridge: WebViewRpcBridgeHandle } {
-  const { manifest, sendToSandbox, onReady, onFatalError, onUnresponsive } = options;
+  const {
+    manifest,
+    sendToSandbox,
+    onReady,
+    onFatalError,
+    onUnresponsive,
+    onRpcSuccess,
+    beforeCall,
+    onCallWhileDisposed,
+  } = options;
   const timeoutMs = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS;
 
   let rpcSeq = 1;
@@ -325,57 +397,85 @@ export function createWebViewProviderBridge(options: {
   const pendingRpcs = new Map<string, PendingRpc>();
   const pendingPings = new Map<string, { resolve: (ok: boolean) => void; timer: BackgroundTimerHandle }>();
   const activeFetchControllers = new Map<string, AbortController>();
-  const queuedBeforeReady: Array<() => void> = [];
+  const activeSandboxTimers = new Map<number, BackgroundTimerHandle>();
+  const queuedBeforeReady: Array<{
+    method: string;
+    args: unknown[];
+    dispatch: () => void;
+    resolve: (value: unknown) => void;
+    reject: (err: Error) => void;
+  }> = [];
 
   const syncHelpers = createDeclarativeSyncHelpers(manifest.syncRules);
 
   const callMethod = <T = unknown>(method: string, args: unknown[]): Promise<T> => {
-    if (disposed) {
-      return Promise.reject(new Error('Runtime da extensão foi encerrado.'));
-    }
-
-    return new Promise<T>((resolve, reject) => {
-      const dispatch = () => {
-        if (disposed) {
-          reject(new Error('Runtime da extensão foi encerrado.'));
-          return;
-        }
-        const id = `r_${rpcSeq++}`;
-        const sentAt = Date.now();
-        const timer = scheduleBackgroundTimer(() => {
-          pendingRpcs.delete(id);
-          // Só conta como WebView morta/congelada quando não houve nenhuma atividade do sandbox após o envio
-          if (lastSandboxActivityAt < sentAt) {
-            consecutiveSilentTimeouts += 1;
-            if (consecutiveSilentTimeouts >= CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY && !disposed) {
-              consecutiveSilentTimeouts = 0;
-              onUnresponsive?.(`WebView sem resposta após ${CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY} timeouts (${method})`);
-            }
-          }
-          reject(new Error(`Timeout (${timeoutMs}ms) ao executar "${method}" na extensão.`));
-        }, timeoutMs);
-
-        pendingRpcs.set(id, {
-          resolve: (val) => resolve(val as T),
-          reject,
-          timer,
-        });
-
-        try {
-          sendToSandbox({ type: 'rpc_call', id, method, args });
-        } catch (err) {
-          cancelBackgroundTimer(timer);
-          pendingRpcs.delete(id);
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      };
-
-      if (isReady) {
-        dispatch();
-      } else {
-        queuedBeforeReady.push(dispatch);
+    const runCall = (): Promise<T> => {
+      if (disposed) {
+        const forwarded = onCallWhileDisposed?.<T>(method, args);
+        if (forwarded) return forwarded;
+        return Promise.reject(new Error('Runtime da extensão foi encerrado.'));
       }
-    });
+
+      return new Promise<T>((resolve, reject) => {
+        const dispatch = () => {
+          if (disposed) {
+            const forwarded = onCallWhileDisposed?.<T>(method, args);
+            if (forwarded) {
+              forwarded.then(resolve, reject);
+              return;
+            }
+            reject(new Error('Runtime da extensão foi encerrado.'));
+            return;
+          }
+          const id = `r_${rpcSeq++}`;
+          const sentAt = Date.now();
+          const timer = scheduleBackgroundTimer(() => {
+            pendingRpcs.delete(id);
+            // Só conta como WebView morta/congelada quando não houve nenhuma atividade do sandbox após o envio
+            if (lastSandboxActivityAt < sentAt) {
+              consecutiveSilentTimeouts += 1;
+              if (consecutiveSilentTimeouts >= CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY && !disposed) {
+                consecutiveSilentTimeouts = 0;
+                onUnresponsive?.(`WebView sem resposta após ${CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY} timeouts (${method})`);
+              }
+            }
+            reject(new Error(`Timeout (${timeoutMs}ms) ao executar "${method}" na extensão.`));
+          }, timeoutMs);
+
+          pendingRpcs.set(id, {
+            resolve: (val) => resolve(val as T),
+            reject,
+            timer,
+          });
+
+          try {
+            sendToSandbox({ type: 'rpc_call', id, method, args });
+          } catch (err) {
+            cancelBackgroundTimer(timer);
+            pendingRpcs.delete(id);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        };
+
+        if (isReady) {
+          dispatch();
+        } else {
+          queuedBeforeReady.push({
+            method,
+            args,
+            dispatch,
+            resolve: (val) => resolve(val as T),
+            reject,
+          });
+        }
+      });
+    };
+
+    const gate = !disposed ? beforeCall?.() : null;
+    if (gate) {
+      return gate.then(runCall);
+    }
+    return runCall();
   };
 
   const ping = (pingTimeoutMs: number = PING_TIMEOUT_MS): Promise<boolean> => {
@@ -424,10 +524,51 @@ export function createWebViewProviderBridge(options: {
     if (msg.type === 'ready') {
       isReady = true;
       while (queuedBeforeReady.length > 0) {
-        const fn = queuedBeforeReady.shift();
-        fn?.();
+        const entry = queuedBeforeReady.shift();
+        entry?.dispatch();
       }
       onReady?.();
+      return;
+    }
+
+    if (msg.type === 'timer_set' && typeof msg.id === 'number') {
+      const timerId = msg.id;
+      const prev = activeSandboxTimers.get(timerId);
+      if (prev) {
+        cancelBackgroundTimer(prev);
+        activeSandboxTimers.delete(timerId);
+      }
+      if (activeSandboxTimers.size >= MAX_SANDBOX_TIMERS) {
+        const oldestKey = activeSandboxTimers.keys().next().value;
+        if (oldestKey !== undefined) {
+          cancelBackgroundTimer(activeSandboxTimers.get(oldestKey));
+          activeSandboxTimers.delete(oldestKey);
+        }
+      }
+      const delayMs = Math.max(
+        0,
+        Math.min(MAX_SANDBOX_TIMER_DELAY_MS, Math.round(Number(msg.delayMs) || 0))
+      );
+      const handle = scheduleBackgroundTimer(() => {
+        activeSandboxTimers.delete(timerId);
+        if (!disposed) {
+          try {
+            sendToSandbox({ type: 'timer_fire', id: timerId });
+          } catch {
+            // ignore
+          }
+        }
+      }, delayMs);
+      activeSandboxTimers.set(timerId, handle);
+      return;
+    }
+
+    if (msg.type === 'timer_clear' && typeof msg.id === 'number') {
+      const handle = activeSandboxTimers.get(msg.id);
+      if (handle) {
+        activeSandboxTimers.delete(msg.id);
+        cancelBackgroundTimer(handle);
+      }
       return;
     }
 
@@ -443,6 +584,7 @@ export function createWebViewProviderBridge(options: {
       if (pending) {
         cancelBackgroundTimer(pending.timer);
         pendingRpcs.delete(msg.id);
+        onRpcSuccess?.();
         pending.resolve(msg.result);
       }
       return;
@@ -502,7 +644,15 @@ export function createWebViewProviderBridge(options: {
   const dispose = (reason: string = 'Extensão desativada.') => {
     if (disposed) return;
     disposed = true;
-    queuedBeforeReady.length = 0;
+    const pendingQueued = queuedBeforeReady.splice(0, queuedBeforeReady.length);
+    for (const entry of pendingQueued) {
+      const forwarded = onCallWhileDisposed?.(entry.method, entry.args);
+      if (forwarded) {
+        forwarded.then(entry.resolve, entry.reject);
+      } else {
+        entry.reject(new Error(reason));
+      }
+    }
     for (const [, pending] of pendingRpcs) {
       cancelBackgroundTimer(pending.timer);
       pending.reject(new Error(reason));
@@ -517,6 +667,10 @@ export function createWebViewProviderBridge(options: {
       ctrl.abort();
     }
     activeFetchControllers.clear();
+    for (const [, handle] of activeSandboxTimers) {
+      cancelBackgroundTimer(handle);
+    }
+    activeSandboxTimers.clear();
   };
 
   const provider: MediaProvider = {
@@ -615,8 +769,48 @@ export function createWebViewProviderBridge(options: {
 
   return {
     provider,
-    bridge: { callMethod, ping, handleMessage, dispose },
+    bridge: {
+      callMethod,
+      ping,
+      isReady: () => isReady && !disposed,
+      getLastSandboxActivityAt: () => lastSandboxActivityAt,
+      handleMessage,
+      dispose,
+    },
   };
+}
+
+interface DeferredGate<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+}
+
+function createDeferredGate<T>(): DeferredGate<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const gate: DeferredGate<T> = {
+    promise,
+    resolve: (val) => {
+      if (gate.settled) return;
+      gate.settled = true;
+      resolve(val);
+    },
+    reject: (err) => {
+      if (gate.settled) return;
+      gate.settled = true;
+      // Evita UnhandledPromiseRejection se nenhum chamador estiver aguardando a comporta
+      promise.catch(() => {});
+      reject(err);
+    },
+    settled: false,
+  };
+  return gate;
 }
 
 export interface MediaProviderWebViewHostProps {
@@ -632,15 +826,94 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
   );
   const [canMountWebView, setCanMountWebView] = useState(disableBootDefer);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [keepRendererAlive, setKeepRendererAlive] = useState<boolean>(
+    () => getExternalImportJobSnapshot()?.status === 'running'
+  );
+  const containerRef = useRef<View | null>(null);
   const webViewRef = useRef<WebView | null>(null);
   const bridgeRef = useRef<WebViewRpcBridgeHandle | null>(null);
+  const lastRegisteredProviderRef = useRef<MediaProvider | null>(null);
   const recoveryTimestampsRef = useRef<number[]>([]);
+  const recoveryGateRef = useRef<DeferredGate<WebViewRpcBridgeHandle> | null>(null);
+  const resumeGateRef = useRef<DeferredGate<void> | null>(null);
+  const bgRecoveryAttemptedRef = useRef(false);
+  const bgRecoverySuspendedRef = useRef(false);
+  const keepRendererAliveRef = useRef(keepRendererAlive);
+  keepRendererAliveRef.current = keepRendererAlive;
+
+  const ensureRecoveryGate = useCallback(() => {
+    if (!recoveryGateRef.current || recoveryGateRef.current.settled) {
+      recoveryGateRef.current = createDeferredGate<WebViewRpcBridgeHandle>();
+    }
+    return recoveryGateRef.current;
+  }, []);
+
+  const resolveRecoveryGate = useCallback((nextBridge: WebViewRpcBridgeHandle) => {
+    const gate = recoveryGateRef.current;
+    recoveryGateRef.current = null;
+    gate?.resolve(nextBridge);
+  }, []);
+
+  const rejectRecoveryGate = useCallback((reason: string) => {
+    const gate = recoveryGateRef.current;
+    recoveryGateRef.current = null;
+    gate?.reject(new Error(reason));
+  }, []);
+
+  const resolveResumeGate = useCallback(() => {
+    const gate = resumeGateRef.current;
+    resumeGateRef.current = null;
+    gate?.resolve(undefined);
+  }, []);
+
+  const syncRendererKeepAlive = useCallback((keepAlive: boolean) => {
+    if (Platform.OS !== 'android') return;
+    const nativeMod = (NativeModules as Record<string, unknown> | undefined)
+      ?.SonaryPlaylistImportService as
+      | { setWebViewRendererKeepAlive?: (tag: number, keep: boolean) => Promise<boolean> }
+      | undefined;
+    if (typeof nativeMod?.setWebViewRendererKeepAlive !== 'function') return;
+    const tag =
+      typeof findNodeHandle === 'function' && containerRef.current
+        ? findNodeHandle(containerRef.current)
+        : null;
+    if (typeof tag === 'number' && tag > 0) {
+      void nativeMod.setWebViewRendererKeepAlive(tag, keepAlive).catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeExtensionManager(setSnapshot);
     setSnapshot(getExtensionManagerSnapshot());
     return unsub;
   }, []);
+
+  useEffect(() => {
+    const syncJob = (job: ExternalImportJobState | null) => {
+      setKeepRendererAlive(job?.status === 'running');
+    };
+    syncJob(getExternalImportJobSnapshot());
+    return subscribeExternalImportJob(syncJob);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      rejectRecoveryGate('Host da extensão desmontado.');
+      resolveResumeGate();
+      setMediaProviderBooting(false);
+      const registeredByThisHost = lastRegisteredProviderRef.current;
+      lastRegisteredProviderRef.current = null;
+      if (registeredByThisHost && hasRegisteredMediaProvider()) {
+        try {
+          if (getMediaProvider() === registeredByThisHost) {
+            resetMediaProvider();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [rejectRecoveryGate, resolveResumeGate]);
 
   // Protege Cold Start: adia a montagem da WebView para depois do primeiro frame/interações
   useEffect(() => {
@@ -681,14 +954,42 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
     ? `${manifest.id}:${manifest.version}:${manifest.sha256}:${snapshot.installed?.updatedAt ?? 0}`
     : 'none';
 
+  useEffect(() => {
+    if (!shouldRun) return;
+    syncRendererKeepAlive(keepRendererAlive);
+    return () => {
+      if (keepRendererAlive) {
+        syncRendererKeepAlive(false);
+      }
+    };
+  }, [shouldRun, keepRendererAlive, bundleKey, reloadNonce, syncRendererKeepAlive]);
+
   const triggerWebViewRecovery = useCallback((reason: string) => {
+    const isBackground = (AppState?.currentState || 'active') !== 'active';
+    // Em segundo plano, permite no máximo 1 tentativa de recarga; se o OEM voltar a congelar
+    // o processo isolado (ex.: economia de bateria), suspende até o retorno ao app sem matar a extensão.
+    if (isBackground && bgRecoveryAttemptedRef.current) {
+      bgRecoverySuspendedRef.current = true;
+      console.warn(
+        `[MediaProviderWebViewHost] Suspendendo recargas em segundo plano até retorno ao app (${reason}).`
+      );
+      setMediaProviderBooting(true);
+      rejectRecoveryGate('Sandbox pausada em segundo plano aguardando retorno ao app.');
+      bridgeRef.current?.dispose('Sandbox pausada em segundo plano.');
+      bridgeRef.current = null;
+      return;
+    }
+
     const now = Date.now();
     recoveryTimestampsRef.current = recoveryTimestampsRef.current.filter(
       (ts) => now - ts < AUTO_RECOVERY_WINDOW_MS
     );
     if (recoveryTimestampsRef.current.length >= MAX_AUTO_RECOVERIES_PER_WINDOW) {
+      bgRecoverySuspendedRef.current = false;
+      rejectRecoveryGate('Limite de recargas da WebView atingido.');
       bridgeRef.current?.dispose('Limite de recargas da WebView atingido.');
       bridgeRef.current = null;
+      lastRegisteredProviderRef.current = null;
       resetMediaProvider();
       setMediaProviderBooting(false);
       reportExtensionRuntimeError(
@@ -696,41 +997,79 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
       );
       return;
     }
+
+    if (isBackground) {
+      bgRecoveryAttemptedRef.current = true;
+    }
     recoveryTimestampsRef.current.push(now);
     console.warn(`[MediaProviderWebViewHost] Recarregando sandbox isolada (${reason})...`);
+    // Sinaliza booting e abre a comporta ANTES de descartar a bridge antiga (evita provider zumbi)
+    setMediaProviderBooting(true);
+    ensureRecoveryGate();
     bridgeRef.current?.dispose('Recarregando runtime da extensão.');
     bridgeRef.current = null;
-    setMediaProviderBooting(true);
     setReloadNonce((n) => n + 1);
-  }, []);
+  }, [ensureRecoveryGate, rejectRecoveryGate]);
 
-  // Ao voltar do segundo plano: se estava em erro após atingir limite, tenta reidratar;
-  // se estava ativa, verifica com ping leve se o renderer Android não congelou/morreu.
+  // Ao voltar do segundo plano: retoma recargas suspensas, reidrata se em erro ou valida via ping leve
+  // mantendo booting=true durante a checagem rápida para não disparar buscas em bridge congelada.
   useEffect(() => {
     let prevState = AppState?.currentState || 'active';
     const sub = AppState?.addEventListener?.('change', (nextState) => {
       const returnedFromBackground = prevState !== 'active' && nextState === 'active';
       prevState = nextState;
       if (!returnedFromBackground) return;
+      bgRecoveryAttemptedRef.current = false;
+
       const latest = getExtensionManagerSnapshot();
       if (latest.status === 'error' && latest.installed?.enabled) {
+        bgRecoverySuspendedRef.current = false;
         recoveryTimestampsRef.current = [];
         void hydrateExtensionBundleAndVerify();
         return;
       }
       if (!shouldRun) return;
+
+      if (bgRecoverySuspendedRef.current) {
+        bgRecoverySuspendedRef.current = false;
+        recoveryTimestampsRef.current = [];
+        triggerWebViewRecovery('resume_from_bg_suspended');
+        return;
+      }
+
       const activeBridge = bridgeRef.current;
-      if (!activeBridge) return;
+      if (!activeBridge || !activeBridge.isReady()) {
+        triggerWebViewRecovery('resume_stuck_booting');
+        return;
+      }
+
+      const lastActivity = activeBridge.getLastSandboxActivityAt();
+      if (lastActivity > 0 && Date.now() - lastActivity < RECENT_SANDBOX_ACTIVITY_MS) {
+        return;
+      }
+
+      if (!resumeGateRef.current || resumeGateRef.current.settled) {
+        resumeGateRef.current = createDeferredGate<void>();
+      }
+      setMediaProviderBooting(true);
       void activeBridge.ping(PING_TIMEOUT_MS).then((alive) => {
-        if (!alive && bridgeRef.current === activeBridge) {
-          triggerWebViewRecovery('resume_ping_timeout');
+        if (bridgeRef.current !== activeBridge) {
+          resolveResumeGate();
+          return;
         }
+        if (alive) {
+          setMediaProviderBooting(false);
+          resolveResumeGate();
+          return;
+        }
+        triggerWebViewRecovery('resume_ping_timeout');
+        resolveResumeGate();
       });
     });
     return () => {
       sub?.remove?.();
     };
-  }, [shouldRun, triggerWebViewRecovery]);
+  }, [shouldRun, triggerWebViewRecovery, resolveResumeGate]);
 
   const html = useMemo(() => {
     if (!shouldRun || !bundleCode) return null;
@@ -739,10 +1078,16 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
 
   useEffect(() => {
     if (!shouldRun || !manifest || !html) {
+      bgRecoverySuspendedRef.current = false;
+      bgRecoveryAttemptedRef.current = false;
+      rejectRecoveryGate('Extensão inativa.');
+      resolveResumeGate();
       bridgeRef.current?.dispose('Extensão inativa.');
       bridgeRef.current = null;
       return;
     }
+
+    let readyTimeoutHandle: BackgroundTimerHandle | null = null;
 
     const { provider, bridge } = createWebViewProviderBridge({
       manifest,
@@ -752,14 +1097,37 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
           `window.__SONARY_ON_HOST_MESSAGE__ && window.__SONARY_ON_HOST_MESSAGE__(${serialized}); true;`
         );
       },
+      beforeCall: () => {
+        const gate = resumeGateRef.current;
+        return gate && !gate.settled ? gate.promise : null;
+      },
+      onCallWhileDisposed: <T,>(method: string, args: unknown[]) => {
+        const gate = recoveryGateRef.current;
+        if (!gate || gate.settled) return null;
+        return gate.promise.then((nextBridge) => nextBridge.callMethod<T>(method, args));
+      },
+      onRpcSuccess: () => {
+        bgRecoveryAttemptedRef.current = false;
+      },
       onReady: () => {
+        cancelBackgroundTimer(readyTimeoutHandle);
+        readyTimeoutHandle = null;
         // Não limpa recoveryTimestampsRef aqui: a janela deslizante de 60s expira sozinha,
         // evitando loop infinito em crash imediatamente após onReady.
+        lastRegisteredProviderRef.current = provider;
         registerMediaProvider(provider);
         reportExtensionRuntimeReady();
+        resolveRecoveryGate(bridge);
+        syncRendererKeepAlive(keepRendererAliveRef.current);
       },
       onFatalError: (errMsg) => {
+        cancelBackgroundTimer(readyTimeoutHandle);
+        readyTimeoutHandle = null;
+        rejectRecoveryGate(errMsg);
+        resolveResumeGate();
+        lastRegisteredProviderRef.current = null;
         resetMediaProvider();
+        setMediaProviderBooting(false);
         reportExtensionRuntimeError(errMsg);
       },
       onUnresponsive: (reason) => {
@@ -768,21 +1136,45 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
     });
 
     bridgeRef.current = bridge;
+    // Watchdog de boot: evita comporta presa caso a WebView remontada congele antes de emitir ready
+    readyTimeoutHandle = scheduleBackgroundTimer(() => {
+      readyTimeoutHandle = null;
+      if (bridgeRef.current === bridge && !bridge.isReady()) {
+        triggerWebViewRecovery('ready_timeout');
+      }
+    }, READY_TIMEOUT_MS);
 
     return () => {
+      cancelBackgroundTimer(readyTimeoutHandle);
+      readyTimeoutHandle = null;
       bridge.dispose('Extensão recarregada ou desmontada.');
       if (bridgeRef.current === bridge) {
         bridgeRef.current = null;
       }
     };
-  }, [shouldRun, bundleKey, reloadNonce, html, triggerWebViewRecovery]);
+  }, [
+    shouldRun,
+    bundleKey,
+    reloadNonce,
+    html,
+    triggerWebViewRecovery,
+    resolveRecoveryGate,
+    rejectRecoveryGate,
+    resolveResumeGate,
+    syncRendererKeepAlive,
+  ]);
 
   if (!shouldRun || !html) {
     return null;
   }
 
   return (
-    <View style={styles.hiddenContainer} pointerEvents="none" testID="media-provider-webview-host">
+    <View
+      ref={containerRef}
+      style={styles.hiddenContainer}
+      pointerEvents="none"
+      testID="media-provider-webview-host"
+    >
       <WebView
         key={`${bundleKey}:${reloadNonce}`}
         ref={webViewRef}

@@ -5,6 +5,7 @@ const { withAndroidManifest, withDangerousMod, AndroidConfig } = require('@expo/
 const FORWARDER_ACTIVITY_CLASS = 'expo.modules.notifications.service.NotificationForwarderActivity';
 const DOWNLOADS_RUNNING_PROP = 'sonary.downloads.running';
 const UPDATER_RUNNING_PROP = 'sonary.updater.running';
+const PLAYLIST_IMPORT_RUNNING_PROP = 'sonary.playlistimport.running';
 
 /**
  * Evita que o fechamento da task temporária NotificationForwarderActivity (expo-notifications)
@@ -42,19 +43,22 @@ function patchTrackPlayerMusicService(projectRoot) {
     }
   }
 
-  if (!nextContent.includes(UPDATER_RUNNING_PROP)) {
-    const legacyGuardRegex = new RegExp(
+  if (!nextContent.includes(PLAYLIST_IMPORT_RUNNING_PROP)) {
+    const fullGuard = `if (System.getProperty("${DOWNLOADS_RUNNING_PROP}") != "true" && System.getProperty("${UPDATER_RUNNING_PROP}") != "true" && System.getProperty("${PLAYLIST_IMPORT_RUNNING_PROP}") != "true")`;
+    const twoPropGuardRegex = new RegExp(
+      `if\\s*\\(System\\.getProperty\\("${DOWNLOADS_RUNNING_PROP}"\\)\\s*!=\\s*"true"\\s*&&\\s*System\\.getProperty\\("${UPDATER_RUNNING_PROP}"\\)\\s*!=\\s*"true"\\)`
+    );
+    const legacyOnePropGuardRegex = new RegExp(
       `if\\s*\\(System\\.getProperty\\("${DOWNLOADS_RUNNING_PROP}"\\)\\s*!=\\s*"true"\\)`
     );
-    if (legacyGuardRegex.test(nextContent)) {
-      nextContent = nextContent.replace(
-        legacyGuardRegex,
-        `if (System.getProperty("${DOWNLOADS_RUNNING_PROP}") != "true" && System.getProperty("${UPDATER_RUNNING_PROP}") != "true")`
-      );
+    if (twoPropGuardRegex.test(nextContent)) {
+      nextContent = nextContent.replace(twoPropGuardRegex, fullGuard);
+    } else if (legacyOnePropGuardRegex.test(nextContent)) {
+      nextContent = nextContent.replace(legacyOnePropGuardRegex, fullGuard);
     } else if (/(\r?\n[ \t]*)exitProcess\(0\)/.test(nextContent)) {
       nextContent = nextContent.replace(
         /(\r?\n)([ \t]*)exitProcess\(0\)/,
-        `$1$2if (System.getProperty("${DOWNLOADS_RUNNING_PROP}") != "true" && System.getProperty("${UPDATER_RUNNING_PROP}") != "true") {\n$2    exitProcess(0)\n$2}`
+        `$1$2${fullGuard} {\n$2    exitProcess(0)\n$2}`
       );
     }
   }

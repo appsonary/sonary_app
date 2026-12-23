@@ -525,6 +525,7 @@ module.exports = {
   NativeModules: { Clipboard },
   NativeEventEmitter,
   Animated,
+  findNodeHandle: (node) => (node ? (typeof node._tag === 'number' ? node._tag : 101) : null),
   useWindowDimensions: () => Dimensions.get('window'),
   // Paridade com react-native: em testes o próprio react-test-renderer já agrupa dentro de act()
   unstable_batchedUpdates: (fn, ...args) => fn(...args),

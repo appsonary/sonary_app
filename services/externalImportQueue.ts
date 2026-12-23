@@ -181,6 +181,7 @@ let jobEpoch = 0;
 let activeRunPromise: Promise<ExternalImportJobState> | null = null;
 let activeAbortController: AbortController | null = null;
 let cancelRequested = false;
+let taskRemovedRequested = false;
 let pauseForOfflineRequested = false;
 let isImportModalVisible = false;
 let lastNotificationSentAt = 0;
@@ -192,6 +193,8 @@ let nativeEventSub: { remove?: () => void } | null = null;
 let networkUnsub: (() => void) | null = null;
 let providerUnsub: (() => void) | null = null;
 let retryWaitWake: (() => void) | null = null;
+let providerReadyEpoch = 0;
+let activeOutageStreak = 0;
 const resolvePlaylistLocks = new Map<string, Promise<{ id: string; name: string }>>();
 
 const listeners = new Set<ExternalImportJobListener>();
@@ -233,6 +236,8 @@ function ensureNativeEventListenerAttached(): void {
       (payload: { type?: string } | null | undefined) => {
         if (payload?.type === 'cancel') {
           void cancelExternalImportJob();
+        } else if (payload?.type === 'task_removed') {
+          void handleNativeTaskRemoved();
         }
       }
     );
@@ -268,6 +273,8 @@ function isOfflineNow(): boolean {
 }
 
 function isProviderReady(): boolean {
+  // Durante recarga transitória da sandbox WebView, o provedor continua instalado e volta em seguida
+  if (isMediaProviderBooting()) return true;
   if (activeHooks.hasMediaProvider === false) return false;
   if (activeHooks.hasMediaProvider === true) return true;
   return isMediaProviderAvailable();
@@ -291,10 +298,24 @@ function wakeRetryWait(): void {
 
 /**
  * Espera antes de nova tentativa sem segurar a fila: termina antes ao cancelar/pausar e,
- * com `wakeOnProviderReady`, assim que a fonte termina de recarregar (novo registro).
+ * com `wakeOnProviderReady`, assim que a fonte termina de recarregar (inclusive se `onReady`
+ * aconteceu durante a persistência antes de iniciar a espera).
  */
-function waitBeforeRetry(ms: number, wakeOnProviderReady: boolean): Promise<void> {
+function waitBeforeRetry(
+  ms: number,
+  wakeOnProviderReady: boolean,
+  sinceProviderEpoch?: number
+): Promise<void> {
   if (ms <= 0) return Promise.resolve();
+  if (
+    wakeOnProviderReady &&
+    typeof sinceProviderEpoch === 'number' &&
+    providerReadyEpoch > sinceProviderEpoch &&
+    !isMediaProviderBooting() &&
+    isProviderReady()
+  ) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     let settled = false;
     let unsubscribe: (() => void) | null = null;
@@ -323,15 +344,20 @@ function waitBeforeRetry(ms: number, wakeOnProviderReady: boolean): Promise<void
 function ensureProviderListenerAttached(): void {
   if (providerUnsub) return;
   providerUnsub = subscribeMediaProviderState((hasProvider) => {
-    if (
-      hasProvider &&
-      !isMediaProviderBooting() &&
-      currentJob?.status === 'paused_offline' &&
-      currentJob.pauseReason === 'provider_unresponsive' &&
-      !isOfflineNow() &&
-      isProviderReady()
-    ) {
-      void resumeCurrentJobIfEligible();
+    if (hasProvider && !isMediaProviderBooting()) {
+      if (activeHooks.hasMediaProvider === false) {
+        activeHooks.hasMediaProvider = true;
+      }
+      providerReadyEpoch += 1;
+      activeOutageStreak = 0;
+      if (
+        currentJob?.status === 'paused_offline' &&
+        currentJob.pauseReason === 'provider_unresponsive' &&
+        !isOfflineNow() &&
+        isProviderReady()
+      ) {
+        void resumeCurrentJobIfEligible();
+      }
     }
   });
 }
@@ -672,18 +698,37 @@ async function notifyNativeStop(): Promise<void> {
   }
 }
 
+function getCurrentPauseReason(): ExternalImportPauseReason {
+  return isOfflineNow() ? 'offline' : 'provider_unresponsive';
+}
+
 function pauseActiveRunForOffline(): void {
   if (!currentJob || currentJob.status !== 'running') return;
   pauseForOfflineRequested = true;
   activeAbortController?.abort();
   wakeRetryWait();
   currentJob.status = 'paused_offline';
-  currentJob.pauseReason = 'offline';
+  currentJob.pauseReason = getCurrentPauseReason();
   currentJob.retryState = null;
   currentJob.updatedAt = Date.now();
   emitSnapshot();
   void enqueuePersistJob(currentJob);
   void notifyNativeStop();
+}
+
+async function handleNativeTaskRemoved(): Promise<void> {
+  if (!currentJob || currentJob.status !== 'running') {
+    await notifyNativeStop();
+    return;
+  }
+  taskRemovedRequested = true;
+  activeAbortController?.abort();
+  wakeRetryWait();
+  if (activeRunPromise) {
+    await activeRunPromise.catch(() => {});
+  }
+  await persistChain;
+  await notifyNativeStop();
 }
 
 async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState> {
@@ -701,7 +746,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
   let tracksSinceCheckpoint = 0;
   let lastCheckpointAt = Date.now();
   // Quedas seguidas da fonte sem nenhuma busca bem-sucedida entre elas
-  let outageStreak = 0;
+  activeOutageStreak = 0;
   let pauseForProviderUnresponsive = false;
   // Reaproveita resultados sem erro entre playlists do mesmo job (ex.: Curtidas + playlists)
   const jobMatchCache = new Map<string, Omit<TrackMatchResult, 'source'>>();
@@ -714,15 +759,26 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
   };
 
   /** Espera a fonte voltar sem gastar tentativas das faixas; `false` quando deve pausar o job. */
-  const waitForProviderOutage = async (pendingCount: number): Promise<boolean> => {
-    outageStreak += 1;
-    if (outageStreak > policy.maxOutageStreak) {
+  const waitForProviderOutage = async (
+    pendingCount: number,
+    sinceProviderEpoch?: number
+  ): Promise<boolean> => {
+    if (
+      typeof sinceProviderEpoch === 'number' &&
+      providerReadyEpoch > sinceProviderEpoch &&
+      !isMediaProviderBooting() &&
+      isProviderReady()
+    ) {
+      return true;
+    }
+    activeOutageStreak += 1;
+    if (activeOutageStreak > policy.maxOutageStreak) {
       pauseForProviderUnresponsive = true;
       return false;
     }
-    const delay = pickDelay(policy.outageBackoffMs, outageStreak - 1);
+    const delay = pickDelay(policy.outageBackoffMs, activeOutageStreak - 1);
     setRetryState({ kind: 'waiting_provider', pendingCount, until: Date.now() + delay });
-    await waitBeforeRetry(delay, true);
+    await waitBeforeRetry(delay, true, sinceProviderEpoch);
     setRetryState(null);
     return true;
   };
@@ -742,7 +798,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
   try {
     while (!isStaleEpoch()) {
-      if (cancelRequested) {
+      if (cancelRequested || taskRemovedRequested) {
         break;
       }
       if (isOfflineNow() || !isProviderReady()) {
@@ -783,7 +839,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       // Fonte recarregando a sandbox: as buscas falhariam na hora; espera o novo registro
       if (isMediaProviderBooting()) {
-        if (!(await waitForProviderOutage(pendingTracks.length))) break;
+        if (!(await waitForProviderOutage(pendingTracks.length, providerReadyEpoch))) break;
         continue;
       }
 
@@ -851,6 +907,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       let consecutiveErrors = 0;
       let outageDetected = false;
+      let outageStartProviderEpoch = providerReadyEpoch;
       let passHadSuccess = false;
 
       const batch = await matchExternalTracks(pendingTracks, {
@@ -858,9 +915,13 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         sharedCache: jobMatchCache,
         signal: controller.signal,
         shouldCancel: () =>
-          isStaleEpoch() || cancelRequested || pauseForOfflineRequested || outageDetected,
+          isStaleEpoch() ||
+          cancelRequested ||
+          taskRemovedRequested ||
+          pauseForOfflineRequested ||
+          outageDetected,
         onTrackResolved: async (localIdx: number, result: TrackMatchResult) => {
-          if (isStaleEpoch() || cancelRequested || pauseForOfflineRequested) {
+          if (isStaleEpoch() || cancelRequested || taskRemovedRequested || pauseForOfflineRequested) {
             return;
           }
 
@@ -871,6 +932,17 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
               pauseForOfflineRequested = true;
               controller.abort();
               return;
+            }
+            if (isMediaProviderBooting()) {
+              if (consecutiveErrors === 0) {
+                outageStartProviderEpoch = providerReadyEpoch;
+              }
+              outageDetected = true;
+              controller.abort();
+              return;
+            }
+            if (consecutiveErrors === 0) {
+              outageStartProviderEpoch = providerReadyEpoch;
             }
             consecutiveErrors += 1;
             if (!outageDetected && consecutiveErrors >= policy.outageErrorThreshold) {
@@ -976,12 +1048,12 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         break;
       }
 
-      if (cancelRequested || pauseForOfflineRequested) {
+      if (cancelRequested || taskRemovedRequested || pauseForOfflineRequested) {
         break;
       }
 
       if (passHadSuccess) {
-        outageStreak = 0;
+        activeOutageStreak = 0;
       }
 
       if (pl.resolvedIndices.length >= pl.tracks.length) {
@@ -992,7 +1064,14 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       if (outageDetected) {
         // Fonte fora do ar: nenhuma tentativa é gasta; espera e repete as faixas pendentes
         await enqueuePersistJob(job);
-        if (!(await waitForProviderOutage(pl.tracks.length - pl.resolvedIndices.length))) break;
+        if (
+          !(await waitForProviderOutage(
+            pl.tracks.length - pl.resolvedIndices.length,
+            outageStartProviderEpoch
+          ))
+        ) {
+          break;
+        }
         continue;
       }
 
@@ -1050,6 +1129,18 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
     job.retryState = null;
 
+    if (taskRemovedRequested) {
+      // Interrompe execução em memória mantendo status 'running' e último checkpoint intacto no SQLite
+      if (tracksSinceCheckpoint > 0) {
+        await enqueuePersistJob(job);
+      } else {
+        await persistChain;
+      }
+      await notifyNativeStop();
+      emitSnapshot();
+      return cloneJobState(job)!;
+    }
+
     if (cancelRequested) {
       job.status = 'cancelled';
       delete job.pauseReason;
@@ -1075,7 +1166,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
     if (pauseForOfflineRequested || isOfflineNow() || !isProviderReady()) {
       job.status = 'paused_offline';
-      job.pauseReason = 'offline';
+      job.pauseReason = getCurrentPauseReason();
       job.updatedAt = Date.now();
       await enqueuePersistJob(job);
       await notifyNativeStop();
@@ -1127,9 +1218,10 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
     return null;
   }
   if (isOfflineNow() || !isProviderReady()) {
-    if (currentJob.status !== 'paused_offline') {
+    const reason = getCurrentPauseReason();
+    if (currentJob.status !== 'paused_offline' || currentJob.pauseReason !== reason) {
       currentJob.status = 'paused_offline';
-      currentJob.pauseReason = 'offline';
+      currentJob.pauseReason = reason;
       currentJob.updatedAt = Date.now();
       void enqueuePersistJob(currentJob);
       void notifyNativeStop();
@@ -1139,6 +1231,7 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   }
 
   cancelRequested = false;
+  taskRemovedRequested = false;
   pauseForOfflineRequested = false;
   currentJob.status = 'running';
   delete currentJob.pauseReason;
@@ -1195,11 +1288,15 @@ export async function startExternalImportJob(
   }
 
   cancelRequested = false;
+  taskRemovedRequested = false;
   pauseForOfflineRequested = false;
   activeRunPromise = null;
   lastNotificationSentAt = 0;
   lastNotifiedPlaylistIdx = -1;
   activeHooks = { ...activeHooks, ...hooks };
+  ensureNativeEventListenerAttached();
+  ensureNetworkListenerAttached();
+  ensureProviderListenerAttached();
 
   const now = Date.now();
   const jobId = `impjob_${now}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1225,12 +1322,13 @@ export async function startExternalImportJob(
       };
     });
 
+  const shouldStartPaused = isOfflineNow() || !isProviderReady();
   const job: ExternalImportJobState = {
     jobId,
     sourceId: String(input.sourceId || '').trim(),
     sourceName: String(input.sourceName || 'Serviço externo').trim(),
-    status: isOfflineNow() || !isProviderReady() ? 'paused_offline' : 'running',
-    ...(isOfflineNow() || !isProviderReady() ? { pauseReason: 'offline' as const } : {}),
+    status: shouldStartPaused ? 'paused_offline' : 'running',
+    ...(shouldStartPaused ? { pauseReason: getCurrentPauseReason() } : {}),
     playlists,
     activePlaylistIndex: 0,
     currentTrackTitle: '',
@@ -1261,12 +1359,17 @@ export async function startExternalImportJob(
 export async function hydrateExternalImportJob(
   hooks: ExternalImportJobHooks = {}
 ): Promise<ExternalImportJobState | null> {
+  const nextHooks = { ...hooks };
+  if (isMediaProviderBooting() && nextHooks.hasMediaProvider === false) {
+    delete nextHooks.hasMediaProvider;
+  }
   activeHooks = {
     ...activeHooks,
-    ...hooks,
+    ...nextHooks,
   };
   ensureNativeEventListenerAttached();
   ensureNetworkListenerAttached();
+  ensureProviderListenerAttached();
 
   if (!currentJob) {
     const raw = await getAppSetting(EXTERNAL_IMPORT_JOB_KEY).catch(() => null);
@@ -1283,6 +1386,17 @@ export async function hydrateExternalImportJob(
       if (currentJob.status === 'running') {
         pauseActiveRunForOffline();
       }
+      return cloneJobState(currentJob);
+    }
+
+    // Ao voltar para o app com rede/provedor prontos, acorda imediatamente qualquer backoff acumulado
+    if (
+      currentJob.status === 'running' &&
+      currentJob.retryState &&
+      !isMediaProviderBooting()
+    ) {
+      activeOutageStreak = 0;
+      wakeRetryWait();
       return cloneJobState(currentJob);
     }
 
@@ -1458,6 +1572,7 @@ export async function dismissExternalImportJob(): Promise<void> {
   wakeRetryWait();
   currentJob = null;
   cancelRequested = false;
+  taskRemovedRequested = false;
   pauseForOfflineRequested = false;
   await enqueuePersistJob(null);
   await notifyNativeStop();
@@ -1470,6 +1585,7 @@ export async function dismissExternalImportJob(): Promise<void> {
 export function resetExternalImportMemoryOnlyForTests(): void {
   jobEpoch += 1;
   cancelRequested = false;
+  taskRemovedRequested = false;
   pauseForOfflineRequested = false;
   activeAbortController?.abort();
   activeAbortController = null;
@@ -1486,6 +1602,8 @@ export function resetExternalImportMemoryOnlyForTests(): void {
   networkUnsub = null;
   providerUnsub?.();
   providerUnsub = null;
+  providerReadyEpoch = 0;
+  activeOutageStreak = 0;
   wakeRetryWait();
   resolvePlaylistLocks.clear();
   emitSnapshot();

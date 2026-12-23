@@ -9,6 +9,7 @@ import {
   searchTracks as defaultSearchTracks,
   TrackSummary,
 } from './api';
+import { cancelBackgroundTimer, scheduleBackgroundTimer } from './backgroundTimer';
 import { artistCandidateMatchesTarget, normalizeArtistKey } from './searchDiscovery';
 import {
   COLLAB_TAIL_REGEX,
@@ -378,15 +379,19 @@ function buildCacheKey(source: ExternalTrackCandidate): string {
 function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       signal?.removeEventListener?.('abort', onAbort);
       resolve();
-    }, ms);
-    (timer as { unref?: () => void }).unref?.();
+    };
+    const onAbort = () => {
+      cancelBackgroundTimer(handle);
+      finish();
+    };
+    // Usa timer nativo resiliente a segundo plano para evitar congelamento do JavaTimerManager do RN
+    const handle = scheduleBackgroundTimer(finish, ms);
     signal?.addEventListener?.('abort', onAbort, { once: true });
   });
 }

@@ -35,6 +35,7 @@ import androidx.core.app.ServiceCompat
 class SonaryPlaylistImportService : Service() {
 
   private var wakeLock: PowerManager.WakeLock? = null
+  private var deferClearRunningProperty = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,6 +48,9 @@ class SonaryPlaylistImportService : Service() {
         val total = intent.getIntExtra(EXTRA_TOTAL, 0).coerceAtLeast(0)
         val indeterminate = intent.getBooleanExtra(EXTRA_INDETERMINATE, total <= 0)
 
+        deferClearRunningProperty = false
+        runningGeneration += 1L
+        System.setProperty(RUNNING_PROPERTY, "true")
         acquireOrRenewWakeLock()
         val notification = buildProgressNotification(
           context = this,
@@ -64,6 +68,8 @@ class SonaryPlaylistImportService : Service() {
         val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: ""
         val showDone = intent.getBooleanExtra(EXTRA_SHOW_DONE, false)
 
+        deferClearRunningProperty = false
+        System.clearProperty(RUNNING_PROPERTY)
         stopForegroundSafe()
         cancelProgressNotification(this)
         if (showDone) {
@@ -74,6 +80,8 @@ class SonaryPlaylistImportService : Service() {
       }
 
       ACTION_STOP -> {
+        deferClearRunningProperty = false
+        System.clearProperty(RUNNING_PROPERTY)
         stopForegroundSafe()
         cancelProgressNotification(this)
         releaseWakeLock()
@@ -81,6 +89,8 @@ class SonaryPlaylistImportService : Service() {
       }
 
       else -> {
+        deferClearRunningProperty = false
+        System.clearProperty(RUNNING_PROPERTY)
         stopForegroundSafe()
         releaseWakeLock()
         stopSelf()
@@ -90,7 +100,36 @@ class SonaryPlaylistImportService : Service() {
     return START_NOT_STICKY
   }
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    // Ignora remoção da task transitória de notificação (expo-notifications)
+    if (rootIntent?.component?.className == FORWARDER_ACTIVITY_CLASS) {
+      super.onTaskRemoved(rootIntent)
+      return
+    }
+    deferClearRunningProperty = true
+    val gen = runningGeneration
+    SonaryPlaylistImportModule.emitTaskRemovedEvent()
+    stopForegroundSafe()
+    cancelProgressNotification(this)
+    releaseWakeLock()
+    stopSelf()
+    // Adia limpeza para que MusicService.onTaskRemoved veja RUNNING_PROPERTY="true" no mesmo turno
+    // e o JS finalize o flush SQLite antes de liberar a guarda.
+    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+      {
+        if (runningGeneration == gen) {
+          System.clearProperty(RUNNING_PROPERTY)
+        }
+      },
+      1500L,
+    )
+    super.onTaskRemoved(rootIntent)
+  }
+
   override fun onDestroy() {
+    if (!deferClearRunningProperty) {
+      System.clearProperty(RUNNING_PROPERTY)
+    }
     releaseWakeLock()
     cancelProgressNotification(this)
     super.onDestroy()
@@ -173,7 +212,13 @@ class SonaryPlaylistImportService : Service() {
     const val EXTRA_TOTAL = "total"
     const val EXTRA_INDETERMINATE = "indeterminate"
     const val EXTRA_SHOW_DONE = "showDoneNotification"
+    const val RUNNING_PROPERTY = "sonary.playlistimport.running"
 
+    @Volatile
+    private var runningGeneration: Long = 0L
+
+    private const val FORWARDER_ACTIVITY_CLASS =
+      "expo.modules.notifications.service.NotificationForwarderActivity"
     private const val WAKE_LOCK_TAG = "Sonary:PlaylistImportWakeLock"
     private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
 
@@ -288,6 +333,7 @@ class SonaryPlaylistImportCancelReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
     if (intent?.action != ACTION_CANCEL) return
 
+    System.clearProperty(SonaryPlaylistImportService.RUNNING_PROPERTY)
     try {
       context.stopService(Intent(context, SonaryPlaylistImportService::class.java))
     } catch (_: Throwable) {
@@ -306,7 +352,11 @@ class SonaryPlaylistImportCancelReceiver : BroadcastReceiver() {
   'SonaryPlaylistImportModule.kt': `package com.sonarypro.app.playlistimport
 
 import android.content.Intent
+import android.os.Build
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -315,6 +365,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.facebook.react.uimanager.UIManagerHelper
 import java.lang.ref.WeakReference
 
 class SonaryPlaylistImportModule(
@@ -361,6 +412,7 @@ class SonaryPlaylistImportModule(
     promise: Promise,
   ) {
     contextRef = WeakReference(reactContext)
+    System.clearProperty(SonaryPlaylistImportService.RUNNING_PROPERTY)
     try {
       reactContext.stopService(Intent(reactContext, SonaryPlaylistImportService::class.java))
     } catch (_: Throwable) {
@@ -376,6 +428,7 @@ class SonaryPlaylistImportModule(
   @ReactMethod
   fun stop(promise: Promise) {
     contextRef = WeakReference(reactContext)
+    System.clearProperty(SonaryPlaylistImportService.RUNNING_PROPERTY)
     try {
       reactContext.stopService(Intent(reactContext, SonaryPlaylistImportService::class.java))
     } catch (_: Throwable) {
@@ -383,6 +436,47 @@ class SonaryPlaylistImportModule(
     }
     SonaryPlaylistImportService.cancelProgressNotification(reactContext)
     promise.resolve(null)
+  }
+
+  private fun findWebView(view: View?): WebView? {
+    if (view == null) return null
+    if (view is WebView) return view
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        val found = findWebView(view.getChildAt(i))
+        if (found != null) return found
+      }
+    }
+    return null
+  }
+
+  /**
+   * Ajusta a prioridade do processo renderer da WebView (API 26+):
+   * - keepAlive = true: waivedWhenNotVisible = false, impede o Android 14/15 de congelar
+   *   o renderer oculto enquanto uma importação de playlist roda em segundo plano.
+   * - keepAlive = false: devolve waivedWhenNotVisible = true para economia normal de memória.
+   */
+  @ReactMethod
+  fun setWebViewRendererKeepAlive(reactTag: Int, keepAlive: Boolean, promise: Promise) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || reactTag <= 0) {
+      promise.resolve(false)
+      return
+    }
+    UiThreadUtil.runOnUiThread {
+      try {
+        val uiManager = UIManagerHelper.getUIManagerForReactTag(reactContext, reactTag)
+        val rootView = uiManager?.resolveView(reactTag)
+        val webView = findWebView(rootView)
+        if (webView == null) {
+          promise.resolve(false)
+          return@runOnUiThread
+        }
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, !keepAlive)
+        promise.resolve(true)
+      } catch (_: Throwable) {
+        promise.resolve(false)
+      }
+    }
   }
 
   /**
@@ -427,11 +521,19 @@ class SonaryPlaylistImportModule(
     private var contextRef: WeakReference<ReactApplicationContext>? = null
 
     fun emitCancelEvent() {
+      emitSimpleEvent("cancel")
+    }
+
+    fun emitTaskRemovedEvent() {
+      emitSimpleEvent("task_removed")
+    }
+
+    private fun emitSimpleEvent(type: String) {
       val ctx = contextRef?.get() ?: return
       if (!ctx.hasActiveReactInstance()) return
       try {
         val payload = Arguments.createMap().apply {
-          putString("type", "cancel")
+          putString("type", type)
         }
         ctx
           .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)

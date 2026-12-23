@@ -279,10 +279,22 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
               ? 'Importação cancelada'
               : 'Importação concluída';
 
+        const trackCountLabel = `${doneCount} de ${totalCount} ${
+          totalCount === 1 ? 'música' : 'músicas'
+        }`;
+        const runningStatusSuffix =
+          externalImportJob.retryState?.kind === 'waiting_provider'
+            ? 'Aguardando fonte...'
+            : externalImportJob.retryState?.kind === 'retrying'
+              ? 'Tentando novamente...'
+              : 'Em segundo plano';
+
         const bannerSubtitle = isRunning
-          ? `${doneCount} de ${totalCount} ${totalCount === 1 ? 'música' : 'músicas'} • Em segundo plano`
+          ? `${trackCountLabel} • ${runningStatusSuffix}`
           : isPaused
-            ? 'Retoma automaticamente ao reconectar'
+            ? externalImportJob.pauseReason === 'provider_unresponsive'
+              ? 'Fonte sem resposta • Toque para ver'
+              : 'Retoma automaticamente ao reconectar'
             : pendingLabel
               ? `${pendingLabel} • Toque para ver`
               : `${externalImportJob.playlistsImported} ${

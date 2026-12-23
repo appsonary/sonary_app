@@ -5,9 +5,12 @@ const test = require('node:test');
 const assert = require('node:assert');
 const React = require('react');
 const renderer = require('react-test-renderer');
+const { AppState, NativeEventEmitter, NativeModules } = require('react-native');
 const { initDatabase, getAppSetting, getPlaylists, getPlaylistById } = require('../services/database');
+const database = require('../services/database');
 const {
   EXTERNAL_IMPORT_JOB_KEY,
+  PLAYLIST_IMPORT_EVENT_NAME,
   cancelExternalImportJob,
   dismissExternalImportJob,
   getExternalImportJobSnapshot,
@@ -19,12 +22,30 @@ const {
 const {
   getMediaProvider,
   hasRegisteredMediaProvider,
+  isMediaProviderBooting,
   registerMediaProvider,
+  resetMediaProvider,
   setMediaProviderBooting,
 } = require('../services/mediaProvider');
+const {
+  getExtensionManagerSnapshot,
+  inspectExtensionFromUrl,
+  installReviewedExtension,
+  resetExtensionManagerForTest,
+} = require('../services/mediaExtensionManager');
+const { resetBackgroundTimerForTest } = require('../services/backgroundTimer');
+const {
+  MediaProviderWebViewHost,
+  READY_TIMEOUT_MS,
+} = require('../components/MediaProviderWebViewHost');
 const { ExternalImportModal } = require('../components/ExternalImportModal');
+const { LibrarySection } = require('../components/LibrarySection');
 const { matchExternalTracks } = require('../services/trackMatcher');
 const { actAsync, getAllText, resetAllMocks } = require('./helpers/testUtils');
+const {
+  getTestExtensionFixture,
+  TEST_EXTENSION_MANIFEST_URL,
+} = require('./helpers/extensionFixture');
 
 function makeTrack(id, title, artist = 'Banda', duration = 200) {
   return {
@@ -102,6 +123,10 @@ test.beforeEach(async () => {
 });
 
 test.afterEach(async () => {
+  AppState.currentState = 'active';
+  delete NativeModules.SonaryStreamProxy;
+  delete NativeModules.SonaryPlaylistImportService;
+  resetBackgroundTimerForTest();
   setMediaProviderBooting(false);
   await dismissExternalImportJob().catch(() => {});
 });
@@ -559,4 +584,881 @@ test('trackMatcher reduz concorrência sob HTTP 429 e conclui lote sem perder fa
     1,
     `Após 2x HTTP 429 concorrência deve cair de 3 para 1 (observado: ${maxInFlightWhileThrottled})`
   );
+});
+
+test('Cenário Climax 26/33: app vai para background com setTimeout JS congelado e conclui 33/33 via timers nativos', async () => {
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  let jsFrozen = false;
+  let nativeTimersFired = 0;
+
+  NativeModules.SonaryStreamProxy = {
+    scheduleTimer: (id, _delayMs) => {
+      setImmediate(() => {
+        nativeTimersFired += 1;
+        NativeEventEmitter.__emit('SonaryBackgroundTimerFired', { timerId: id });
+      });
+    },
+    cancelTimer: () => {},
+    cancelAllTimers: () => {},
+    addListener: () => {},
+    removeListeners: () => {},
+  };
+  resetBackgroundTimerForTest();
+
+  const tracks = Array.from({ length: 33 }, (_, i) => ({
+    title: `Climax Track ${i + 1}`,
+    artist: 'Banda',
+    durationSec: 200,
+  }));
+
+  let processed = 0;
+  const searchTracks = async (query) => {
+    processed += 1;
+    if (processed === 26 && !jsFrozen) {
+      jsFrozen = true;
+      AppState.__emitState('background');
+      // Congela JavaTimerManager JS daqui em diante
+      global.setTimeout = () => ({ unref() {} });
+      global.clearTimeout = () => {};
+    }
+    const title = query.replace(/^Banda\s+/, '');
+    return [makeTrack(`id_${title.replace(/\s+/g, '_')}`, title)];
+  };
+
+  try {
+    const job = await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [{ externalId: 'pl_climax', name: 'Climax', likedSongsMode: 'favorites', tracks }],
+      },
+      {
+        isOffline: false,
+        hasMediaProvider: true,
+        matchOptionsOverride: { concurrency: 3, requestDelayMs: 50, retryBackoffMs: 350, searchTracks },
+        retryPolicyOverride: NO_WAIT_POLICY,
+      }
+    );
+
+    const done = await job.completion;
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.tracksImported, 33);
+    assert.strictEqual(done.playlists[0].resolvedIndices.length, 33);
+    assert.ok(nativeTimersFired >= 7, `Timers nativos devem impulsionar as faixas 26..33 (disparados: ${nativeTimersFired})`);
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    AppState.__emitState('active');
+  }
+});
+
+test('waitBeforeRetry acorda em 0ms quando onReady dispara durante persistência SQLite (época de registro)', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const origSetAppSetting = database.setAppSetting;
+  let injectedReadyDuringPersist = false;
+  let failBatch = true;
+
+  database.setAppSetting = async (key, value) => {
+    const res = await origSetAppSetting(key, value);
+    // Simula onReady da nova WebView disparando durante o enqueuePersistJob logo após outageDetected
+    if (key === EXTERNAL_IMPORT_JOB_KEY && failBatch && !injectedReadyDuringPersist) {
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed.status === 'running' && parsed.playlists?.[0]?.status === 'matching') {
+          injectedReadyDuringPersist = true;
+          failBatch = false;
+          registerMediaProvider({ ...(prevProvider || {}), id: 'fast-reloaded-provider' });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return res;
+  };
+
+  const { search } = makeSearch(() => failBatch);
+  try {
+    const startedAt = Date.now();
+    const job = await startJob(tracksOf('Faixa 1', 'Faixa 2', 'Faixa 3', 'Faixa 4'), {
+      searchTracks: search,
+      retryPolicyOverride: {
+        maxSearchAttempts: 1,
+        outageErrorThreshold: 2,
+        outageBackoffMs: [60_000],
+      },
+    });
+    const done = await job.completion;
+    const elapsed = Date.now() - startedAt;
+
+    assert.strictEqual(injectedReadyDuringPersist, true);
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.tracksImported, 4);
+    assert.ok(elapsed < 1000, `Não deve dormir os 60s quando onReady ocorreu durante persistência (${elapsed}ms)`);
+  } finally {
+    database.setAppSetting = origSetAppSetting;
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
+test('hydrateExternalImportJob acorda backoff imediatamente ao voltar ao app e não derruba job quando isMediaProviderBooting() === true', async () => {
+  let failOnce = true;
+  const { search } = makeSearch(() => failOnce);
+
+  const job = await startJob(tracksOf('Faixa A', 'Faixa B'), {
+    searchTracks: search,
+    retryPolicyOverride: {
+      maxSearchAttempts: 3,
+      outageErrorThreshold: 10,
+      retryRoundDelaysMs: [60_000],
+    },
+  });
+
+  await waitUntil(() => getExternalImportJobSnapshot()?.retryState?.kind === 'retrying');
+
+  // 1. Chamada de hydrate com hasMediaProvider: false ENQUANTO booting=true não pode pausar o job como offline
+  setMediaProviderBooting(true);
+  await hydrateExternalImportJob({ isOffline: false, hasMediaProvider: false });
+  assert.strictEqual(
+    getExternalImportJobSnapshot()?.status,
+    'running',
+    'Boot transitório da sandbox não pode derrubar job para paused_offline'
+  );
+
+  // 2. Quando a sandbox termina de carregar e o app volta a active, hydrate acorda a espera de 60s na hora
+  failOnce = false;
+  setMediaProviderBooting(false);
+  const wakeStart = Date.now();
+  await hydrateExternalImportJob({ isOffline: false, hasMediaProvider: true });
+  const done = await job.completion;
+  assert.strictEqual(done.status, 'completed');
+  assert.strictEqual(done.tracksImported, 2);
+  assert.ok(Date.now() - wakeStart < 1000, 'hydrateExternalImportJob deve acordar waitBeforeRetry na hora');
+});
+
+test('MediaProviderWebViewHost: suspende recargas em background sem matar a extensão, elimina provider zumbi e alterna keepAlive nativo', async () => {
+  const { manifest, bundle } = getTestExtensionFixture();
+  const origFetch = global.fetch;
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).endsWith('.json') ? JSON.stringify(manifest) : bundle),
+  });
+
+  const keepAliveCalls = [];
+  NativeModules.SonaryPlaylistImportService = {
+    startOrUpdate: async () => {},
+    finish: async () => {},
+    stop: async () => {},
+    setWebViewRendererKeepAlive: async (tag, keepAlive) => {
+      keepAliveCalls.push({ tag, keepAlive });
+      return true;
+    },
+  };
+
+  let sentToHost = [];
+  global.__sonaryWebViewMock = {
+    onInjectJavaScript: (code) => {
+      const match = String(code).match(/window\.__SONARY_ON_HOST_MESSAGE__\((\{[\s\S]*\})\);/);
+      if (match) sentToHost.push(JSON.parse(match[1]));
+    },
+  };
+
+  let tree;
+  try {
+    resetExtensionManagerForTest();
+    const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
+    await installReviewedExtension(review);
+
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(MediaProviderWebViewHost, { disableBootDefer: true }),
+        { createNodeMock: () => ({ _tag: 77 }) }
+      );
+    });
+
+    // Boot inicial -> ready
+    let wv = tree.root.findByType('WebView');
+    await actAsync(async () => {
+      wv.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+
+    // Job em execução ativa keepAlive = true no renderer nativo
+    let releaseTrack;
+    const job = await startJob(tracksOf('KeepAlive Track'), {
+      searchTracks: () =>
+        new Promise((resolve) => {
+          releaseTrack = () => resolve([makeTrack('trk_ka', 'KeepAlive Track')]);
+        }),
+    });
+    await actAsync(async () => {
+      await waitUntil(() => keepAliveCalls.some((c) => c.tag === 77 && c.keepAlive === true));
+    });
+
+    // 1. Sem provider zumbi: durante recovery, chamada no provider antigo aguarda nova bridge e conclui com sucesso
+    const oldProvider = getMediaProvider();
+    await actAsync(async () => {
+      wv.props.onRenderProcessGone({ nativeEvent: { didCrash: false } });
+    });
+    assert.strictEqual(isMediaProviderBooting(), true);
+
+    sentToHost = [];
+    const forwardedCall = oldProvider.searchTracks('Climax');
+    const wvReloaded = tree.root.findByType('WebView');
+    assert.notStrictEqual(wvReloaded, wv);
+    await actAsync(async () => {
+      wvReloaded.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    const rpcCallMsg = sentToHost.find((m) => m.type === 'rpc_call' && m.method === 'searchTracks');
+    assert.ok(rpcCallMsg, 'Chamada feita durante recovery deve ser roteada à nova bridge sem erro de runtime encerrado');
+    await actAsync(async () => {
+      wvReloaded.props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'rpc_result',
+            id: rpcCallMsg.id,
+            result: [makeTrack('trk_forwarded', 'Climax')],
+          }),
+        },
+      });
+    });
+    const forwardedTracks = await forwardedCall;
+    assert.strictEqual(forwardedTracks[0].id, 'trk_forwarded');
+
+    // 2. Em background, falhas repetidas suspendem recargas após 1 tentativa sem derrubar extensão para status='error'
+    await actAsync(async () => {
+      AppState.__emitState('background');
+    });
+    const wvBeforeBg = tree.root.findByType('WebView');
+    // 1ª queda em background: permite 1 recarga
+    await actAsync(async () => {
+      wvBeforeBg.props.onRenderProcessGone({ nativeEvent: { didCrash: false } });
+    });
+    const wvBg1 = tree.root.findByType('WebView');
+    assert.notStrictEqual(wvBg1, wvBeforeBg);
+
+    // 2ª, 3ª, 4ª, 5ª, 6ª quedas em background: suspende em vez de estourar 5 falhas e matar a extensão
+    for (let i = 0; i < 6; i += 1) {
+      await actAsync(async () => {
+        tree.root.findByType('WebView').props.onRenderProcessGone({ nativeEvent: { didCrash: false } });
+      });
+    }
+    assert.strictEqual(tree.root.findByType('WebView'), wvBg1, 'Não deve continuar recarregando em loop em background');
+    assert.notStrictEqual(
+      getExtensionManagerSnapshot().status,
+      'error',
+      'Extensão não pode morrer em status=error enquanto congelada em background'
+    );
+    assert.strictEqual(isMediaProviderBooting(), true);
+
+    // 3. Ao voltar para 'active', recarrega imediatamente e volta ao normal
+    await actAsync(async () => {
+      AppState.__emitState('active');
+    });
+    const wvAfterResume = tree.root.findByType('WebView');
+    assert.notStrictEqual(wvAfterResume, wvBg1, 'Retorno a active deve recarregar a sandbox imediatamente');
+    await actAsync(async () => {
+      wvAfterResume.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    assert.strictEqual(isMediaProviderBooting(), false);
+    assert.strictEqual(getExtensionManagerSnapshot().status, 'active');
+
+    // Concluir o job devolve keepAlive = false
+    releaseTrack();
+    await job.completion;
+    await actAsync(async () => {
+      await waitUntil(() => keepAliveCalls[keepAliveCalls.length - 1]?.keepAlive === false);
+    });
+  } finally {
+    global.__sonaryWebViewMock = undefined;
+    global.fetch = origFetch;
+    AppState.__emitState('active');
+    if (tree) await actAsync(async () => tree.unmount());
+  }
+});
+
+test('MediaProviderWebViewHost: ping no retorno do background segura booting=true e redireciona buscas sem erro quando ping falha', async () => {
+  const { manifest, bundle } = getTestExtensionFixture();
+  const origFetch = global.fetch;
+  const origDateNow = Date.now;
+  let fakeNow = origDateNow();
+  Date.now = () => fakeNow;
+
+  const scheduled = [];
+  NativeModules.SonaryStreamProxy = {
+    scheduleTimer: (id, delayMs) => scheduled.push({ id, delayMs }),
+    cancelTimer: () => {},
+    cancelAllTimers: () => {},
+    addListener: () => {},
+    removeListeners: () => {},
+  };
+  resetBackgroundTimerForTest();
+
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).endsWith('.json') ? JSON.stringify(manifest) : bundle),
+  });
+
+  let sentToHost = [];
+  global.__sonaryWebViewMock = {
+    onInjectJavaScript: (code) => {
+      const match = String(code).match(/window\.__SONARY_ON_HOST_MESSAGE__\((\{[\s\S]*\})\);/);
+      if (match) sentToHost.push(JSON.parse(match[1]));
+    },
+  };
+
+  let tree;
+  try {
+    resetExtensionManagerForTest();
+    const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
+    await installReviewedExtension(review);
+
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(MediaProviderWebViewHost, { disableBootDefer: true })
+      );
+    });
+
+    const wv1 = tree.root.findByType('WebView');
+    await actAsync(async () => {
+      wv1.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+
+    // 1. Atividade recente (< 5s): retorno a active NÃO dispara ping nem ativa booting
+    await actAsync(async () => {
+      AppState.__emitState('background');
+      fakeNow += 1000;
+      AppState.__emitState('active');
+    });
+    assert.strictEqual(sentToHost.filter((m) => m.type === 'ping').length, 0);
+    assert.strictEqual(isMediaProviderBooting(), false);
+
+    // 2. Sem atividade recente (> 5s): retorno a active dispara ping(1200) segurando booting=true
+    const providerBeforePing = getMediaProvider();
+    await actAsync(async () => {
+      AppState.__emitState('background');
+      fakeNow += 10_000;
+      AppState.__emitState('active');
+    });
+    const pingTimer = scheduled.find((t) => t.delayMs === 1200);
+    assert.ok(pingTimer, 'Deve agendar ping de 1200ms ao retornar sem atividade recente');
+    assert.strictEqual(isMediaProviderBooting(), true, 'Deve segurar booting=true durante o ping de retorno');
+
+    // Chamada disparada durante o ping fica retida na comporta (não bate na bridge congelada)
+    sentToHost = [];
+    const resumedSearch = providerBeforePing.searchTracks('Resumed Song');
+    await Promise.resolve();
+    assert.strictEqual(
+      sentToHost.filter((m) => m.type === 'rpc_call').length,
+      0,
+      'Busca durante o ping de retorno não deve ser enviada para a bridge possivelmente congelada'
+    );
+
+    // Ping estoura (bridge antiga congelada) -> recarrega WebView e redireciona a busca retida para a nova bridge
+    await actAsync(async () => {
+      NativeEventEmitter.__emit('SonaryBackgroundTimerFired', { timerId: pingTimer.id });
+    });
+    const wv2 = tree.root.findByType('WebView');
+    assert.notStrictEqual(wv2, wv1);
+    await actAsync(async () => {
+      wv2.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    const forwardedRpc = sentToHost.find((m) => m.type === 'rpc_call' && m.method === 'searchTracks');
+    assert.ok(forwardedRpc, 'Busca retida durante o ping deve executar na nova bridge assim que ficar pronta');
+    await actAsync(async () => {
+      wv2.props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'rpc_result',
+            id: forwardedRpc.id,
+            result: [makeTrack('trk_resumed', 'Resumed Song')],
+          }),
+        },
+      });
+    });
+    const tracks = await resumedSearch;
+    assert.strictEqual(tracks[0].id, 'trk_resumed');
+  } finally {
+    Date.now = origDateNow;
+    global.__sonaryWebViewMock = undefined;
+    global.fetch = origFetch;
+    AppState.__emitState('active');
+    if (tree) await actAsync(async () => tree.unmount());
+  }
+});
+
+test('LibrarySection exibe subtítulo fiel para waiting_provider, retrying e pauseReason provider_unresponsive', async () => {
+  const baseJob = {
+    jobId: 'impjob_banner',
+    sourceId: 'example-music',
+    sourceName: 'Example Music',
+    status: 'running',
+    playlists: [
+      {
+        externalId: 'pl_climax',
+        name: 'Climax',
+        description: null,
+        coverUrl: null,
+        isLikedSongs: false,
+        likedSongsMode: 'favorites',
+        targetPlaylistId: null,
+        targetPlaylistName: 'Climax',
+        tracks: tracksOf('A', 'B', 'C'),
+        resolvedIndices: [0, 1],
+        matchedTrackIds: [],
+        matchedCount: 2,
+        status: 'matching',
+      },
+    ],
+    activePlaylistIndex: 0,
+    currentTrackTitle: '',
+    playlistsImported: 1,
+    tracksImported: 2,
+    lowConfidenceItems: [],
+    notFoundItems: [],
+    warnings: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  const renderBanner = (job) =>
+    React.createElement(LibrarySection, {
+      playlists: [],
+      isLoading: false,
+      isQuickCreateVisible: false,
+      quickCreateName: '',
+      onChangeQuickCreateName: () => {},
+      onToggleQuickCreate: () => {},
+      onSubmitQuickCreate: () => {},
+      onSelectPlaylist: () => {},
+      externalImportJob: job,
+    });
+
+  let tree;
+  try {
+    await actAsync(async () => {
+      tree = renderer.create(
+        renderBanner({
+          ...baseJob,
+          retryState: { kind: 'waiting_provider', pendingCount: 1, until: Date.now() + 5000 },
+        })
+      );
+    });
+    assert.ok(
+      getAllText(tree.root.findByProps({ testID: 'library-external-import-banner' })).includes(
+        '2 de 3 músicas • Aguardando fonte...'
+      )
+    );
+
+    await actAsync(async () => {
+      tree.update(
+        renderBanner({
+          ...baseJob,
+          retryState: { kind: 'retrying', pendingCount: 1, until: Date.now() + 2000 },
+        })
+      );
+    });
+    assert.ok(
+      getAllText(tree.root.findByProps({ testID: 'library-external-import-banner' })).includes(
+        '2 de 3 músicas • Tentando novamente...'
+      )
+    );
+
+    await actAsync(async () => {
+      tree.update(
+        renderBanner({
+          ...baseJob,
+          status: 'paused_offline',
+          pauseReason: 'provider_unresponsive',
+          retryState: null,
+        })
+      );
+    });
+    assert.ok(
+      getAllText(tree.root.findByProps({ testID: 'library-external-import-banner' })).includes(
+        'Fonte sem resposta • Toque para ver'
+      )
+    );
+  } finally {
+    if (tree) await actAsync(async () => tree.unmount());
+  }
+});
+
+test('Auditoria #1: WebView remontada presa sem ready destrava no retorno a active (resume_stuck_booting) e via watchdog READY_TIMEOUT_MS', async () => {
+  const { manifest, bundle } = getTestExtensionFixture();
+  const origFetch = global.fetch;
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).endsWith('.json') ? JSON.stringify(manifest) : bundle),
+  });
+
+  const scheduled = [];
+  const cancelled = [];
+  NativeModules.SonaryStreamProxy = {
+    scheduleTimer: (id, delayMs) => scheduled.push({ id, delayMs }),
+    cancelTimer: (id) => cancelled.push(id),
+    cancelAllTimers: () => {},
+    addListener: () => {},
+    removeListeners: () => {},
+  };
+  resetBackgroundTimerForTest();
+
+  let sentToHost = [];
+  global.__sonaryWebViewMock = {
+    onInjectJavaScript: (code) => {
+      const match = String(code).match(/window\.__SONARY_ON_HOST_MESSAGE__\((\{[\s\S]*\})\);/);
+      if (match) sentToHost.push(JSON.parse(match[1]));
+    },
+  };
+
+  let tree;
+  try {
+    resetExtensionManagerForTest();
+    const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
+    await installReviewedExtension(review);
+
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(MediaProviderWebViewHost, { disableBootDefer: true })
+      );
+    });
+
+    // Boot inicial emite ready (cancela o 1º watchdog de boot)
+    const wv0 = tree.root.findByType('WebView');
+    const initialWatchdog = scheduled.find((t) => t.delayMs === READY_TIMEOUT_MS);
+    assert.ok(initialWatchdog, 'Deve agendar watchdog READY_TIMEOUT_MS via timer nativo');
+    await actAsync(async () => {
+      wv0.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    assert.ok(cancelled.includes(initialWatchdog.id), 'onReady deve cancelar o watchdog de boot');
+
+    // (a) 1ª queda em background abre recoveryGate e remonta WebView que NÃO emite ready
+    const providerBeforeBg = getMediaProvider();
+    await actAsync(async () => {
+      AppState.__emitState('background');
+    });
+    await actAsync(async () => {
+      wv0.props.onRenderProcessGone({ nativeEvent: { didCrash: false } });
+    });
+    const wvStuckBg = tree.root.findByType('WebView');
+    assert.notStrictEqual(wvStuckBg, wv0);
+    assert.strictEqual(isMediaProviderBooting(), true);
+
+    // Chamada pendente aguardando recoveryGate durante a WebView presa
+    const pendingCall = providerBeforeBg.searchTracks('Desbloqueada No Retorno');
+
+    // Usuário volta para 'active' enquanto a WebView ainda está presa sem ready -> força recarga!
+    sentToHost = [];
+    await actAsync(async () => {
+      AppState.__emitState('active');
+    });
+    const wvRecoveredOnResume = tree.root.findByType('WebView');
+    assert.notStrictEqual(
+      wvRecoveredOnResume,
+      wvStuckBg,
+      'AppState -> active com bridge !isReady() deve acionar resume_stuck_booting'
+    );
+
+    await actAsync(async () => {
+      wvRecoveredOnResume.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    const rpcMsg = sentToHost.find((m) => m.type === 'rpc_call' && m.method === 'searchTracks');
+    assert.ok(rpcMsg, 'Chamada aguardando recoveryGate deve executar sem deadlock na WebView recarregada');
+    await actAsync(async () => {
+      wvRecoveredOnResume.props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'rpc_result',
+            id: rpcMsg.id,
+            result: [makeTrack('trk_unblocked', 'Desbloqueada No Retorno')],
+          }),
+        },
+      });
+    });
+    assert.strictEqual((await pendingCall)[0].id, 'trk_unblocked');
+
+    // (b) Watchdog READY_TIMEOUT_MS estoura quando uma nova WebView trava antes de ready
+    const providerBeforeTimeout = getMediaProvider();
+    scheduled.length = 0;
+    await actAsync(async () => {
+      wvRecoveredOnResume.props.onRenderProcessGone({ nativeEvent: { didCrash: false } });
+    });
+    const wvStuckFg = tree.root.findByType('WebView');
+    const watchdogTimer = scheduled.find((t) => t.delayMs === READY_TIMEOUT_MS);
+    assert.ok(watchdogTimer, 'WebView remontada deve agendar watchdog READY_TIMEOUT_MS');
+
+    const callWaitingWatchdog = providerBeforeTimeout.searchTracks('Desbloqueada Por Watchdog');
+    sentToHost = [];
+    await actAsync(async () => {
+      NativeEventEmitter.__emit('SonaryBackgroundTimerFired', { timerId: watchdogTimer.id });
+    });
+    const wvAfterWatchdog = tree.root.findByType('WebView');
+    assert.notStrictEqual(
+      wvAfterWatchdog,
+      wvStuckFg,
+      'Estouro de READY_TIMEOUT_MS deve disparar nova recarga automaticamente'
+    );
+    await actAsync(async () => {
+      wvAfterWatchdog.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    const rpcMsg2 = sentToHost.find((m) => m.type === 'rpc_call' && m.method === 'searchTracks');
+    assert.ok(rpcMsg2);
+    await actAsync(async () => {
+      wvAfterWatchdog.props.onMessage({
+        nativeEvent: {
+          data: JSON.stringify({
+            type: 'rpc_result',
+            id: rpcMsg2.id,
+            result: [makeTrack('trk_watchdog_ok', 'Desbloqueada Por Watchdog')],
+          }),
+        },
+      });
+    });
+    assert.strictEqual((await callWaitingWatchdog)[0].id, 'trk_watchdog_ok');
+  } finally {
+    global.__sonaryWebViewMock = undefined;
+    global.fetch = origFetch;
+    AppState.__emitState('active');
+    if (tree) await actAsync(async () => tree.unmount());
+  }
+});
+
+test('Auditoria #2: evento task_removed preserva status running e resolvedIndices no SQLite sem cancelar, e unmount do Host limpa seu provider', async () => {
+  let stopCalls = 0;
+  NativeModules.SonaryPlaylistImportService = {
+    startOrUpdate: async () => {},
+    finish: async () => {},
+    stop: async () => {
+      stopCalls += 1;
+    },
+    addListener: () => {},
+    removeListeners: () => {},
+  };
+
+  let releaseTrack2;
+  let track2Started;
+  const track2StartedPromise = new Promise((r) => {
+    track2Started = r;
+  });
+
+  const searchTracks = async (query) => {
+    if (query.includes('Faixa 1')) {
+      return [makeTrack('trk_1', 'Faixa 1')];
+    }
+    if (query.includes('Faixa 2')) {
+      track2Started();
+      return new Promise((resolve) => {
+        releaseTrack2 = () => resolve([makeTrack('trk_2', 'Faixa 2')]);
+      });
+    }
+    return [makeTrack('trk_3', 'Faixa 3')];
+  };
+
+  const job = await startJob(tracksOf('Faixa 1', 'Faixa 2', 'Faixa 3'), {
+    searchTracks,
+  });
+  await track2StartedPromise;
+
+  // Usuário desliza o app nos Recentes -> serviço nativo emite task_removed
+  NativeEventEmitter.__emit(PLAYLIST_IMPORT_EVENT_NAME, { type: 'task_removed' });
+  const stoppedState = await job.completion;
+
+  assert.strictEqual(stoppedState.status, 'running', 'task_removed não pode marcar job como cancelled');
+  assert.strictEqual(stoppedState.pauseReason, undefined);
+  assert.deepStrictEqual(stoppedState.playlists[0].resolvedIndices, [0]);
+  assert.ok(stopCalls >= 1, 'Deve chamar notifyNativeStop ao sair por task_removed');
+
+  const persisted = JSON.parse(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY));
+  assert.strictEqual(persisted.status, 'running', 'SQLite deve preservar status running para retomada');
+  assert.deepStrictEqual(persisted.playlists[0].resolvedIndices, [0]);
+
+  // Próxima abertura do app (memória limpa + hydrateExternalImportJob) retoma da Faixa 2 até concluir
+  resetExternalImportMemoryOnlyForTests();
+  const { search: resumeSearch, calls: resumeCalls } = makeSearch(() => false);
+  await hydrateExternalImportJob({
+    isOffline: false,
+    hasMediaProvider: true,
+    matchOptionsOverride: { ...FAST_MATCH, searchTracks: resumeSearch },
+    retryPolicyOverride: NO_WAIT_POLICY,
+  });
+  const resumedDone = await waitForExternalImportJobIdle();
+  assert.strictEqual(resumedDone.status, 'completed');
+  assert.strictEqual(resumedDone.tracksImported, 3);
+  assert.strictEqual(
+    resumeCalls.some((q) => q.includes('Faixa 1')),
+    false,
+    'Não deve reprocessar faixa já salva antes do task_removed'
+  );
+  releaseTrack2?.();
+
+  // Unmount do MediaProviderWebViewHost limpa apenas o provider registrado por esta instância
+  const { manifest, bundle } = getTestExtensionFixture();
+  const origFetch = global.fetch;
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () => (String(url).endsWith('.json') ? JSON.stringify(manifest) : bundle),
+  });
+  let tree;
+  try {
+    resetExtensionManagerForTest();
+    const review = await inspectExtensionFromUrl(TEST_EXTENSION_MANIFEST_URL);
+    await installReviewedExtension(review);
+
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(MediaProviderWebViewHost, { disableBootDefer: true })
+      );
+    });
+    const wv = tree.root.findByType('WebView');
+    await actAsync(async () => {
+      wv.props.onMessage({
+        nativeEvent: { data: JSON.stringify({ type: 'ready', providerId: manifest.id }) },
+      });
+    });
+    assert.strictEqual(hasRegisteredMediaProvider(), true);
+
+    await actAsync(async () => {
+      tree.unmount();
+    });
+    tree = null;
+    assert.strictEqual(
+      hasRegisteredMediaProvider(),
+      false,
+      'Unmount do Host deve resetar o provider descartado para evitar provider órfão'
+    );
+    assert.strictEqual(isMediaProviderBooting(), false);
+  } finally {
+    global.fetch = origFetch;
+    if (tree) await actAsync(async () => tree.unmount());
+  }
+});
+
+test('Auditoria #3: últimas 2 músicas (31/33) durante booting da sandbox não gastam tentativas e recuperação zera activeOutageStreak', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const allTracks = Array.from({ length: 33 }, (_, i) => ({
+    title: `Faixa ${i + 1}`,
+    artist: 'Banda',
+    durationSec: 200,
+  }));
+
+  let bootedOutageCount = 0;
+  let remainingFailuresWhileBooting = 0;
+  const searchTracks = async (query) => {
+    // Nas últimas 2 músicas (32 e 33), simula 2 ciclos de booting da sandbox seguidos de recuperação
+    if ((query.includes('Faixa 32') || query.includes('Faixa 33')) && bootedOutageCount < 2) {
+      bootedOutageCount += 1;
+      remainingFailuresWhileBooting = 2;
+      setMediaProviderBooting(true);
+      setTimeout(() => {
+        registerMediaProvider({ ...(prevProvider || {}), id: `recovered_${bootedOutageCount}` });
+      }, 15);
+      throw new Error('Sandbox pausada em segundo plano.');
+    }
+    if (remainingFailuresWhileBooting > 0 && isMediaProviderBooting()) {
+      remainingFailuresWhileBooting -= 1;
+      throw new Error('Sandbox pausada em segundo plano.');
+    }
+    const title = query.replace(/^Banda\s+/, '');
+    return [makeTrack(`id_${title.replace(/\s+/g, '_')}`, title)];
+  };
+
+  try {
+    // maxSearchAttempts: 1 garante que qualquer tentativa descontada mandaria a faixa para notFoundItems!
+    // maxOutageStreak: 1 prova que activeOutageStreak foi zerado na 1ª recuperação para suportar a 2ª sem pausar!
+    const job = await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [{ externalId: 'pl_tail', name: 'Climax Final', likedSongsMode: 'favorites', tracks: allTracks }],
+      },
+      {
+        isOffline: false,
+        hasMediaProvider: true,
+        matchOptionsOverride: { concurrency: 1, requestDelayMs: 0, retryBackoffMs: 0, searchTracks },
+        retryPolicyOverride: {
+          maxSearchAttempts: 1,
+          outageErrorThreshold: 4,
+          outageBackoffMs: [60_000],
+          maxOutageStreak: 1,
+          retryRoundDelaysMs: [0],
+        },
+      }
+    );
+
+    const done = await job.completion;
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.tracksImported, 33);
+    assert.strictEqual(done.notFoundItems.length, 0, 'Nenhuma das 2 últimas músicas pode perder tentativas durante booting');
+    assert.strictEqual(done.playlists[0].retryAttempts, undefined);
+    assert.strictEqual(bootedOutageCount, 2, 'Deve sobreviver a 2 quedas separadas por recuperação graças ao reset de activeOutageStreak');
+  } finally {
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
+});
+
+test('Auditoria #5: queda de !isProviderReady() com isOffline=false grava pauseReason provider_unresponsive e retoma ao registrar provider', async () => {
+  const prevProvider = hasRegisteredMediaProvider() ? getMediaProvider() : null;
+  const { search } = makeSearch(() => false);
+
+  try {
+    // 1. Início com rede online mas sem provedor -> pausa com provider_unresponsive (não 'offline')
+    resetMediaProvider();
+    const job = await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [
+          {
+            externalId: 'pl_no_prov',
+            name: 'Sem Extensão',
+            likedSongsMode: 'favorites',
+            tracks: tracksOf('Música 1', 'Música 2'),
+          },
+        ],
+      },
+      {
+        isOffline: false,
+        hasMediaProvider: false,
+        matchOptionsOverride: { ...FAST_MATCH, searchTracks: search },
+        retryPolicyOverride: NO_WAIT_POLICY,
+      }
+    );
+
+    const initial = await job.completion;
+    assert.strictEqual(initial.status, 'paused_offline');
+    assert.strictEqual(
+      initial.pauseReason,
+      'provider_unresponsive',
+      'Sem provedor com Wi-Fi ativo deve pausar como provider_unresponsive, não offline'
+    );
+
+    // 2. Ao registrar o provedor, ensureProviderListenerAttached retoma automaticamente até concluir
+    registerMediaProvider({ ...(prevProvider || {}), id: 'restored-ext-provider' });
+    await waitUntil(() => getExternalImportJobSnapshot()?.status === 'completed');
+    const done = await waitForExternalImportJobIdle();
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.tracksImported, 2);
+    assert.strictEqual(done.pauseReason, undefined);
+  } finally {
+    if (prevProvider) registerMediaProvider(prevProvider);
+  }
 });

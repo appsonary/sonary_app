@@ -138,6 +138,7 @@ import {
   NoMediaProviderInstalledError,
   hasRegisteredMediaProvider,
   isMediaProviderAvailable,
+  isMediaProviderBooting,
   subscribeMediaProviderState,
   getRelatedTracks,
   getTrackRadio,
@@ -2939,7 +2940,7 @@ export default function App() {
 
       void hydrateExternalImportJob({
         isOffline: isCurrentlyOffline(),
-        hasMediaProvider: isMediaProviderAvailable(),
+        hasMediaProvider: isMediaProviderAvailable() || isMediaProviderBooting(),
         onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
       }).catch(() => {});
 
@@ -3086,7 +3087,7 @@ export default function App() {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
         void hydrateExternalImportJob({
           isOffline: isCurrentlyOffline(),
-          hasMediaProvider: isMediaProviderAvailable(),
+          hasMediaProvider: isMediaProviderAvailable() || isMediaProviderBooting(),
           onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
         }).catch(() => {});
         if (cameFromBackground && !isCurrentlyOffline()) {
@@ -3130,7 +3131,7 @@ export default function App() {
       setIsExternalImportVisible(true);
       void hydrateExternalImportJob({
         isOffline: isCurrentlyOffline(),
-        hasMediaProvider: isMediaProviderAvailable(),
+        hasMediaProvider: isMediaProviderAvailable() || isMediaProviderBooting(),
         onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
       }).catch(() => {});
     };
@@ -3756,7 +3757,7 @@ export default function App() {
   useEffect(() => {
     void hydrateExternalImportJob({
       isOffline: isNetworkOffline,
-      hasMediaProvider,
+      hasMediaProvider: hasMediaProvider || isMediaProviderBooting(),
       onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
     }).catch(() => {});
   }, [hasMediaProvider, isNetworkOffline]);
