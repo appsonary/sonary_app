@@ -666,6 +666,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   const activeReadingRequestIdRef = useRef<string | null>(null);
   const hasRequestedPlaylistsRef = useRef(false);
   const cancelledRef = useRef(false);
+  const readDelayWakeRef = useRef<(() => void) | null>(null);
   // Ref espelha `rateLimitedUntil` para os handlers bloquearem toques antes do próximo render
   const rateLimitedUntilRef = useRef(0);
   const mountedRef = useRef(true);
@@ -806,9 +807,36 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     setWebViewGeneration((g) => g + 1);
   }, [clearPendingRequest, ensureRecoveryWait, settleRecoveryWait]);
 
+  const wakeReadDelay = useCallback(() => {
+    const wake = readDelayWakeRef.current;
+    readDelayWakeRef.current = null;
+    wake?.();
+  }, []);
+
+  const waitReadResumeDelay = useCallback(
+    (ms: number): Promise<void> => {
+      if (ms <= 0 || cancelledRef.current) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          if (readDelayWakeRef.current === finish) readDelayWakeRef.current = null;
+          resolve();
+        };
+        const t = setTimeout(finish, ms);
+        (t as { unref?: () => void }).unref?.();
+        readDelayWakeRef.current = finish;
+      });
+    },
+    []
+  );
+
   // Limpa apenas o estado efêmero da WebView/Fase 1; NUNCA cancela o job global da Fase 2.
   const resetLocalWebViewState = useCallback(() => {
     cancelledRef.current = true;
+    wakeReadDelay();
     const activeReqId = activeReadingRequestIdRef.current;
     if (activeReqId) {
       sendHostMessage({ type: 'cancel_request', requestId: activeReqId });
@@ -850,7 +878,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     setOpenSearchKey(null);
     clearRateLimitCooldown();
     setStep('source_select');
-  }, [clearPendingRequest, clearRateLimitCooldown, sendHostMessage, settleRecoveryWait]);
+  }, [clearPendingRequest, clearRateLimitCooldown, sendHostMessage, settleRecoveryWait, wakeReadDelay]);
 
   const startSourceLogin = useCallback((source: ExternalImportSource) => {
     cancelledRef.current = false;
@@ -1185,6 +1213,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
       return;
     }
     cancelledRef.current = true;
+    wakeReadDelay();
     const activeReqId = activeReadingRequestIdRef.current;
     if (activeReqId) {
       sendHostMessage({ type: 'cancel_request', requestId: activeReqId });
@@ -1430,10 +1459,8 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
             saveImportReadCheckpoint(i, fresh);
             setReadingLoaded(0);
             setReadingResumed(false);
-            await new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, readResumeDelayMs ?? READ_RESUME_DELAY_MS);
-              (t as { unref?: () => void }).unref?.();
-            });
+            await waitReadResumeDelay(readResumeDelayMs ?? READ_RESUME_DELAY_MS);
+            if (cancelledRef.current) break;
             continue;
           }
           const retryable =
@@ -1455,10 +1482,8 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
             setReadingLoaded(latest.tracks.length);
             setReadingResumed(true);
             if (!isCrash) {
-              await new Promise<void>((resolve) => {
-                const t = setTimeout(resolve, readResumeDelayMs ?? READ_RESUME_DELAY_MS);
-                (t as { unref?: () => void }).unref?.();
-              });
+              await waitReadResumeDelay(readResumeDelayMs ?? READ_RESUME_DELAY_MS);
+              if (cancelledRef.current) break;
             }
             continue;
           }

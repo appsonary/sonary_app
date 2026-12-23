@@ -23,6 +23,7 @@ const {
   setMediaProviderBooting,
 } = require('../services/mediaProvider');
 const { ExternalImportModal } = require('../components/ExternalImportModal');
+const { matchExternalTracks } = require('../services/trackMatcher');
 const { actAsync, getAllText, resetAllMocks } = require('./helpers/testUtils');
 
 function makeTrack(id, title, artist = 'Banda', duration = 200) {
@@ -413,4 +414,149 @@ test('tela da Fase 2 mostra nova tentativa, espera da fonte e pausa por fonte se
   await actAsync(async () => {
     tree.unmount();
   });
+});
+
+test('cancelar durante busca pendurada encerra na hora sem esperar timeout nem salvar faixa tardia', async () => {
+  let resolveHung;
+  let hungStarted;
+  const hungStartedPromise = new Promise((r) => {
+    hungStarted = r;
+  });
+
+  const search = async (query) => {
+    if (query.includes('Faixa Rápida')) {
+      return [makeTrack('id_rapida', 'Faixa Rápida')];
+    }
+    hungStarted();
+    return new Promise((resolve) => {
+      resolveHung = resolve;
+    });
+  };
+
+  const job = await startJob(tracksOf('Faixa Rápida', 'Faixa Pendurada'), {
+    searchTracks: search,
+    retryPolicyOverride: { maxSearchAttempts: 2, outageErrorThreshold: 10 },
+  });
+
+  await hungStartedPromise;
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(
+      React.createElement(ExternalImportModal, {
+        visible: true,
+        sources: [],
+        importAuthHosts: [],
+        hasMediaProvider: true,
+        onClose: () => {},
+        onPlaylistsUpdated: () => {},
+      })
+    );
+  });
+
+  const startedAt = Date.now();
+  await actAsync(async () => {
+    tree.root.findByProps({ testID: 'external-import-cancel-btn' }).props.onPress();
+    await job.completion;
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  const done = await job.completion;
+  assert.strictEqual(done.status, 'cancelled');
+  assert.ok(elapsedMs < 500, `Cancelamento deve ser imediato sem esperar RPC (${elapsedMs}ms)`);
+  assert.strictEqual(done.tracksImported, 1);
+
+  const summaryText = getAllText(tree.root.findByProps({ testID: 'external-import-summary' }));
+  assert.ok(summaryText.includes('Importação cancelada'));
+
+  // Mesmo que a busca antiga responda depois, não deve gravar nada nem disparar erro
+  resolveHung?.([makeTrack('id_tardia', 'Faixa Pendurada')]);
+  await new Promise((r) => setTimeout(r, 20));
+  const ids = await playlistTrackIds('Playlist Instável');
+  assert.deepStrictEqual(ids, ['id_rapida']);
+
+  await actAsync(async () => {
+    tree.unmount();
+  });
+});
+
+test('cache compartilhado evita buscar a mesma música novamente em outra playlist do mesmo job', async () => {
+  const { search, calls } = makeSearch(() => false);
+  const job = await startExternalImportJob(
+    {
+      sourceId: 'example-music',
+      sourceName: 'Example Music',
+      playlists: [
+        {
+          externalId: 'pl_a',
+          name: 'Playlist A',
+          likedSongsMode: 'favorites',
+          tracks: tracksOf('Música Comum', 'Exclusiva A'),
+        },
+        {
+          externalId: 'pl_b',
+          name: 'Playlist B',
+          likedSongsMode: 'favorites',
+          tracks: tracksOf('Música Comum', 'Exclusiva B'),
+        },
+      ],
+    },
+    {
+      isOffline: false,
+      hasMediaProvider: true,
+      matchOptionsOverride: { ...FAST_MATCH, searchTracks: search },
+      retryPolicyOverride: NO_WAIT_POLICY,
+    }
+  );
+  const done = await job.completion;
+
+  assert.strictEqual(done.status, 'completed');
+  assert.strictEqual(done.tracksImported, 4);
+  assert.strictEqual(
+    calls.filter((q) => q.includes('Música Comum')).length,
+    1,
+    'Faixa presente em duas playlists do mesmo job deve ser buscada apenas uma vez'
+  );
+  assert.ok((await playlistTrackIds('Playlist A')).includes('id_Música_Comum'));
+  assert.ok((await playlistTrackIds('Playlist B')).includes('id_Música_Comum'));
+});
+
+test('trackMatcher reduz concorrência sob HTTP 429 e conclui lote sem perder faixas', async () => {
+  const failedOnce = new Set();
+  let inFlight = 0;
+  let completedSuccesses = 0;
+  let maxInFlightWhileThrottled = 0;
+
+  const batch = await matchExternalTracks(
+    tracksOf('Faixa 1', 'Faixa 2', 'Faixa 3', 'Faixa 4', 'Faixa 5', 'Faixa 6'),
+    {
+      concurrency: 3,
+      requestDelayMs: 0,
+      retryBackoffMs: 0,
+      searchTracks: async (query) => {
+        if ((query.includes('Faixa 1') || query.includes('Faixa 2')) && !failedOnce.has(query)) {
+          failedOnce.add(query);
+          throw new Error('HTTP 429 Too Many Requests');
+        }
+        inFlight += 1;
+        if (failedOnce.size >= 2 && completedSuccesses < 3 && inFlight > maxInFlightWhileThrottled) {
+          maxInFlightWhileThrottled = inFlight;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        completedSuccesses += 1;
+        const title = query.replace(/^Banda\s+/, '');
+        return [makeTrack(`id_${title.replace(/\s+/g, '_')}`, title)];
+      },
+    }
+  );
+
+  assert.strictEqual(batch.cancelled, false);
+  assert.strictEqual(batch.matched.length, 6);
+  assert.strictEqual(failedOnce.size, 2);
+  assert.strictEqual(
+    maxInFlightWhileThrottled,
+    1,
+    `Após 2x HTTP 429 concorrência deve cair de 3 para 1 (observado: ${maxInFlightWhileThrottled})`
+  );
 });

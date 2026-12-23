@@ -21,10 +21,13 @@ import {
 
 export const DEFAULT_HIGH_CONFIDENCE_SCORE = 65;
 export const DEFAULT_LOW_CONFIDENCE_SCORE = 40;
-export const DEFAULT_MATCH_CONCURRENCY = 2;
-export const DEFAULT_REQUEST_DELAY_MS = 120;
+export const DEFAULT_MATCH_CONCURRENCY = 3;
+export const DEFAULT_REQUEST_DELAY_MS = 50;
 export const DEFAULT_RETRY_BACKOFF_MS = 350;
 export const MAX_MATCH_ALTERNATIVES = 3;
+
+const RATE_LIMIT_ERROR_REGEX = /\b429\b|rate[\s_-]?limit|too many requests/i;
+const TIMEOUT_ERROR_REGEX = /timeout|timed out|abort/i;
 
 export type TrackMatchStatus = 'matched' | 'low_confidence' | 'not_found';
 
@@ -46,6 +49,8 @@ export interface MatchExternalTracksOptions {
   lowConfidenceThreshold?: number;
   signal?: AbortSignal;
   shouldCancel?: () => boolean;
+  /** Cache compartilhado entre playlists do mesmo job para evitar buscas repetidas. */
+  sharedCache?: Map<string, Omit<TrackMatchResult, 'source'>>;
   onTrackResolved?: (index: number, result: TrackMatchResult) => void | Promise<void>;
   onProgress?: (done: number, total: number, currentTrackTitle: string) => void;
 }
@@ -386,6 +391,43 @@ function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+type AbortRaceResult<T> = { aborted: true } | { aborted: false; value: T };
+
+/** Interrompe a espera imediatamente quando `signal` aborta sem deixar rejeições órfãs. */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<AbortRaceResult<T>> {
+  if (!signal) {
+    return promise.then((value) => ({ aborted: false as const, value }));
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve({ aborted: true as const });
+  }
+  return new Promise<AbortRaceResult<T>>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener?.('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.('abort', onAbort);
+        resolve({ aborted: false, value });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener?.('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 function evaluateCandidates(
   source: ExternalTrackCandidate,
   candidatesById: Map<string, TrackSummary>,
@@ -452,17 +494,95 @@ export async function matchExternalTracks(
   const highThreshold = options.highConfidenceThreshold ?? DEFAULT_HIGH_CONFIDENCE_SCORE;
   const lowThreshold = options.lowConfidenceThreshold ?? DEFAULT_LOW_CONFIDENCE_SCORE;
   const isCancelled = () => Boolean(options.signal?.aborted || options.shouldCancel?.());
+  const sharedCache = options.sharedCache;
+  const rateLimitCooldownMs = retryBackoffMs > 0 ? Math.max(2000, retryBackoffMs * 4) : 0;
+
+  // Controle adaptativo simples (AIMD): reduz concorrência sob 429/timeout e recupera após sucessos
+  let activeConcurrencyLimit = concurrency;
+  let inFlightRequests = 0;
+  let consecutiveCleanSuccesses = 0;
+  let sharedCooldownUntil = 0;
+  const slotWaiters: Array<() => void> = [];
+
+  const acquireSlot = async (): Promise<boolean> => {
+    while (true) {
+      if (isCancelled()) return false;
+      if (inFlightRequests >= activeConcurrencyLimit) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            options.signal?.removeEventListener?.('abort', finish);
+            const idx = slotWaiters.indexOf(finish);
+            if (idx >= 0) slotWaiters.splice(idx, 1);
+            resolve();
+          };
+          slotWaiters.push(finish);
+          options.signal?.addEventListener?.('abort', finish, { once: true });
+        });
+        continue;
+      }
+      const cooldownWait = sharedCooldownUntil - Date.now();
+      if (cooldownWait > 0) {
+        await delayMs(cooldownWait, options.signal);
+        continue;
+      }
+      inFlightRequests += 1;
+      return true;
+    }
+  };
+
+  const releaseSlot = () => {
+    inFlightRequests = Math.max(0, inFlightRequests - 1);
+    while (slotWaiters.length > 0 && inFlightRequests < activeConcurrencyLimit) {
+      slotWaiters.shift()?.();
+    }
+  };
+
+  const executeOneSearch = async (query: string): Promise<TrackSummary[]> => {
+    if (!(await acquireSlot())) {
+      throw new Error('Aborted');
+    }
+    try {
+      const raced = await raceWithAbort(searchFn(query), options.signal);
+      if (raced.aborted) {
+        throw new Error('Aborted');
+      }
+      consecutiveCleanSuccesses += 1;
+      if (activeConcurrencyLimit < concurrency && consecutiveCleanSuccesses >= 3) {
+        activeConcurrencyLimit += 1;
+        consecutiveCleanSuccesses = 0;
+      }
+      return Array.isArray(raced.value) ? raced.value : [];
+    } catch (err) {
+      if (!isCancelled()) {
+        consecutiveCleanSuccesses = 0;
+        const msg = err instanceof Error ? err.message : String(err || '');
+        const isRateLimit = RATE_LIMIT_ERROR_REGEX.test(msg);
+        const isTimeout = TIMEOUT_ERROR_REGEX.test(msg);
+        if (isRateLimit || isTimeout) {
+          activeConcurrencyLimit = Math.max(1, activeConcurrencyLimit - 1);
+        }
+        if (isRateLimit && rateLimitCooldownMs > 0) {
+          sharedCooldownUntil = Math.max(sharedCooldownUntil, Date.now() + rateLimitCooldownMs);
+        }
+      }
+      throw err;
+    } finally {
+      releaseSlot();
+    }
+  };
 
   const runSearchWithSingleRetry = async (query: string): Promise<TrackSummary[]> => {
     try {
-      const res = await searchFn(query);
-      return Array.isArray(res) ? res : [];
+      return await executeOneSearch(query);
     } catch (firstErr) {
       if (isCancelled()) throw firstErr;
-      await delayMs(retryBackoffMs, options.signal);
+      const cooldownRemaining = Math.max(0, sharedCooldownUntil - Date.now());
+      await delayMs(Math.max(retryBackoffMs, cooldownRemaining), options.signal);
       if (isCancelled()) throw firstErr;
-      const retryRes = await searchFn(query);
-      return Array.isArray(retryRes) ? retryRes : [];
+      return await executeOneSearch(query);
     }
   };
 
@@ -533,24 +653,38 @@ export async function matchExternalTracks(
 
       const source = candidates[index];
       const cacheKey = buildCacheKey(source);
-      let cachedPromise = batchCache.get(cacheKey);
-      let hitCache = true;
-      if (!cachedPromise) {
-        hitCache = false;
-        if (handledByWorker > 0 && requestDelayMs > 0) {
-          await delayMs(requestDelayMs, options.signal);
-          if (isCancelled()) {
-            cancelled = true;
-            return;
+      const preCached = sharedCache?.get(cacheKey);
+      let outcome: Omit<TrackMatchResult, 'source'>;
+
+      if (preCached) {
+        outcome = preCached;
+      } else {
+        let cachedPromise = batchCache.get(cacheKey);
+        if (!cachedPromise) {
+          if (handledByWorker > 0 && requestDelayMs > 0) {
+            await delayMs(requestDelayMs, options.signal);
+            if (isCancelled()) {
+              cancelled = true;
+              return;
+            }
           }
+          cachedPromise = resolveSingle(source);
+          batchCache.set(cacheKey, cachedPromise);
+          handledByWorker += 1;
         }
-        cachedPromise = resolveSingle(source);
-        batchCache.set(cacheKey, cachedPromise);
-        handledByWorker += 1;
+
+        const raced = await raceWithAbort(cachedPromise, options.signal);
+        if (raced.aborted || isCancelled()) {
+          cancelled = true;
+          return;
+        }
+        outcome = raced.value;
+        if (sharedCache && !outcome.error) {
+          sharedCache.set(cacheKey, outcome);
+        }
       }
 
-      const outcome = await cachedPromise;
-      if (isCancelled() && !hitCache && outcome.error) {
+      if (isCancelled()) {
         cancelled = true;
         return;
       }

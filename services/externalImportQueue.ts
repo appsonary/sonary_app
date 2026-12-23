@@ -703,6 +703,8 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
   // Quedas seguidas da fonte sem nenhuma busca bem-sucedida entre elas
   let outageStreak = 0;
   let pauseForProviderUnresponsive = false;
+  // Reaproveita resultados sem erro entre playlists do mesmo job (ex.: Curtidas + playlists)
+  const jobMatchCache = new Map<string, Omit<TrackMatchResult, 'source'>>();
 
   const setRetryState = (state: ExternalImportRetryState | null) => {
     if (isStaleEpoch()) return;
@@ -853,6 +855,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       const batch = await matchExternalTracks(pendingTracks, {
         ...activeHooks.matchOptionsOverride,
+        sharedCache: jobMatchCache,
         signal: controller.signal,
         shouldCancel: () =>
           isStaleEpoch() || cancelRequested || pauseForOfflineRequested || outageDetected,
@@ -1051,12 +1054,12 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       job.status = 'cancelled';
       delete job.pauseReason;
       job.updatedAt = Date.now();
+      emitSnapshot();
       await enqueuePersistJob(job);
       await notifyNativeStop();
       if (job.tracksImported > 0) {
         activeHooks.onPlaylistsUpdated?.();
       }
-      emitSnapshot();
       return cloneJobState(job)!;
     }
 
@@ -1327,12 +1330,12 @@ export async function cancelExternalImportJob(): Promise<void> {
     delete currentJob.pauseReason;
     currentJob.retryState = null;
     currentJob.updatedAt = Date.now();
+    emitSnapshot();
     await enqueuePersistJob(currentJob);
     await notifyNativeStop();
     if (currentJob.tracksImported > 0) {
       activeHooks.onPlaylistsUpdated?.();
     }
-    emitSnapshot();
   }
 }
 
