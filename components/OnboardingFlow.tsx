@@ -1,8 +1,11 @@
 /**
- * Onboarding interativo do Sonary em 3 etapas reais:
- * 1) Seu som (gêneros + busca opcional de artistas)
- * 2) Suas playlists (fonte + importação externa)
- * 3) Primeiro play (faixas reais prontas para tocar ou entrar no app)
+ * Onboarding interativo e adaptativo do Sonary:
+ * - Com fonte ativa (ou auto-instalando a fonte padrão online no 1º boot): 4 etapas reais
+ *   (Seu som → Suas playlists → Músicas do celular → Primeiro play).
+ * - Sem fonte ativa (em `first_run` ou em `replay`, inclusive se abrir offline): começa em
+ *   "Conectar fonte" (nunca exibe "Seu som" antes de conectar):
+ *   - Ao conectar a fonte: desbloqueia Seu som → Suas playlists → Músicas do celular → Primeiro play (5 etapas).
+ *   - Ao escolher continuar sem fonte: segue para o ramo offline (2 de 2 — Músicas do celular).
  *
  * É uma camada da própria tela (não um <Modal>) para que os modais de fonte e importação abram por
  * cima e o host da extensão continue montado.
@@ -27,6 +30,10 @@ import {
 import type { TrackSummary } from '../services/api';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
 import {
+  ExtensionRuntimeStatus,
+  getDefaultProviderManifestUrl,
+} from '../services/mediaExtensionManager';
+import {
   hasOnboardingTasteSelections,
   MAX_ONBOARDING_ARTISTS,
   MAX_ONBOARDING_GENRES,
@@ -38,24 +45,53 @@ import {
 import { getEaseOutCubic, theme } from '../theme';
 import { OnboardingFirstPlayStep } from './OnboardingFirstPlayStep';
 import { OnboardingGlow } from './OnboardingGlow';
+import {
+  OnboardingLocalMediaStep,
+  OnboardingLocalScanResult,
+} from './OnboardingLocalMediaStep';
 import { OnboardingSetup, OnboardingSetupProps } from './OnboardingSetup';
+import { OnboardingSourceGateStep } from './OnboardingSourceGateStep';
 import { OnboardingTasteStep } from './OnboardingTasteStep';
 
 const HEADER_LOGO = require('../assets/brand-logo-header.png');
 const ANDROID_STATUS_BAR_HEIGHT = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0;
-const STEP_TASTE = 0;
-const STEP_SETUP = 1;
-const STEP_FIRST_PLAY = 2;
-const PAGE_COUNT = 3;
-const GLOW_LAYERS = [
-  { color: '#8F0011', outputRange: [1, 0, 0] },
-  { color: '#1DB954', outputRange: [0, 1, 0] },
-  { color: '#5B21B6', outputRange: [0, 0, 1] },
-] as const;
 const FADE_MS = 220;
+
+const GLOW_STANDARD_4 = [
+  { color: '#8F0011', outputRange: [1, 0, 0, 0] },
+  { color: '#1DB954', outputRange: [0, 1, 0, 0] },
+  { color: '#1D4ED8', outputRange: [0, 0, 1, 0] },
+  { color: '#5B21B6', outputRange: [0, 0, 0, 1] },
+] as const;
+
+const GLOW_SOURCE_FIRST_5 = [
+  { color: '#8F0011', outputRange: [1, 1, 0, 0, 0] },
+  { color: '#1DB954', outputRange: [0, 0, 1, 0, 0] },
+  { color: '#1D4ED8', outputRange: [0, 0, 0, 1, 0] },
+  { color: '#5B21B6', outputRange: [0, 0, 0, 0, 1] },
+] as const;
+
+const GLOW_OFFLINE_2 = [
+  { color: '#8F0011', outputRange: [1, 0] },
+  { color: '#1D4ED8', outputRange: [0, 1] },
+] as const;
+
+function shouldStartWithSourceGate(
+  mode: OnboardingMode,
+  sourceStatus: ExtensionRuntimeStatus,
+  isOffline: boolean
+): boolean {
+  if (sourceStatus === 'active' || sourceStatus === 'loading') return false;
+  if (sourceStatus === 'disabled' || sourceStatus === 'error') return true;
+  // `not_installed`: só pula a porta de fonte quando o 1º boot online está prestes a auto-instalar a fonte padrão
+  const willAutoInstallDefault =
+    mode === 'first_run' && !isOffline && Boolean(getDefaultProviderManifestUrl());
+  return !willAutoInstallDefault;
+}
 
 export interface OnboardingFinishResult {
   imported: boolean;
+  localMediaActivated?: boolean;
   tasteChanged?: boolean;
   starterPlayback?: {
     track: TrackSummary;
@@ -67,6 +103,7 @@ export interface OnboardingFinishResult {
 export interface OnboardingFlowProps extends Omit<OnboardingSetupProps, 'active' | 'onNext'> {
   mode: OnboardingMode;
   initialTaste?: OnboardingTasteProfile | null;
+  onEnableLocalMedia?: () => Promise<OnboardingLocalScanResult>;
   onFinish: (result: OnboardingFinishResult) => void;
   /** Voltar na primeira tela ou botão Fechar quando aberto pelo menu ("Personalizar experiência"). */
   onClose: (tasteChanged?: boolean) => void;
@@ -75,12 +112,20 @@ export interface OnboardingFlowProps extends Omit<OnboardingSetupProps, 'active'
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   mode,
   initialTaste = null,
+  onEnableLocalMedia,
   onClose,
   onFinish,
   ...setupProps
 }) => {
   const { width, height } = useWindowDimensions();
-  const [page, setPage] = useState(STEP_TASTE);
+
+  // Fixado no mount para evitar troca brusca de layout durante a transição loading → active
+  const [needsSourceFirst] = useState(() =>
+    shouldStartWithSourceGate(mode, setupProps.sourceStatus, setupProps.isOffline)
+  );
+  const [offlineBranch, setOfflineBranch] = useState(false);
+
+  const [page, setPage] = useState(0);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [selectedGenres, setSelectedGenres] = useState<string[]>(() => initialTaste?.genres ?? []);
   const [selectedArtists, setSelectedArtists] = useState<OnboardingArtistPick[]>(
@@ -88,14 +133,27 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   );
   const [savedTaste, setSavedTaste] = useState<OnboardingTasteProfile | null>(initialTaste);
   const [hasImported, setHasImported] = useState(false);
+  const [localMediaActivated, setLocalMediaActivated] = useState(false);
+  const [hasTasteChanged, setHasTasteChanged] = useState(false);
 
-  const pageRef = useRef(STEP_TASTE);
+  const pageCount = !needsSourceFirst ? 4 : offlineBranch ? 2 : 5;
+  const tastePageIndex = needsSourceFirst ? 1 : 0;
+  const setupPageIndex = needsSourceFirst ? 2 : 1;
+  const localPageIndex = needsSourceFirst ? 3 : 2;
+  const firstPlayPageIndex = needsSourceFirst ? 4 : 3;
+  const isSourceActive = setupProps.sourceStatus === 'active';
+  const pagerScrollEnabled = !needsSourceFirst || offlineBranch || isSourceActive;
+
+  const pageRef = useRef(0);
+  const offlineBranchRef = useRef(false);
   const tasteChangedRef = useRef(false);
   const isLeavingRef = useRef(false);
   const pagerRef = useRef<ScrollView>(null);
   const scrollX = useRef(new Animated.Value(0)).current;
   // Na primeira execução já nasce opaco, para a tela inicial não aparecer antes
   const opacity = useRef(new Animated.Value(mode === 'first_run' ? 1 : 0)).current;
+
+  offlineBranchRef.current = offlineBranch;
 
   const fadeTo = useCallback(
     (toValue: number, onEnd?: () => void) => {
@@ -125,25 +183,28 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     };
   }, []);
 
-  // Mantém a página ao dobrar ou girar a tela
+  // Mantém a página ao dobrar/girar a tela ou alternar ramo offline
   useEffect(() => {
     pagerRef.current?.scrollTo?.({ x: pageRef.current * width, animated: false });
-  }, [width]);
+  }, [width, offlineBranch]);
 
-  const selectPage = (next: number): number => {
-    const target = Math.max(0, Math.min(PAGE_COUNT - 1, next));
+  const selectPage = useCallback((next: number, maxPages: number): number => {
+    const target = Math.max(0, Math.min(maxPages - 1, next));
     if (target !== pageRef.current) {
       Keyboard?.dismiss?.();
     }
     pageRef.current = target;
     setPage(target);
     return target;
-  };
+  }, []);
 
-  const goToPage = (next: number) => {
-    const target = selectPage(next);
-    pagerRef.current?.scrollTo?.({ x: target * width, animated: !reduceMotion });
-  };
+  const goToPage = useCallback(
+    (next: number, maxPages: number = pageCount) => {
+      const target = selectPage(next, maxPages);
+      pagerRef.current?.scrollTo?.({ x: target * width, animated: !reduceMotion });
+    },
+    [pageCount, reduceMotion, selectPage, width]
+  );
 
   const leave = (afterExit: () => void) => {
     if (isLeavingRef.current) return;
@@ -157,7 +218,13 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     () => {
       if (isLeavingRef.current) return true;
       if (pageRef.current > 0) {
-        goToPage(pageRef.current - 1);
+        const nextPage = pageRef.current - 1;
+        if (offlineBranchRef.current && nextPage === 0) {
+          setOfflineBranch(false);
+          goToPage(0, 5);
+          return true;
+        }
+        goToPage(nextPage);
         return true;
       }
       // Na primeira execução o Android sai do app e o onboarding continua pendente
@@ -170,6 +237,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handleToggleGenre = useCallback((genre: string) => {
     tasteChangedRef.current = true;
+    setHasTasteChanged(true);
     setSelectedGenres((prev) => {
       if (prev.includes(genre)) return prev.filter((item) => item !== genre);
       if (prev.length >= MAX_ONBOARDING_GENRES) return prev;
@@ -179,6 +247,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handleToggleArtist = useCallback((artist: OnboardingArtistPick) => {
     tasteChangedRef.current = true;
+    setHasTasteChanged(true);
     setSelectedArtists((prev) => {
       if (prev.some((item) => item.key === artist.key)) {
         return prev.filter((item) => item.key !== artist.key);
@@ -206,17 +275,38 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const handleTasteContinue = useCallback(() => {
     void persistTasteDraft();
-    goToPage(STEP_SETUP);
-  }, [persistTasteDraft]);
+    goToPage(setupPageIndex);
+  }, [goToPage, persistTasteDraft, setupPageIndex]);
 
   const handleTasteSkip = useCallback(() => {
-    goToPage(STEP_SETUP);
-  }, []);
+    goToPage(setupPageIndex);
+  }, [goToPage, setupPageIndex]);
 
-  const handleSetupNext = useCallback((result: { imported: boolean }) => {
-    if (result.imported) setHasImported(true);
-    goToPage(STEP_FIRST_PLAY);
-  }, []);
+  const handleSetupNext = useCallback(
+    (result: { imported: boolean }) => {
+      if (result.imported) setHasImported(true);
+      goToPage(localPageIndex);
+    },
+    [goToPage, localPageIndex]
+  );
+
+  const handleLocalInlineNext = useCallback(
+    (activated: boolean) => {
+      if (activated) setLocalMediaActivated(true);
+      goToPage(firstPlayPageIndex);
+    },
+    [firstPlayPageIndex, goToPage]
+  );
+
+  const handleEnterOfflineBranch = useCallback(() => {
+    setOfflineBranch(true);
+    goToPage(1, 2);
+  }, [goToPage]);
+
+  const handleBackToSourceGate = useCallback(() => {
+    setOfflineBranch(false);
+    goToPage(0, 5);
+  }, [goToPage]);
 
   const effectiveImported =
     hasImported ||
@@ -239,7 +329,12 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       accessibilityElementsHidden: !isCurrent,
     }) as const;
 
-  const glowInputRange = [0, width, width * 2];
+  const glowLayers = !needsSourceFirst
+    ? GLOW_STANDARD_4
+    : offlineBranch
+      ? GLOW_OFFLINE_2
+      : GLOW_SOURCE_FIRST_5;
+  const glowInputRange = Array.from({ length: pageCount }, (_, i) => i * width);
 
   return (
     <Animated.View
@@ -247,9 +342,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       testID="onboarding-flow"
       accessibilityViewIsModal
     >
-      {GLOW_LAYERS.map(({ color, outputRange }) => (
+      {glowLayers.map(({ color, outputRange }) => (
         <Animated.View
-          key={color}
+          key={`${pageCount}-${color}`}
           style={[
             styles.glowLayer,
             {
@@ -278,10 +373,10 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         <View
           style={styles.dots}
           accessible
-          accessibilityLabel={`Etapa ${page + 1} de ${PAGE_COUNT}`}
+          accessibilityLabel={`Etapa ${page + 1} de ${pageCount}`}
           testID="onboarding-progress"
         >
-          {Array.from({ length: PAGE_COUNT }, (_, index) => (
+          {Array.from({ length: pageCount }, (_, index) => (
             <View key={index} style={[styles.dot, index === page && styles.dotActive]} />
           ))}
         </View>
@@ -309,6 +404,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         style={styles.pager}
         horizontal
         pagingEnabled
+        scrollEnabled={pagerScrollEnabled}
         bounces={false}
         overScrollMode="never"
         showsHorizontalScrollIndicator={false}
@@ -318,63 +414,137 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         })}
         onMomentumScrollEnd={(event: { nativeEvent: { contentOffset: { x: number } } }) => {
           const next = Math.round(event.nativeEvent.contentOffset.x / Math.max(1, width));
-          if (pageRef.current === STEP_TASTE && next > STEP_TASTE && tasteChangedRef.current) {
+          if (
+            !offlineBranch &&
+            pageRef.current === tastePageIndex &&
+            next > tastePageIndex &&
+            tasteChangedRef.current
+          ) {
             void persistTasteDraft();
           }
-          selectPage(next);
+          if (offlineBranch && next === 0) {
+            setOfflineBranch(false);
+            selectPage(0, 5);
+            return;
+          }
+          selectPage(next, pageCount);
         }}
         testID="onboarding-pager"
       >
-        <View style={{ width }} {...hiddenUnless(page === STEP_TASTE)}>
-          <OnboardingTasteStep
-            active={page === STEP_TASTE}
-            sourceStatus={setupProps.sourceStatus}
-            isOffline={setupProps.isOffline}
-            selectedGenres={selectedGenres}
-            selectedArtists={selectedArtists}
-            onToggleGenre={handleToggleGenre}
-            onToggleArtist={handleToggleArtist}
-            onContinue={handleTasteContinue}
-            onSkipStep={handleTasteSkip}
-          />
-        </View>
+        {needsSourceFirst ? (
+          <View style={{ width }} {...hiddenUnless(page === 0)}>
+            <OnboardingSourceGateStep
+              sourceStatus={setupProps.sourceStatus}
+              isOffline={setupProps.isOffline}
+              onOpenSource={setupProps.onOpenSource}
+              onContinueWithSource={() => goToPage(1, 5)}
+              onSkipWithoutSource={handleEnterOfflineBranch}
+            />
+          </View>
+        ) : null}
 
-        <View style={{ width }} {...hiddenUnless(page === STEP_SETUP)}>
-          <OnboardingSetup
-            {...setupProps}
-            active={page === STEP_SETUP}
-            onNext={handleSetupNext}
-          />
-        </View>
+        {needsSourceFirst && offlineBranch ? (
+          <View style={{ width }} {...hiddenUnless(page === 1)}>
+            <OnboardingLocalMediaStep
+              variant="terminal"
+              onEnableLocalMedia={onEnableLocalMedia}
+              onPlayLocalTrack={(track, list, index) =>
+                leave(() =>
+                  onFinish({
+                    imported: false,
+                    localMediaActivated: true,
+                    starterPlayback: { track, list, index },
+                  })
+                )
+              }
+              onFinishLocal={(activated) =>
+                leave(() =>
+                  onFinish({
+                    imported: false,
+                    localMediaActivated: activated,
+                  })
+                )
+              }
+              onBackToSource={handleBackToSourceGate}
+            />
+          </View>
+        ) : (
+          <>
+            <View style={{ width }} {...hiddenUnless(page === tastePageIndex)}>
+              <OnboardingTasteStep
+                active={page === tastePageIndex}
+                sourceStatus={setupProps.sourceStatus}
+                isOffline={setupProps.isOffline}
+                selectedGenres={selectedGenres}
+                selectedArtists={selectedArtists}
+                onToggleGenre={handleToggleGenre}
+                onToggleArtist={handleToggleArtist}
+                onContinue={handleTasteContinue}
+                onSkipStep={handleTasteSkip}
+              />
+            </View>
 
-        <View style={{ width }} {...hiddenUnless(page === STEP_FIRST_PLAY)}>
-          <OnboardingFirstPlayStep
-            active={page === STEP_FIRST_PLAY}
-            sourceStatus={setupProps.sourceStatus}
-            isOffline={setupProps.isOffline}
-            taste={activeTaste}
-            hasImportedPlaylists={effectiveImported}
-            onPlayTrack={(track, list, index) => {
-              if (tasteChangedRef.current) void persistTasteDraft();
-              leave(() =>
-                onFinish({
-                  imported: effectiveImported,
-                  tasteChanged: tasteChangedRef.current,
-                  starterPlayback: { track, list, index },
-                })
-              );
-            }}
-            onFinishSilent={() => {
-              if (tasteChangedRef.current) void persistTasteDraft();
-              leave(() =>
-                onFinish({
-                  imported: effectiveImported,
-                  tasteChanged: tasteChangedRef.current,
-                })
-              );
-            }}
-          />
-        </View>
+            <View style={{ width }} {...hiddenUnless(page === setupPageIndex)}>
+              <OnboardingSetup
+                {...setupProps}
+                active={page === setupPageIndex}
+                onNext={handleSetupNext}
+              />
+            </View>
+
+            <View style={{ width }} {...hiddenUnless(page === localPageIndex)}>
+              <OnboardingLocalMediaStep
+                variant="inline"
+                onEnableLocalMedia={onEnableLocalMedia}
+                onPlayLocalTrack={(track, list, index) => {
+                  if (tasteChangedRef.current) void persistTasteDraft();
+                  leave(() =>
+                    onFinish({
+                      imported: effectiveImported,
+                      localMediaActivated: true,
+                      tasteChanged: tasteChangedRef.current,
+                      starterPlayback: { track, list, index },
+                    })
+                  );
+                }}
+                onNext={handleLocalInlineNext}
+              />
+            </View>
+
+            <View style={{ width }} {...hiddenUnless(page === firstPlayPageIndex)}>
+              <OnboardingFirstPlayStep
+                active={page === firstPlayPageIndex}
+                prefetch={!offlineBranch && page >= setupPageIndex}
+                tasteChanged={hasTasteChanged}
+                sourceStatus={setupProps.sourceStatus}
+                isOffline={setupProps.isOffline}
+                taste={activeTaste}
+                hasImportedPlaylists={effectiveImported}
+                onPlayTrack={(track, list, index) => {
+                  if (tasteChangedRef.current) void persistTasteDraft();
+                  leave(() =>
+                    onFinish({
+                      imported: effectiveImported,
+                      localMediaActivated,
+                      tasteChanged: tasteChangedRef.current,
+                      starterPlayback: { track, list, index },
+                    })
+                  );
+                }}
+                onFinishSilent={() => {
+                  if (tasteChangedRef.current) void persistTasteDraft();
+                  leave(() =>
+                    onFinish({
+                      imported: effectiveImported,
+                      localMediaActivated,
+                      tasteChanged: tasteChangedRef.current,
+                    })
+                  );
+                }}
+              />
+            </View>
+          </>
+        )}
       </Animated.ScrollView>
     </Animated.View>
   );

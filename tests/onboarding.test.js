@@ -65,11 +65,20 @@ async function mount(element) {
 const unmount = (tree) => actAsync(async () => tree.unmount());
 
 async function finishFirstRunFlow(root) {
+  if (has(root, 'onboarding-step-source-gate')) {
+    await press(root, 'onboarding-skip-source-gate');
+    await press(root, 'onboarding-skip-local-media');
+    return;
+  }
   await press(root, 'onboarding-taste-skip');
   const step2Exit = has(root, 'onboarding-setup-continue')
     ? 'onboarding-setup-continue'
     : 'onboarding-not-now';
   await press(root, step2Exit);
+  const step3Exit = has(root, 'onboarding-local-continue')
+    ? 'onboarding-local-continue'
+    : 'onboarding-skip-local-media';
+  await press(root, step3Exit);
   await press(root, 'onboarding-start');
 }
 
@@ -157,10 +166,11 @@ test('falha ao ler o banco não mostra nem grava estado', async () => {
   assert.strictEqual(await getAppSetting(ONBOARDING_STATE_KEY), null);
 });
 
-test('App: aparece na instalação nova em 3 etapas (sem Fechar no topo), reaparece se interrompido e some depois de concluído', async () => {
+test('App: com fonte padrão no build, aparece em 4 etapas (sem Fechar no topo), reaparece se interrompido e some depois de concluído', async () => {
+  setDefaultProviderManifestUrlForTest('https://raw.githubusercontent.com/o/r/main/manifest.json');
   let tree = await mount(React.createElement(App));
   assert.ok(has(tree.root, 'onboarding-flow'));
-  assert.strictEqual(step(tree.root), 'Etapa 1 de 3');
+  assert.strictEqual(step(tree.root), 'Etapa 1 de 4');
   assert.ok(!has(tree.root, 'onboarding-close'), 'em first_run não há botão de pular tudo no topo');
   assert.strictEqual(await getAppSetting(ONBOARDING_STATE_KEY), 'pending');
   await unmount(tree);
@@ -174,6 +184,141 @@ test('App: aparece na instalação nova em 3 etapas (sem Fechar no topo), reapar
 
   tree = await mount(React.createElement(App));
   assert.ok(!has(tree.root, 'onboarding-flow'));
+  await unmount(tree);
+});
+
+test('OnboardingFlow (build sem fonte padrão): inicia em 1/5 com swipe bloqueado e só desbloqueia 2/5→5/5 após conectar fonte', async () => {
+  const { props, calls } = flowProps({ sourceStatus: 'not_installed' });
+  const tree = await mount(React.createElement(OnboardingFlow, props));
+  const { root } = tree;
+
+  assert.strictEqual(step(root), 'Etapa 1 de 5');
+  assert.ok(has(root, 'onboarding-step-source-gate'));
+  assert.strictEqual(hosts(root, 'onboarding-pager')[0].props.scrollEnabled, false);
+
+  await press(root, 'onboarding-source-gate-open');
+  assert.deepStrictEqual(calls, ['source']);
+
+  // Usuário conecta a fonte no modal e o status passa para active
+  await actAsync(async () => {
+    tree.update(React.createElement(OnboardingFlow, { ...props, sourceStatus: 'active' }));
+  });
+  assert.ok(has(root, 'onboarding-source-gate-continue'));
+  assert.strictEqual(hosts(root, 'onboarding-pager')[0].props.scrollEnabled, true);
+
+  await press(root, 'onboarding-source-gate-continue');
+  assert.strictEqual(step(root), 'Etapa 2 de 5');
+  assert.ok(has(root, 'onboarding-artist-search'), 'com fonte conectada, busca de artistas está liberada');
+
+  await press(root, 'onboarding-taste-skip');
+  assert.strictEqual(step(root), 'Etapa 3 de 5');
+
+  await press(root, 'onboarding-not-now');
+  assert.strictEqual(step(root), 'Etapa 4 de 5');
+  assert.ok(has(root, 'onboarding-step-local-media'));
+
+  await press(root, 'onboarding-local-continue');
+  assert.strictEqual(step(root), 'Etapa 5 de 5');
+
+  await unmount(tree);
+});
+
+test('OnboardingFlow (build sem fonte padrão): ramo offline ativa músicas do celular, permite play local e Voltar retorna à Etapa 1', async () => {
+  const localTrack = {
+    id: 'local_101',
+    title: 'Demo Acústica',
+    artist: 'Minha Banda',
+    duration: 215,
+    formattedDuration: '3:35',
+    thumbnailUrl: '',
+  };
+  const { props, calls } = flowProps({
+    sourceStatus: 'not_installed',
+    onEnableLocalMedia: async () => ({
+      granted: true,
+      validCount: 1,
+      tracks: [localTrack],
+    }),
+  });
+
+  const tree = await mount(React.createElement(OnboardingFlow, props));
+  const { root } = tree;
+
+  assert.strictEqual(step(root), 'Etapa 1 de 5');
+  await press(root, 'onboarding-skip-source-gate');
+  assert.strictEqual(step(root), 'Etapa 2 de 2');
+  assert.ok(has(root, 'onboarding-step-local-media'));
+
+  // Voltar retorna para a tela de conectar fonte (1 de 5)
+  await actAsync(async () => assert.strictEqual(dispatchBackPress(), true));
+  assert.strictEqual(step(root), 'Etapa 1 de 5');
+
+  // Entra novamente no ramo offline e escaneia músicas locais
+  await press(root, 'onboarding-skip-source-gate');
+  await press(root, 'onboarding-enable-local-media');
+  assert.ok(has(root, 'onboarding-local-track-0'));
+
+  await press(root, 'onboarding-local-track-0');
+  const finishCall = calls.find((c) => c && c.finish);
+  assert.ok(finishCall);
+  assert.strictEqual(finishCall.finish.localMediaActivated, true);
+  assert.strictEqual(finishCall.finish.starterPlayback.track.id, 'local_101');
+  await unmount(tree);
+});
+
+test('OnboardingFlow (build sem fonte padrão): permissão local negada oferece aviso e atalho para conectar fonte', async () => {
+  const { props, calls } = flowProps({
+    sourceStatus: 'not_installed',
+    onEnableLocalMedia: async () => ({
+      granted: false,
+      validCount: 0,
+      tracks: [],
+    }),
+  });
+  const tree = await mount(React.createElement(OnboardingFlow, props));
+  const { root } = tree;
+
+  await press(root, 'onboarding-skip-source-gate');
+  await press(root, 'onboarding-enable-local-media');
+  assert.ok(has(root, 'onboarding-local-notice'));
+  assert.ok(has(root, 'onboarding-back-to-source'));
+
+  await press(root, 'onboarding-back-to-source');
+  assert.strictEqual(step(root), 'Etapa 1 de 5');
+
+  await press(root, 'onboarding-skip-source-gate');
+  await press(root, 'onboarding-skip-local-media');
+  const finishCall = calls.find((c) => c && c.finish);
+  assert.strictEqual(finishCall.finish.localMediaActivated, false);
+  await unmount(tree);
+});
+
+test('OnboardingFlow (modo replay sem fonte ativa): começa em Conectar fonte (nunca mostra Seu som sem fonte) e permite ir às músicas locais', async () => {
+  const { props, calls } = flowProps({ mode: 'replay', sourceStatus: 'not_installed' });
+  const tree = await mount(React.createElement(OnboardingFlow, props));
+  const { root } = tree;
+
+  assert.strictEqual(step(root), 'Etapa 1 de 5');
+  assert.ok(has(root, 'onboarding-step-source-gate'));
+  assert.ok(has(root, 'onboarding-close'), 'modo replay mantém botão Fechar no topo');
+
+  await press(root, 'onboarding-source-gate-open');
+  assert.deepStrictEqual(calls, ['source']);
+
+  await press(root, 'onboarding-skip-source-gate');
+  assert.strictEqual(step(root), 'Etapa 2 de 2');
+  assert.ok(has(root, 'onboarding-step-local-media'));
+  await unmount(tree);
+});
+
+test('OnboardingFlow (build com fonte padrão, mas offline no 1º acesso): entra no fluxo sem fonte para oferecer músicas locais', async () => {
+  setDefaultProviderManifestUrlForTest('https://raw.githubusercontent.com/o/r/main/manifest.json');
+  const { props } = flowProps({ sourceStatus: 'not_installed', isOffline: true });
+  const tree = await mount(React.createElement(OnboardingFlow, props));
+  assert.strictEqual(step(tree.root), 'Etapa 1 de 5');
+  assert.ok(has(tree.root, 'onboarding-step-source-gate'));
+  await press(tree.root, 'onboarding-skip-source-gate');
+  assert.ok(has(tree.root, 'onboarding-step-local-media'));
   await unmount(tree);
 });
 
@@ -232,7 +377,7 @@ test('App: permissão de notificação espera o fim do onboarding', async () => 
   }
 });
 
-test('OnboardingFlow: navegação entre 3 etapas, Voltar e persistência de gêneros/artistas na Etapa 1', async () => {
+test('OnboardingFlow: navegação entre 4 etapas (com fonte ativa), Voltar e persistência de gêneros/artistas na Etapa 1', async () => {
   const prevProvider = getMediaProvider();
   let searchedArtist = null;
   registerMediaProvider({
@@ -244,11 +389,26 @@ test('OnboardingFlow: navegação entre 3 etapas, Voltar e persistência de gên
   });
 
   try {
-    const { props } = flowProps();
+    const { props } = flowProps({
+      onEnableLocalMedia: async () => ({
+        granted: true,
+        validCount: 2,
+        tracks: [
+          {
+            id: 'local_1',
+            title: 'Local Hit',
+            artist: 'Local Artist',
+            duration: 180,
+            formattedDuration: '3:00',
+            thumbnailUrl: '',
+          },
+        ],
+      }),
+    });
     const tree = await mount(React.createElement(OnboardingFlow, props));
     const { root } = tree;
 
-    assert.strictEqual(step(root), 'Etapa 1 de 3');
+    assert.strictEqual(step(root), 'Etapa 1 de 4');
     assert.strictEqual(dispatchBackPress(), false, 'em first_run Voltar na tela 1 sai do app');
 
     // Seleciona gênero e busca artista com debounce
@@ -264,15 +424,24 @@ test('OnboardingFlow: navegação entre 3 etapas, Voltar e persistência de gên
 
     // Avança para Etapa 2 e verifica persistência do gosto
     await press(root, 'onboarding-taste-continue');
-    assert.strictEqual(step(root), 'Etapa 2 de 3');
+    assert.strictEqual(step(root), 'Etapa 2 de 4');
     const saved = await loadOnboardingTaste();
     assert.deepStrictEqual(saved.genres, ['MPB']);
     assert.strictEqual(saved.artists[0].name, 'Djavan');
     assert.strictEqual(saved.artists[0].channelId, 'UC_djavan');
 
-    // Volta para Etapa 1 via BackHandler
+    // Avança para Etapa 3 (Músicas do celular) e testa varredura inline
+    await press(root, 'onboarding-not-now');
+    assert.strictEqual(step(root), 'Etapa 3 de 4');
+    assert.ok(has(root, 'onboarding-enable-local-media'));
+    await press(root, 'onboarding-enable-local-media');
+    assert.ok(has(root, 'onboarding-local-continue'));
+
+    // Avança para Etapa 4 (Primeiro play) e volta via BackHandler
+    await press(root, 'onboarding-local-continue');
+    assert.strictEqual(step(root), 'Etapa 4 de 4');
     await actAsync(async () => assert.strictEqual(dispatchBackPress(), true));
-    assert.strictEqual(step(root), 'Etapa 1 de 3');
+    assert.strictEqual(step(root), 'Etapa 3 de 4');
 
     await unmount(tree);
   } finally {
@@ -407,6 +576,85 @@ test('Etapa 3 (Primeiro play): carrega faixas reais do gosto, aquece cache da Ho
     assert.strictEqual(played.index, 0);
     assert.strictEqual(played.list.length, 5);
     await unmount(tree);
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
+});
+
+test('Etapa 3 (Primeiro play): pré-carrega em segundo plano, reaproveita cache e não trava se 1 semente atrasar', async () => {
+  const prevProvider = getMediaProvider();
+  let artistCalls = 0;
+  let searchCalls = 0;
+  registerMediaProvider({
+    ...prevProvider,
+    async getArtistRadio(artistName) {
+      artistCalls += 1;
+      return {
+        seedId: 'fast_seed',
+        title: `Rádio de ${artistName}`,
+        tracks: Array.from({ length: 5 }, (_, i) => ({
+          id: `fast_${i}`,
+          title: `Fast Track ${i}`,
+          artist: `Fast Artist ${i}`,
+          duration: 200,
+          formattedDuration: '3:20',
+          thumbnailUrl: `https://cdn.example.com/f_${i}.jpg`,
+        })),
+      };
+    },
+    async searchTracks() {
+      searchCalls += 1;
+      // Simula 2ª semente travada (nunca resolve dentro do seedTimeoutMs)
+      return new Promise(() => {});
+    },
+  });
+
+  try {
+    const taste = {
+      genres: ['Rock'],
+      artists: [{ key: 'linkin park', name: 'Linkin Park', channelId: 'UC_lp' }],
+      updatedAt: Date.now(),
+    };
+    // Monta ainda inativa (usuário na etapa anterior), mas com prefetch=true e timeout curto
+    const tree = await mount(
+      React.createElement(OnboardingFirstPlayStep, {
+        active: false,
+        prefetch: true,
+        tasteChanged: true,
+        seedTimeoutMs: 60,
+        sourceStatus: 'active',
+        isOffline: false,
+        taste,
+        hasImportedPlaylists: false,
+        onPlayTrack: () => {},
+        onFinishSilent: () => {},
+      })
+    );
+    await actAsync(async () => new Promise((r) => setTimeout(r, 120)));
+
+    assert.strictEqual(artistCalls, 1);
+    assert.strictEqual(searchCalls, 1);
+    assert.ok(has(tree.root, 'onboarding-starter-tracks'), 'deve concluir usando a semente rápida mesmo com a 2ª travada');
+    await unmount(tree);
+
+    // Nova montagem sem tasteChanged reaproveita o cache do SQLite sem chamar rede novamente
+    const cachedTree = await mount(
+      React.createElement(OnboardingFirstPlayStep, {
+        active: true,
+        tasteChanged: false,
+        seedTimeoutMs: 60,
+        sourceStatus: 'active',
+        isOffline: false,
+        taste,
+        hasImportedPlaylists: false,
+        onPlayTrack: () => {},
+        onFinishSilent: () => {},
+      })
+    );
+    assert.strictEqual(artistCalls, 1, 'não deve refazer chamadas de rede quando o cache já corresponde');
+    assert.strictEqual(searchCalls, 1);
+    assert.ok(has(cachedTree.root, 'onboarding-starter-track-0'));
+    await unmount(cachedTree);
   } finally {
     registerMediaProvider(prevProvider);
   }

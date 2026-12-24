@@ -183,7 +183,9 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
           Deixe o Sonary com a sua cara
         </Text>
         <Text style={styles.body}>
-          Escolha seus artistas e estilos favoritos para sua tela inicial já nascer no seu ritmo.
+          {canSearchArtists || isSourceLoading
+            ? 'Escolha seus artistas e estilos favoritos para sua tela inicial já nascer no seu ritmo.'
+            : 'Escolha seus estilos favoritos para sua tela inicial já nascer no seu ritmo.'}
         </Text>
 
         {/* Destaque principal: Artistas favoritos em carrossel circular */}

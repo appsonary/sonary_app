@@ -1083,6 +1083,8 @@ export interface FetchRecommendationsOptions {
   force?: boolean;
   nowMs?: number;
   limit?: number;
+  /** Limite opcional (ms) por semente para evitar que 1 semente lenta trave toda a tela. */
+  seedTimeoutMs?: number;
   anchorSeedKeys?: string[];
   recentShownIds?: Iterable<string>;
   knownTrackIds?: Iterable<string>;
@@ -1181,7 +1183,35 @@ export async function fetchPersonalizedRecommendations(
     return { tracks: cached ? cached.tracks.slice(0, limit) : [], fromCache: true };
   }
 
-  const batches = await Promise.all(seeds.map((seed) => fetchBatchForSeed(seed)));
+  const fetchSeed = (seed: RecommendationSeed): Promise<TrackSummary[]> => {
+    const req = fetchBatchForSeed(seed);
+    const timeoutMs = options.seedTimeoutMs;
+    if (!timeoutMs || timeoutMs <= 0) return req;
+    return new Promise<TrackSummary[]>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve([]);
+      }, timeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+      req
+        .then((list) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(list);
+        })
+        .catch(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve([]);
+        });
+    });
+  };
+
+  const batches = await Promise.all(seeds.map((seed) => fetchSeed(seed)));
   const rand = options.random ?? Math.random;
   const allowNoise = Boolean(options.allowNoiseTracks);
 

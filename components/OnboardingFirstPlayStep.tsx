@@ -39,6 +39,8 @@ import {
 import { theme } from '../theme';
 
 const STARTER_TRACKS_LIMIT = 5;
+const STARTER_SEEDS_LIMIT = 2;
+const STARTER_SEED_TIMEOUT_MS = 5_000;
 const TRACK_SEARCH_DEBOUNCE_MS = 450;
 const QUICK_VIBES = ['Lo-Fi', 'Pop', 'Rock', 'MPB'] as const;
 
@@ -46,6 +48,12 @@ type StarterSource = 'taste' | 'imported' | 'quick_vibe' | 'none';
 
 export interface OnboardingFirstPlayStepProps {
   active: boolean;
+  /** Quando true, inicia o pré-carregamento em segundo plano antes de o usuário chegar nesta etapa. */
+  prefetch?: boolean;
+  /** Indica se o usuário alterou o gosto nesta sessão (evita descartar cache válido sem necessidade). */
+  tasteChanged?: boolean;
+  /** Timeout por semente (sobrescrevível em testes). */
+  seedTimeoutMs?: number;
   sourceStatus: ExtensionRuntimeStatus;
   isOffline: boolean;
   taste: OnboardingTasteProfile | null;
@@ -89,6 +97,9 @@ async function loadTracksFromImportedPlaylists(): Promise<TrackSummary[]> {
 
 export const OnboardingFirstPlayStep: React.FC<OnboardingFirstPlayStepProps> = ({
   active,
+  prefetch = false,
+  tasteChanged = false,
+  seedTimeoutMs = STARTER_SEED_TIMEOUT_MS,
   sourceStatus,
   isOffline,
   taste,
@@ -165,8 +176,10 @@ export const OnboardingFirstPlayStep: React.FC<OnboardingFirstPlayStepProps> = (
     }`;
   }, [hasImportedPlaylists, isOnlineReady, taste]);
 
+  const shouldPrepare = active || prefetch;
+
   useEffect(() => {
-    if (!active) return;
+    if (!shouldPrepare) return;
     if (loadedSignatureRef.current === inputSignature) return;
     loadedSignatureRef.current = inputSignature;
     setSelectedQuickVibe(null);
@@ -177,10 +190,11 @@ export const OnboardingFirstPlayStep: React.FC<OnboardingFirstPlayStepProps> = (
       if (hasTaste && isOnlineReady && !isExtensionRateLimitedRecently()) {
         setIsLoading(true);
         try {
-          const seeds = buildOnboardingRecommendationSeeds(taste, Date.now(), 3);
+          const seeds = buildOnboardingRecommendationSeeds(taste, Date.now(), STARTER_SEEDS_LIMIT);
           const res = await fetchPersonalizedRecommendations(seeds, new Set(), {
-            force: true,
+            force: Boolean(tasteChanged),
             limit: 10,
+            seedTimeoutMs,
             anchorSeedKeys: seeds.map((s) => s.key),
           });
           if (seq !== loadSeqRef.current) return;
@@ -218,7 +232,16 @@ export const OnboardingFirstPlayStep: React.FC<OnboardingFirstPlayStepProps> = (
     };
 
     void loadStarters();
-  }, [active, hasImportedPlaylists, hasTaste, inputSignature, isOnlineReady, taste]);
+  }, [
+    hasImportedPlaylists,
+    hasTaste,
+    inputSignature,
+    isOnlineReady,
+    seedTimeoutMs,
+    shouldPrepare,
+    taste,
+    tasteChanged,
+  ]);
 
   const handleQuickVibe = useCallback(
     async (vibe: string) => {

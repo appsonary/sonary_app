@@ -129,6 +129,7 @@ import {
   TrackArtistCredit,
   TrackSummary,
   extractDirectMediaId,
+  formatDurationSeconds,
   getExternalImportSources,
   searchTracksPage,
   getAudioStream,
@@ -386,6 +387,7 @@ import { clearStaleImportWebSessionOnBoot } from './services/importWebSession';
 import { cleanupImportReadProgressOnBoot } from './services/importReadProgress';
 import { UpdateModal } from './components/UpdateModal';
 import { OnboardingFinishResult, OnboardingFlow } from './components/OnboardingFlow';
+import type { OnboardingLocalScanResult } from './components/OnboardingLocalMediaStep';
 import {
   checkForAppUpdate,
   cleanupCachedUpdateApks,
@@ -3866,8 +3868,43 @@ export default function App() {
     setIsExternalImportVisible(true);
   };
 
+  const handleOnboardingEnableLocalMedia = async (): Promise<OnboardingLocalScanResult> => {
+    const hasPerm = await checkLocalAudioPermission();
+    const granted = hasPerm || (await requestLocalAudioPermission());
+    if (!granted) {
+      return {
+        granted: false,
+        validCount: 0,
+        tracks: [],
+        errorMessage: 'Permissão não concedida. Você pode ativar depois pela aba Baixadas.',
+      };
+    }
+    await setLocalMediaEnabled(true);
+    setLocalMediaEnabledState(true);
+    const result = await scanAndSyncLocalDeviceAudio();
+    await loadOfflineTracks();
+    void loadDiscoveryHome({ skipNetwork: true });
+    const playableTracks: TrackSummary[] = result.tracks
+      .filter((item) => !item.isCorrupted && !item.isHidden)
+      .slice(0, 5)
+      .map((item) => ({
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        duration: item.duration,
+        formattedDuration: formatDurationSeconds(item.duration),
+        thumbnailUrl: item.thumbnailUrl || '',
+      }));
+    return {
+      granted: true,
+      validCount: result.validCount,
+      tracks: playableTracks,
+    };
+  };
+
   const handleOnboardingFinish = ({
     imported,
+    localMediaActivated,
     tasteChanged,
     starterPlayback,
   }: OnboardingFinishResult) => {
@@ -3878,10 +3915,11 @@ export default function App() {
     setOnboardingMode(null);
 
     if (starterPlayback) {
-      handleTabChange('search', { skipHistory: true });
+      const isLocalStarter = isLocalDeviceTrackId(starterPlayback.track.id);
+      handleTabChange(isLocalStarter ? 'downloads' : 'search', { skipHistory: true });
       void loadDiscoveryHome({ skipNetwork: true });
       activePlaylistRef.current = {
-        type: 'search',
+        type: isLocalStarter ? 'downloads' : 'search',
         tracks: starterPlayback.list,
       };
       void handleSelectTrack(starterPlayback.track, starterPlayback.index, {
@@ -3890,7 +3928,10 @@ export default function App() {
       return;
     }
 
-    handleTabChange(imported ? 'playlists' : 'search', { skipHistory: true });
+    handleTabChange(
+      localMediaActivated ? 'downloads' : imported ? 'playlists' : 'search',
+      { skipHistory: true }
+    );
     if (tasteChanged || imported) {
       void loadDiscoveryHome();
     }
@@ -7236,6 +7277,9 @@ export default function App() {
             importJob={externalImportJob}
             onOpenSource={() => setIsExtensionModalVisible(true)}
             onOpenImport={() => void handleOnboardingOpenImport()}
+            onEnableLocalMedia={
+              Platform.OS === 'android' ? handleOnboardingEnableLocalMedia : undefined
+            }
             onFinish={handleOnboardingFinish}
             onClose={handleOnboardingClose}
           />
