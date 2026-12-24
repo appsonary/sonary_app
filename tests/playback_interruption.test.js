@@ -8,9 +8,14 @@ const AppModule = require('../App');
 const App = AppModule.default;
 const api = require('../services/api');
 const player = require('../services/player');
-const { downloadTrackFile } = require('../services/storage');
+const {
+  downloadTrackFile,
+  PLAYBACK_FALLBACK_CACHE_DIRECTORY,
+  syncAndCleanStorage,
+} = require('../services/storage');
+const fileSystemMock = require('./mocks/fileSystemMock');
 const netInfoMock = require('./mocks/netInfoMock');
-const { initDatabase, getPlaybackHistory } = require('../services/database');
+const { initDatabase, getDownloadedTracks, getPlaybackHistory } = require('../services/database');
 const {
   actAsync,
   findSearchActionButton,
@@ -79,11 +84,11 @@ async function startPlaying(positionSec = 95) {
 }
 
 /** Erro nativo: o ExoPlayer para em estado de erro, mas mantém fila, posição e playWhenReady. */
-async function failPlayback(code = NETWORK_ERROR) {
+async function failPlayback(code = NETWORK_ERROR, message = 'Source error') {
   await actAsync(async () => {
     mockPlayer.state = State.Error;
     mockPlayer.emit(Event.PlaybackState, { state: State.Error });
-    mockPlayer.emit(Event.PlaybackError, { code, message: 'Source error' });
+    mockPlayer.emit(Event.PlaybackError, { code, message });
   });
 }
 
@@ -263,15 +268,66 @@ test('Interrupção: segunda queda depois de avançar renova a URL de novo, sem 
   assert.strictEqual(mockPlayer.state, State.Playing);
 });
 
-test('Interrupção: servidor recusa a URL renovada e a faixa baixada assume sem perder fila e posição', async () => {
+test('Interrupção: servidor recusa a URL renovada e o cache temporário assume sem salvar na aba Baixadas nem assustar o usuário', async () => {
   await startPlaying(95);
   await failPlayback(HTTP_ERROR);
   await failPlayback(HTTP_ERROR);
-  await actAsync(async () => until(() => activeUrl().startsWith('file://'), 'faixa baixada'));
+  await actAsync(async () => until(() => activeUrl().startsWith('file://'), 'cache temporário'));
 
   assertQueuePreserved();
   assert.strictEqual(mockPlayer.position, 95);
   assert.strictEqual(mockPlayer.state, State.Playing);
+  assert.ok(
+    activeUrl().startsWith(PLAYBACK_FALLBACK_CACHE_DIRECTORY),
+    'Fallback deve usar diretório de cache temporário, nunca tracks/ de Baixadas'
+  );
+  const downloaded = await getDownloadedTracks();
+  assert.strictEqual(downloaded.length, 0, 'Faixa de fallback não pode aparecer na aba Baixadas');
+  const screenText = getAllText(tree.root);
+  assert.strictEqual(
+    screenText.includes('Stream bloqueado pelo servidor'),
+    false,
+    'Não deve exibir aviso técnico assustador ao usuário'
+  );
+  assert.ok(
+    screenText.includes('Ajustando o áudio para continuar tocando'),
+    'Deve exibir aviso amigável durante a recuperação'
+  );
+
+  // Limpeza no boot remove arquivos temporários antigos sem afetar downloads legítimos
+  fileSystemMock.files.set(`${PLAYBACK_FALLBACK_CACHE_DIRECTORY}stale_old.m4a`, {
+    isDirectory: false,
+    size: 1024 * 512,
+  });
+  await syncAndCleanStorage();
+  assert.strictEqual(
+    fileSystemMock.files.has(`${PLAYBACK_FALLBACK_CACHE_DIRECTORY}stale_old.m4a`),
+    false,
+    'syncAndCleanStorage deve limpar resíduos antigos do cache de fallback'
+  );
+  assert.strictEqual(
+    fileSystemMock.files.has(activeUrl()),
+    true,
+    'Arquivo temporário ativo na sessão atual não deve ser apagado durante a reprodução'
+  );
+});
+
+test('Interrupção: erros transitórios (503, 429, io-unspecified) não acionam fallback em arquivo temporário', async () => {
+  await startPlaying(80);
+  await failPlayback(HTTP_ERROR, 'Response code: 503');
+  await failPlayback(HTTP_ERROR, 'Response code: 503');
+  await actAsync(async () => new Promise((r) => setTimeout(r, 30)));
+
+  assert.match(activeUrl(), /^https:/, 'HTTP 503 deve continuar renovando stream sem baixar arquivo');
+  assert.strictEqual((await getDownloadedTracks()).length, 0);
+
+  await failPlayback('android-io-unspecified', 'Socket reset');
+  await actAsync(async () => new Promise((r) => setTimeout(r, 30)));
+  assert.match(activeUrl(), /^https:/, 'android-io-unspecified não deve acionar download de fallback');
+
+  await failPlayback(HTTP_ERROR, 'Response code: 429');
+  await actAsync(async () => new Promise((r) => setTimeout(r, 30)));
+  assert.match(activeUrl(), /^https:/, 'HTTP 429 nunca deve acionar download completo');
 });
 
 test('Interrupção: se a faixa já foi baixada, continua offline pelo arquivo local', async () => {

@@ -1,5 +1,9 @@
 /**
- * Apresentação do Sonary: carrossel de funcionalidades seguido da preparação opcional.
+ * Onboarding interativo do Sonary em 3 etapas reais:
+ * 1) Seu som (gêneros + busca opcional de artistas)
+ * 2) Suas playlists (fonte + importação externa)
+ * 3) Primeiro play (faixas reais prontas para tocar ou entrar no app)
+ *
  * É uma camada da própria tela (não um <Modal>) para que os modais de fonte e importação abram por
  * cima e o host da extensão continue montado.
  */
@@ -10,6 +14,7 @@ import {
   Animated,
   Easing,
   Image,
+  Keyboard,
   Platform,
   ScrollView,
   StatusBar,
@@ -19,40 +24,73 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import type { TrackSummary } from '../services/api';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
-import type { OnboardingMode } from '../services/onboarding';
+import {
+  hasOnboardingTasteSelections,
+  MAX_ONBOARDING_ARTISTS,
+  MAX_ONBOARDING_GENRES,
+  OnboardingArtistPick,
+  OnboardingMode,
+  OnboardingTasteProfile,
+  saveOnboardingTaste,
+} from '../services/onboarding';
 import { getEaseOutCubic, theme } from '../theme';
+import { OnboardingFirstPlayStep } from './OnboardingFirstPlayStep';
 import { OnboardingGlow } from './OnboardingGlow';
-import { ONBOARDING_SLIDES, PreviewFrame } from './OnboardingPreviews';
 import { OnboardingSetup, OnboardingSetupProps } from './OnboardingSetup';
+import { OnboardingTasteStep } from './OnboardingTasteStep';
 
 const HEADER_LOGO = require('../assets/brand-logo-header.png');
 const ANDROID_STATUS_BAR_HEIGHT = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0;
-const SETUP_PAGE = ONBOARDING_SLIDES.length;
-const PAGE_COUNT = SETUP_PAGE + 1;
-/** Uma cor por etapa; a preparação volta ao vermelho da marca. */
-const PAGE_GLOWS = [...ONBOARDING_SLIDES.map((slide) => slide.glow), ONBOARDING_SLIDES[0].glow];
-/** Cabeçalho, textos, botão e respiros: o que sobra da tela é da miniatura. */
-const CHROME_HEIGHT = 420;
-const CONTINUE_AREA_HEIGHT = 76;
+const STEP_TASTE = 0;
+const STEP_SETUP = 1;
+const STEP_FIRST_PLAY = 2;
+const PAGE_COUNT = 3;
+const GLOW_LAYERS = [
+  { color: '#8F0011', outputRange: [1, 0, 0] },
+  { color: '#1DB954', outputRange: [0, 1, 0] },
+  { color: '#5B21B6', outputRange: [0, 0, 1] },
+] as const;
 const FADE_MS = 220;
 
-export interface OnboardingFlowProps extends Omit<OnboardingSetupProps, 'active'> {
+export interface OnboardingFinishResult {
+  imported: boolean;
+  tasteChanged?: boolean;
+  starterPlayback?: {
+    track: TrackSummary;
+    list: TrackSummary[];
+    index: number;
+  };
+}
+
+export interface OnboardingFlowProps extends Omit<OnboardingSetupProps, 'active' | 'onNext'> {
   mode: OnboardingMode;
-  /** Voltar na primeira tela quando o onboarding foi aberto pelo menu. */
-  onClose: () => void;
+  initialTaste?: OnboardingTasteProfile | null;
+  onFinish: (result: OnboardingFinishResult) => void;
+  /** Voltar na primeira tela ou botão Fechar quando aberto pelo menu ("Personalizar experiência"). */
+  onClose: (tasteChanged?: boolean) => void;
 }
 
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   mode,
+  initialTaste = null,
   onClose,
   onFinish,
   ...setupProps
 }) => {
   const { width, height } = useWindowDimensions();
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(STEP_TASTE);
   const [reduceMotion, setReduceMotion] = useState(false);
-  const pageRef = useRef(0);
+  const [selectedGenres, setSelectedGenres] = useState<string[]>(() => initialTaste?.genres ?? []);
+  const [selectedArtists, setSelectedArtists] = useState<OnboardingArtistPick[]>(
+    () => initialTaste?.artists ?? []
+  );
+  const [savedTaste, setSavedTaste] = useState<OnboardingTasteProfile | null>(initialTaste);
+  const [hasImported, setHasImported] = useState(false);
+
+  const pageRef = useRef(STEP_TASTE);
+  const tasteChangedRef = useRef(false);
   const isLeavingRef = useRef(false);
   const pagerRef = useRef<ScrollView>(null);
   const scrollX = useRef(new Animated.Value(0)).current;
@@ -94,6 +132,9 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   const selectPage = (next: number): number => {
     const target = Math.max(0, Math.min(PAGE_COUNT - 1, next));
+    if (target !== pageRef.current) {
+      Keyboard?.dismiss?.();
+    }
     pageRef.current = target;
     setPage(target);
     return target;
@@ -107,6 +148,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const leave = (afterExit: () => void) => {
     if (isLeavingRef.current) return;
     isLeavingRef.current = true;
+    Keyboard?.dismiss?.();
     fadeTo(0, afterExit);
   };
 
@@ -120,24 +162,84 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       }
       // Na primeira execução o Android sai do app e o onboarding continua pendente
       if (mode === 'first_run') return false;
-      leave(onClose);
+      leave(() => onClose(tasteChangedRef.current));
       return true;
     },
     BACK_PRIORITY.ONBOARDING
   );
 
-  const previewHeight = Math.round(Math.max(230, Math.min(540, height - CHROME_HEIGHT)));
-  const aroundPage = (index: number, outputRange: number[]) =>
-    scrollX.interpolate({
-      inputRange: [(index - 1) * width, index * width, (index + 1) * width],
-      outputRange,
-      extrapolate: 'clamp',
+  const handleToggleGenre = useCallback((genre: string) => {
+    tasteChangedRef.current = true;
+    setSelectedGenres((prev) => {
+      if (prev.includes(genre)) return prev.filter((item) => item !== genre);
+      if (prev.length >= MAX_ONBOARDING_GENRES) return prev;
+      return [...prev, genre];
     });
+  }, []);
+
+  const handleToggleArtist = useCallback((artist: OnboardingArtistPick) => {
+    tasteChangedRef.current = true;
+    setSelectedArtists((prev) => {
+      if (prev.some((item) => item.key === artist.key)) {
+        return prev.filter((item) => item.key !== artist.key);
+      }
+      if (prev.length >= MAX_ONBOARDING_ARTISTS) return prev;
+      return [...prev, artist];
+    });
+  }, []);
+
+  const persistTasteDraft = useCallback(async (): Promise<OnboardingTasteProfile | null> => {
+    const hasSelections = selectedGenres.length > 0 || selectedArtists.length > 0;
+    if (!tasteChangedRef.current && !hasSelections) return savedTaste;
+    try {
+      const saved = await saveOnboardingTaste({
+        genres: selectedGenres,
+        artists: selectedArtists,
+      });
+      const next = hasOnboardingTasteSelections(saved) ? saved : null;
+      setSavedTaste(next);
+      return next;
+    } catch {
+      return savedTaste;
+    }
+  }, [savedTaste, selectedArtists, selectedGenres]);
+
+  const handleTasteContinue = useCallback(() => {
+    void persistTasteDraft();
+    goToPage(STEP_SETUP);
+  }, [persistTasteDraft]);
+
+  const handleTasteSkip = useCallback(() => {
+    goToPage(STEP_SETUP);
+  }, []);
+
+  const handleSetupNext = useCallback((result: { imported: boolean }) => {
+    if (result.imported) setHasImported(true);
+    goToPage(STEP_FIRST_PLAY);
+  }, []);
+
+  const effectiveImported =
+    hasImported ||
+    setupProps.importJob?.status === 'running' ||
+    setupProps.importJob?.status === 'paused_offline' ||
+    (setupProps.importJob?.playlistsImported ?? 0) > 0;
+
+  const activeTaste: OnboardingTasteProfile | null =
+    selectedGenres.length > 0 || selectedArtists.length > 0
+      ? {
+          genres: selectedGenres,
+          artists: selectedArtists,
+          updatedAt: savedTaste?.updatedAt || Date.now(),
+        }
+      : null;
+
   const hiddenUnless = (isCurrent: boolean) =>
     ({
       importantForAccessibility: isCurrent ? 'auto' : 'no-hide-descendants',
       accessibilityElementsHidden: !isCurrent,
     }) as const;
+
+  const glowInputRange = [0, width, width * 2];
 
   return (
     <Animated.View
@@ -145,10 +247,19 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
       testID="onboarding-flow"
       accessibilityViewIsModal
     >
-      {PAGE_GLOWS.map((color, index) => (
+      {GLOW_LAYERS.map(({ color, outputRange }) => (
         <Animated.View
-          key={index}
-          style={[styles.glowLayer, { opacity: aroundPage(index, [0, 1, 0]) }]}
+          key={color}
+          style={[
+            styles.glowLayer,
+            {
+              opacity: scrollX.interpolate({
+                inputRange: glowInputRange,
+                outputRange: [...outputRange],
+                extrapolate: 'clamp',
+              }),
+            },
+          ]}
           pointerEvents="none"
           testID="onboarding-glow"
         >
@@ -174,16 +285,19 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <View key={index} style={[styles.dot, index === page && styles.dotActive]} />
           ))}
         </View>
-        {page < SETUP_PAGE ? (
+        {mode === 'replay' ? (
           <TouchableOpacity
             style={styles.skipBtn}
-            onPress={() => goToPage(SETUP_PAGE)}
+            onPress={() => {
+              if (tasteChangedRef.current) void persistTasteDraft();
+              leave(() => onClose(tasteChangedRef.current));
+            }}
             activeOpacity={0.7}
             accessibilityRole="button"
-            accessibilityLabel="Pular apresentação"
-            testID="onboarding-skip"
+            accessibilityLabel="Fechar personalização"
+            testID="onboarding-close"
           >
-            <Text style={styles.skipText}>Pular</Text>
+            <Text style={styles.skipText}>Fechar</Text>
           </TouchableOpacity>
         ) : (
           <View style={styles.skipBtn} />
@@ -202,84 +316,66 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         onScroll={Animated.event([{ nativeEvent: { contentOffset: { x: scrollX } } }], {
           useNativeDriver: true,
         })}
-        onMomentumScrollEnd={(event: { nativeEvent: { contentOffset: { x: number } } }) =>
-          selectPage(Math.round(event.nativeEvent.contentOffset.x / Math.max(1, width)))
-        }
+        onMomentumScrollEnd={(event: { nativeEvent: { contentOffset: { x: number } } }) => {
+          const next = Math.round(event.nativeEvent.contentOffset.x / Math.max(1, width));
+          if (pageRef.current === STEP_TASTE && next > STEP_TASTE && tasteChangedRef.current) {
+            void persistTasteDraft();
+          }
+          selectPage(next);
+        }}
         testID="onboarding-pager"
       >
-        {ONBOARDING_SLIDES.map(({ id, title, body, glow, Preview }, index) => (
-          <View
-            key={id}
-            style={[styles.page, { width }]}
-            {...hiddenUnless(index === page)}
-            testID={`onboarding-slide-${id}`}
-          >
-            <ScrollView
-              contentContainerStyle={styles.slideContent}
-              showsVerticalScrollIndicator={false}
-              nestedScrollEnabled
-            >
-              <Animated.View
-                style={[
-                  styles.previewBox,
-                  !reduceMotion && {
-                    opacity: aroundPage(index, [0, 1, 0]),
-                    transform: [
-                      { translateX: aroundPage(index, [width * 0.18, 0, -width * 0.18]) },
-                    ],
-                  },
-                ]}
-                {...hiddenUnless(false)}
-                pointerEvents="none"
-              >
-                <PreviewFrame height={previewHeight}>
-                  <Preview glow={glow} />
-                </PreviewFrame>
-              </Animated.View>
-              <View style={styles.texts}>
-                <Text style={styles.title} accessibilityRole="header">
-                  {title}
-                </Text>
-                <Text style={styles.body}>{body}</Text>
-              </View>
-            </ScrollView>
-          </View>
-        ))}
-        <View style={{ width }} {...hiddenUnless(page === SETUP_PAGE)}>
+        <View style={{ width }} {...hiddenUnless(page === STEP_TASTE)}>
+          <OnboardingTasteStep
+            active={page === STEP_TASTE}
+            sourceStatus={setupProps.sourceStatus}
+            isOffline={setupProps.isOffline}
+            selectedGenres={selectedGenres}
+            selectedArtists={selectedArtists}
+            onToggleGenre={handleToggleGenre}
+            onToggleArtist={handleToggleArtist}
+            onContinue={handleTasteContinue}
+            onSkipStep={handleTasteSkip}
+          />
+        </View>
+
+        <View style={{ width }} {...hiddenUnless(page === STEP_SETUP)}>
           <OnboardingSetup
             {...setupProps}
-            active={page === SETUP_PAGE}
-            onFinish={(result) => leave(() => onFinish(result))}
+            active={page === STEP_SETUP}
+            onNext={handleSetupNext}
+          />
+        </View>
+
+        <View style={{ width }} {...hiddenUnless(page === STEP_FIRST_PLAY)}>
+          <OnboardingFirstPlayStep
+            active={page === STEP_FIRST_PLAY}
+            sourceStatus={setupProps.sourceStatus}
+            isOffline={setupProps.isOffline}
+            taste={activeTaste}
+            hasImportedPlaylists={effectiveImported}
+            onPlayTrack={(track, list, index) => {
+              if (tasteChangedRef.current) void persistTasteDraft();
+              leave(() =>
+                onFinish({
+                  imported: effectiveImported,
+                  tasteChanged: tasteChangedRef.current,
+                  starterPlayback: { track, list, index },
+                })
+              );
+            }}
+            onFinishSilent={() => {
+              if (tasteChangedRef.current) void persistTasteDraft();
+              leave(() =>
+                onFinish({
+                  imported: effectiveImported,
+                  tasteChanged: tasteChangedRef.current,
+                })
+              );
+            }}
           />
         </View>
       </Animated.ScrollView>
-
-      <Animated.View
-        style={[
-          styles.continueArea,
-          {
-            opacity: scrollX.interpolate({
-              inputRange: [(SETUP_PAGE - 1) * width, (SETUP_PAGE - 0.5) * width],
-              outputRange: [1, 0],
-              extrapolate: 'clamp',
-            }),
-          },
-        ]}
-        pointerEvents={page < SETUP_PAGE ? 'box-none' : 'none'}
-        {...hiddenUnless(page < SETUP_PAGE)}
-      >
-        <TouchableOpacity
-          style={styles.continueBtn}
-          onPress={() => goToPage(pageRef.current + 1)}
-          disabled={page >= SETUP_PAGE}
-          activeOpacity={0.85}
-          accessibilityRole="button"
-          accessibilityLabel="Continuar"
-          testID="onboarding-continue"
-        >
-          <Text style={styles.continueText}>Continuar</Text>
-        </TouchableOpacity>
-      </Animated.View>
     </Animated.View>
   );
 };
@@ -306,51 +402,4 @@ const styles = StyleSheet.create({
   skipBtn: { width: 84, minHeight: 48, alignItems: 'flex-end', justifyContent: 'center' },
   skipText: { color: theme.colors.textSecondary, fontSize: 15, fontWeight: '600' },
   pager: { flex: 1 },
-  page: { paddingBottom: CONTINUE_AREA_HEIGHT },
-  slideContent: {
-    flexGrow: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 28,
-    paddingVertical: 12,
-  },
-  previewBox: { alignItems: 'center', marginBottom: 26 },
-  // Altura de 2 + 2 linhas: a miniatura não muda de lugar entre as etapas
-  texts: { alignItems: 'center', minHeight: 118 },
-  title: {
-    color: theme.colors.textPrimary,
-    fontSize: 26,
-    lineHeight: 32,
-    fontWeight: '700',
-    letterSpacing: -0.4,
-    textAlign: 'center',
-    maxWidth: 400,
-  },
-  body: {
-    color: theme.colors.textSecondary,
-    fontSize: 15,
-    lineHeight: 22,
-    textAlign: 'center',
-    marginTop: 10,
-    maxWidth: 360,
-  },
-  continueArea: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: CONTINUE_AREA_HEIGHT,
-    paddingHorizontal: 24,
-    alignItems: 'center',
-  },
-  continueBtn: {
-    width: '100%',
-    maxWidth: 412,
-    minHeight: 52,
-    borderRadius: 26,
-    backgroundColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  continueText: { color: '#030303', fontSize: 16, fontWeight: '700' },
 });

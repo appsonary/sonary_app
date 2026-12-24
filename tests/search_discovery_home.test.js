@@ -1017,3 +1017,77 @@ test('App integration: hidrata "Para você" automaticamente quando o MediaProvid
     registerMediaProvider(prevProvider);
   }
 });
+
+test('SearchDiscovery: gosto do onboarding preenche Dia 1 e cede espaço naturalmente ao histórico real', async () => {
+  const now = 1_750_000_000_000;
+  const onboardingTaste = {
+    genres: ['MPB', 'Lo-Fi'],
+    artists: [
+      { key: 'djavan', name: 'Djavan', channelId: 'UC_djavan', avatarUrl: 'https://cdn.example.com/dj.jpg' },
+    ],
+    updatedAt: now,
+  };
+
+  // Dia 1 sem histórico: artistas e sementes vêm do onboarding
+  const day1Artists = computeFavoriteArtists([], [], {}, now, 8, undefined, onboardingTaste);
+  assert.strictEqual(day1Artists.length, 1);
+  assert.strictEqual(day1Artists[0].name, 'Djavan');
+  assert.strictEqual(day1Artists[0].avatarUrl, 'https://cdn.example.com/dj.jpg');
+
+  const day1Seeds = selectRecommendationSeeds([], [], now, 4, undefined, { onboardingTaste });
+  assert.strictEqual(day1Seeds.length, 3);
+  assert.strictEqual(day1Seeds[0].seedSource, 'onboarding_artist');
+  assert.strictEqual(day1Seeds[1].seedSource, 'onboarding_genre');
+  assert.strictEqual(day1Seeds[2].seedSource, 'onboarding_genre');
+
+  const day1Anchors = getAnchorRecommendationSeedKeys([], [], now, 3, undefined, { onboardingTaste });
+  assert.deepStrictEqual(day1Anchors, [
+    'onboarding_artist:djavan',
+    'onboarding_genre:mpb',
+    'onboarding_genre:lo-fi',
+  ]);
+
+  // Busca de recomendações resolve sementes de artista e gênero do onboarding
+  const prevProvider = getMediaProvider();
+  registerMediaProvider({
+    ...prevProvider,
+    async getArtistRadio(artistName) {
+      return {
+        seedId: 'art',
+        title: artistName,
+        tracks: [
+          { id: 'ob_a1', title: 'Sina', artist: 'Djavan', duration: 240, formattedDuration: '4:00', thumbnailUrl: 'https://ex/1.jpg' },
+          { id: 'ob_a2', title: 'Oceano', artist: 'Gilberto Gil', duration: 220, formattedDuration: '3:40', thumbnailUrl: 'https://ex/2.jpg' },
+        ],
+      };
+    },
+    async searchTracks(q) {
+      return [
+        { id: `ob_g_${q}`, title: `${q} Vibes`, artist: `${q} Band`, duration: 210, formattedDuration: '3:30', thumbnailUrl: 'https://ex/3.jpg' },
+      ];
+    },
+  });
+  try {
+    const reco = await fetchPersonalizedRecommendations(day1Seeds, new Set(), { force: true, nowMs: now });
+    assert.ok(reco.tracks.length >= 3);
+  } finally {
+    registerMediaProvider(prevProvider);
+  }
+
+  // Após ouvir 4 artistas reais distintos, as sementes de onboarding saem naturalmente
+  const realHistory = [
+    { id: 'h1', trackId: 't1', title: 'Song 1', artist: 'Real Artist 1', duration: 200, thumbnailUrl: '', playedAt: now - 1000, playCount: 4 },
+    { id: 'h2', trackId: 't2', title: 'Song 2', artist: 'Real Artist 2', duration: 200, thumbnailUrl: '', playedAt: now - 2000, playCount: 3 },
+    { id: 'h3', trackId: 't3', title: 'Song 3', artist: 'Real Artist 3', duration: 200, thumbnailUrl: '', playedAt: now - 3000, playCount: 3 },
+    { id: 'h4', trackId: 't4', title: 'Song 4', artist: 'Real Artist 4', duration: 200, thumbnailUrl: '', playedAt: now - 4000, playCount: 2 },
+  ];
+  const maturedSeeds = selectRecommendationSeeds(realHistory, [], now, 4, undefined, { onboardingTaste });
+  assert.strictEqual(maturedSeeds.length, 4);
+  assert.strictEqual(
+    maturedSeeds.some((s) => s.seedSource === 'onboarding_artist' || s.seedSource === 'onboarding_genre'),
+    false,
+    'com 4 sementes reais, o onboarding não deve mais ocupar slots'
+  );
+  const maturedArtists = computeFavoriteArtists(realHistory, [], {}, now, 8, undefined, onboardingTaste);
+  assert.strictEqual(maturedArtists[0].name, 'Real Artist 1');
+});

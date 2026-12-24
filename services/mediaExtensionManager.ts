@@ -38,6 +38,7 @@ export const MAX_EXTERNAL_IMPORT_SCRIPT_BYTES = 512 * 1024; // 512 KB
 const MAX_IMPORT_ICON_BASE64_CHARS = 32 * 1024; // ~24 KB binário
 const PNG_BASE64_REGEX = /^iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/;
 const DEFAULT_EXTENSION_FETCH_TIMEOUT_MS = 10_000;
+export const EXTENSION_RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 const ALLOWED_GITHUB_ORIGIN_HOSTS = new Set([
   'github.com',
@@ -142,6 +143,14 @@ let defaultProviderUrlOverrideForTest: string | null = null;
 let defaultProviderBootstrapPromise: Promise<boolean> | null = null;
 let defaultProviderBootstrapEpoch = 0;
 let appUpdateSyncPromise: Promise<ExtensionAppUpdateSyncResult> | null = null;
+let lastExtensionRateLimitAt = 0;
+
+/** Indica se o firewall da extensão observou HTTP 429 recentemente (trava anti-retry em rate limit). */
+export function isExtensionRateLimitedRecently(
+  windowMs: number = EXTENSION_RATE_LIMIT_COOLDOWN_MS
+): boolean {
+  return lastExtensionRateLimitAt > 0 && Date.now() - lastExtensionRateLimitAt < windowMs;
+}
 
 /**
  * Lê a URL de fonte padrão injetada em tempo de build (`EXPO_PUBLIC_DEFAULT_PROVIDER_URL`).
@@ -206,6 +215,7 @@ export function resetExtensionManagerForTest(): void {
   defaultProviderBootstrapPromise = null;
   appUpdateSyncPromise = null;
   defaultProviderUrlOverrideForTest = null;
+  lastExtensionRateLimitAt = 0;
   setInstalledExtensionLetterboxSubstrings(null);
   setInstalledExtensionRangeParamHosts(null);
   setMediaProviderBooting(false);
@@ -1253,6 +1263,10 @@ export async function executeExtensionFetch(
     const bodyText = await response.text();
     if (bodyText.length > MAX_FETCH_RESPONSE_BYTES) {
       throw new Error('Resposta excedeu o limite máximo permitido pela sandbox.');
+    }
+
+    if (response.status === 429) {
+      lastExtensionRateLimitAt = Date.now();
     }
 
     reportNetworkSample({

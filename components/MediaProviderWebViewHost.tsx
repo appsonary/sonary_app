@@ -57,7 +57,9 @@ import {
   setMediaProviderBooting,
 } from '../services/mediaProvider';
 
-const RPC_TIMEOUT_MS = 15_000;
+export const RPC_TIMEOUT_MS = 15_000;
+export const RPC_ACTIVE_MAX_TIMEOUT_MS = 30_000;
+export const SILENT_RPC_PROBE_DELAY_MS = 5_000;
 const BOOT_DEFER_MS = 250;
 export const READY_TIMEOUT_MS = 10_000;
 const PING_TIMEOUT_MS = 1200;
@@ -68,8 +70,16 @@ const MAX_AUTO_RECOVERIES_PER_WINDOW = 5;
 const AUTO_RECOVERY_WINDOW_MS = 60_000;
 const CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY = 2;
 
+export interface WebViewRpcCallOptions {
+  replayed?: boolean;
+}
+
 export interface WebViewRpcBridgeHandle {
-  callMethod: <T = unknown>(method: string, args: unknown[]) => Promise<T>;
+  callMethod: <T = unknown>(
+    method: string,
+    args: unknown[],
+    options?: WebViewRpcCallOptions
+  ) => Promise<T>;
   ping: (timeoutMs?: number) => Promise<boolean>;
   isReady: () => boolean;
   getLastSandboxActivityAt: () => number;
@@ -78,9 +88,14 @@ export interface WebViewRpcBridgeHandle {
 }
 
 interface PendingRpc {
+  method: string;
+  args: unknown[];
+  sentAt: number;
+  replayed: boolean;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: BackgroundTimerHandle;
+  probeTimer: BackgroundTimerHandle | null;
 }
 
 /**
@@ -373,8 +388,15 @@ export function createWebViewProviderBridge(options: {
   onUnresponsive?: (reason: string) => void;
   onRpcSuccess?: () => void;
   beforeCall?: () => Promise<void> | null;
-  onCallWhileDisposed?: <T = unknown>(method: string, args: unknown[]) => Promise<T> | null;
+  onCallWhileDisposed?: <T = unknown>(
+    method: string,
+    args: unknown[],
+    options?: WebViewRpcCallOptions
+  ) => Promise<T> | null;
   rpcTimeoutMs?: number;
+  rpcMaxTimeoutMs?: number;
+  silentProbeDelayMs?: number;
+  silentProbePingTimeoutMs?: number;
 }): { provider: MediaProvider; bridge: WebViewRpcBridgeHandle } {
   const {
     manifest,
@@ -387,6 +409,9 @@ export function createWebViewProviderBridge(options: {
     onCallWhileDisposed,
   } = options;
   const timeoutMs = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS;
+  const maxTimeoutMs = Math.max(timeoutMs, options.rpcMaxTimeoutMs ?? timeoutMs * 2);
+  const silentProbeDelayMs = options.silentProbeDelayMs ?? 0;
+  const silentProbePingTimeoutMs = options.silentProbePingTimeoutMs ?? PING_TIMEOUT_MS;
 
   let rpcSeq = 1;
   let pingSeq = 1;
@@ -394,6 +419,7 @@ export function createWebViewProviderBridge(options: {
   let disposed = false;
   let lastSandboxActivityAt = 0;
   let consecutiveSilentTimeouts = 0;
+  let silentProbeInFlight = false;
   const pendingRpcs = new Map<string, PendingRpc>();
   const pendingPings = new Map<string, { resolve: (ok: boolean) => void; timer: BackgroundTimerHandle }>();
   const activeFetchControllers = new Map<string, AbortController>();
@@ -401,6 +427,7 @@ export function createWebViewProviderBridge(options: {
   const queuedBeforeReady: Array<{
     method: string;
     args: unknown[];
+    replayed: boolean;
     dispatch: () => void;
     resolve: (value: unknown) => void;
     reject: (err: Error) => void;
@@ -408,10 +435,15 @@ export function createWebViewProviderBridge(options: {
 
   const syncHelpers = createDeclarativeSyncHelpers(manifest.syncRules);
 
-  const callMethod = <T = unknown>(method: string, args: unknown[]): Promise<T> => {
+  const callMethod = <T = unknown>(
+    method: string,
+    args: unknown[],
+    callOptions?: WebViewRpcCallOptions
+  ): Promise<T> => {
+    const replayed = Boolean(callOptions?.replayed);
     const runCall = (): Promise<T> => {
       if (disposed) {
-        const forwarded = onCallWhileDisposed?.<T>(method, args);
+        const forwarded = onCallWhileDisposed?.<T>(method, args, { replayed });
         if (forwarded) return forwarded;
         return Promise.reject(new Error('Runtime da extensão foi encerrado.'));
       }
@@ -419,7 +451,7 @@ export function createWebViewProviderBridge(options: {
       return new Promise<T>((resolve, reject) => {
         const dispatch = () => {
           if (disposed) {
-            const forwarded = onCallWhileDisposed?.<T>(method, args);
+            const forwarded = onCallWhileDisposed?.<T>(method, args, { replayed });
             if (forwarded) {
               forwarded.then(resolve, reject);
               return;
@@ -429,8 +461,42 @@ export function createWebViewProviderBridge(options: {
           }
           const id = `r_${rpcSeq++}`;
           const sentAt = Date.now();
-          const timer = scheduleBackgroundTimer(() => {
+          let lastCheckAt = sentAt;
+          const hardDeadline = sentAt + maxTimeoutMs;
+
+          const entry: PendingRpc = {
+            method,
+            args,
+            sentAt,
+            replayed,
+            resolve: (val) => resolve(val as T),
+            reject,
+            timer: null as unknown as BackgroundTimerHandle,
+            probeTimer: null,
+          };
+
+          const onTimeoutTick = () => {
+            if (!pendingRpcs.has(id)) return;
+            const now = Date.now();
+            // Se a sandbox segue ativa (fetch em voo ou atividade recente), estende até o teto sem duplicar requisições
+            const isActivelyWorking =
+              now < hardDeadline &&
+              (activeFetchControllers.size > 0 ||
+                (lastSandboxActivityAt > lastCheckAt &&
+                  now - lastSandboxActivityAt < timeoutMs / 2));
+            if (isActivelyWorking) {
+              lastCheckAt = now;
+              const nextDelay = Math.max(1, Math.min(timeoutMs, hardDeadline - now));
+              entry.timer = scheduleBackgroundTimer(onTimeoutTick, nextDelay);
+              return;
+            }
+
             pendingRpcs.delete(id);
+            if (entry.probeTimer) {
+              cancelBackgroundTimer(entry.probeTimer);
+              entry.probeTimer = null;
+            }
+            const reportedMs = lastCheckAt > sentAt ? maxTimeoutMs : timeoutMs;
             // Só conta como WebView morta/congelada quando não houve nenhuma atividade do sandbox após o envio
             if (lastSandboxActivityAt < sentAt) {
               consecutiveSilentTimeouts += 1;
@@ -439,19 +505,49 @@ export function createWebViewProviderBridge(options: {
                 onUnresponsive?.(`WebView sem resposta após ${CONSECUTIVE_SILENT_TIMEOUTS_FOR_RECOVERY} timeouts (${method})`);
               }
             }
-            reject(new Error(`Timeout (${timeoutMs}ms) ao executar "${method}" na extensão.`));
-          }, timeoutMs);
+            reject(new Error(`Timeout (${reportedMs}ms) ao executar "${method}" na extensão.`));
+          };
 
-          pendingRpcs.set(id, {
-            resolve: (val) => resolve(val as T),
-            reject,
-            timer,
-          });
+          entry.timer = scheduleBackgroundTimer(onTimeoutTick, timeoutMs);
+
+          // Sonda local leve (zero tráfego HTTP) se a WebView ficar totalmente muda após o disparo
+          if (silentProbeDelayMs > 0 && silentProbeDelayMs < timeoutMs) {
+            entry.probeTimer = scheduleBackgroundTimer(() => {
+              entry.probeTimer = null;
+              if (
+                disposed ||
+                !pendingRpcs.has(id) ||
+                silentProbeInFlight ||
+                lastSandboxActivityAt >= sentAt ||
+                activeFetchControllers.size > 0
+              ) {
+                return;
+              }
+              silentProbeInFlight = true;
+              void ping(silentProbePingTimeoutMs).then((alive) => {
+                silentProbeInFlight = false;
+                if (
+                  !alive &&
+                  !disposed &&
+                  pendingRpcs.has(id) &&
+                  lastSandboxActivityAt < sentAt &&
+                  activeFetchControllers.size === 0
+                ) {
+                  onUnresponsive?.(`silent_rpc_ping_timeout (${method})`);
+                }
+              });
+            }, silentProbeDelayMs);
+          }
+
+          pendingRpcs.set(id, entry);
 
           try {
             sendToSandbox({ type: 'rpc_call', id, method, args });
           } catch (err) {
-            cancelBackgroundTimer(timer);
+            cancelBackgroundTimer(entry.timer);
+            if (entry.probeTimer) {
+              cancelBackgroundTimer(entry.probeTimer);
+            }
             pendingRpcs.delete(id);
             reject(err instanceof Error ? err : new Error(String(err)));
           }
@@ -463,6 +559,7 @@ export function createWebViewProviderBridge(options: {
           queuedBeforeReady.push({
             method,
             args,
+            replayed,
             dispatch,
             resolve: (val) => resolve(val as T),
             reject,
@@ -583,6 +680,9 @@ export function createWebViewProviderBridge(options: {
       const pending = pendingRpcs.get(msg.id);
       if (pending) {
         cancelBackgroundTimer(pending.timer);
+        if (pending.probeTimer) {
+          cancelBackgroundTimer(pending.probeTimer);
+        }
         pendingRpcs.delete(msg.id);
         onRpcSuccess?.();
         pending.resolve(msg.result);
@@ -594,6 +694,9 @@ export function createWebViewProviderBridge(options: {
       const pending = pendingRpcs.get(msg.id);
       if (pending) {
         cancelBackgroundTimer(pending.timer);
+        if (pending.probeTimer) {
+          cancelBackgroundTimer(pending.probeTimer);
+        }
         pendingRpcs.delete(msg.id);
         pending.reject(reconstructRpcError((msg.error || {}) as Record<string, any>));
       }
@@ -618,11 +721,13 @@ export function createWebViewProviderBridge(options: {
       void executeExtensionFetch(reqUrl, reqInit, undefined, manifest.allowedHosts, fetchController.signal)
         .then((payload) => {
           if (!disposed) {
+            lastSandboxActivityAt = Date.now();
             sendToSandbox({ type: 'http_fetch_result', id: reqId, payload });
           }
         })
         .catch((err: unknown) => {
           if (!disposed) {
+            lastSandboxActivityAt = Date.now();
             sendToSandbox({
               type: 'http_fetch_error',
               id: reqId,
@@ -646,7 +751,9 @@ export function createWebViewProviderBridge(options: {
     disposed = true;
     const pendingQueued = queuedBeforeReady.splice(0, queuedBeforeReady.length);
     for (const entry of pendingQueued) {
-      const forwarded = onCallWhileDisposed?.(entry.method, entry.args);
+      const forwarded = onCallWhileDisposed?.(entry.method, entry.args, {
+        replayed: entry.replayed,
+      });
       if (forwarded) {
         forwarded.then(entry.resolve, entry.reject);
       } else {
@@ -655,7 +762,19 @@ export function createWebViewProviderBridge(options: {
     }
     for (const [, pending] of pendingRpcs) {
       cancelBackgroundTimer(pending.timer);
-      pending.reject(new Error(reason));
+      if (pending.probeTimer) {
+        cancelBackgroundTimer(pending.probeTimer);
+      }
+      // Replay único somente quando a sandbox congelou antes de enviar qualquer mensagem/fetch (zero duplicação HTTP)
+      const forwarded =
+        lastSandboxActivityAt < pending.sentAt && !pending.replayed
+          ? onCallWhileDisposed?.(pending.method, pending.args, { replayed: true })
+          : null;
+      if (forwarded) {
+        forwarded.then(pending.resolve, pending.reject);
+      } else {
+        pending.reject(new Error(reason));
+      }
     }
     pendingRpcs.clear();
     for (const [, pending] of pendingPings) {
@@ -1091,6 +1210,8 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
 
     const { provider, bridge } = createWebViewProviderBridge({
       manifest,
+      rpcMaxTimeoutMs: RPC_ACTIVE_MAX_TIMEOUT_MS,
+      silentProbeDelayMs: SILENT_RPC_PROBE_DELAY_MS,
       sendToSandbox: (msg) => {
         const serialized = JSON.stringify(msg);
         webViewRef.current?.injectJavaScript(
@@ -1101,10 +1222,16 @@ export const MediaProviderWebViewHost: React.FC<MediaProviderWebViewHostProps> =
         const gate = resumeGateRef.current;
         return gate && !gate.settled ? gate.promise : null;
       },
-      onCallWhileDisposed: <T,>(method: string, args: unknown[]) => {
+      onCallWhileDisposed: <T,>(
+        method: string,
+        args: unknown[],
+        callOptions?: WebViewRpcCallOptions
+      ) => {
         const gate = recoveryGateRef.current;
         if (!gate || gate.settled) return null;
-        return gate.promise.then((nextBridge) => nextBridge.callMethod<T>(method, args));
+        return gate.promise.then((nextBridge) =>
+          nextBridge.callMethod<T>(method, args, callOptions)
+        );
       },
       onRpcSuccess: () => {
         bgRecoveryAttemptedRef.current = false;

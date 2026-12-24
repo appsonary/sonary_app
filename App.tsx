@@ -156,6 +156,7 @@ import {
   getExtensionManagerSnapshot,
   hydrateExtensionBundleAndVerify,
   hydrateExtensionMetadataFast,
+  isExtensionRateLimitedRecently,
   subscribeExtensionManager,
   syncExtensionAfterAppUpdate,
   validateExternalImportSource,
@@ -213,7 +214,7 @@ import {
   startFirstAudioProbe,
 } from './services/playbackTimeline';
 import {
-  downloadTrackFile,
+  downloadTrackToTempCache,
   DownloadCancelledError,
   isTrackDownloaded,
   getLocalTrackUri,
@@ -312,8 +313,11 @@ import {
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
 import {
   completeOnboarding,
+  loadOnboardingTaste,
   ONBOARDING_STATE_KEY,
+  ONBOARDING_TASTE_KEY,
   OnboardingMode,
+  OnboardingTasteProfile,
   prepareOnboarding,
 } from './services/onboarding';
 import {
@@ -381,7 +385,7 @@ import {
 import { clearStaleImportWebSessionOnBoot } from './services/importWebSession';
 import { cleanupImportReadProgressOnBoot } from './services/importReadProgress';
 import { UpdateModal } from './components/UpdateModal';
-import { OnboardingFlow } from './components/OnboardingFlow';
+import { OnboardingFinishResult, OnboardingFlow } from './components/OnboardingFlow';
 import {
   checkForAppUpdate,
   cleanupCachedUpdateApks,
@@ -416,6 +420,10 @@ const WEAK_CONNECTION_TOAST_MESSAGE = 'Conexão fraca — o áudio pode demorar 
 const RECONNECTED_TOAST_MESSAGE = 'Conexão restabelecida';
 const DEFAULT_POST_PLAY_QUEUE_DELAY_MS = 450;
 const PLAYER_SPINNER_DELAY_MS = 250;
+const DEFAULT_SEARCH_RETRY_BACKOFF_MS = 1500;
+const SEARCH_RETRY_MAX_ELAPSED_MS = 20_000;
+const SEARCH_RATE_LIMIT_ERROR_REGEX = /\b429\b|rate[\s_-]?limit|too many requests/i;
+const SEARCH_TIMEOUT_ERROR_REGEX = /timeout|timed out/i;
 
 /** Esperas entre tentativas de retomar um stream interrompido quando o aparelho se diz online. */
 const INTERRUPTED_RETRY_DELAYS_MS = [2000, 5000, 10_000, 20_000];
@@ -541,6 +549,44 @@ export function setPostPlayQueueDelayForTest(ms: number | null): void {
   postPlayQueueDelayOverrideMs = ms;
 }
 
+let searchRetryDelayOverrideMs: number | null = null;
+
+export function setSearchRetryDelayForTest(ms: number | null): void {
+  searchRetryDelayOverrideMs = ms;
+}
+
+function isRetryableSearchTimeoutError(err: unknown): boolean {
+  if (err instanceof AllInstancesFailedError || err instanceof NoMediaProviderInstalledError) {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (SEARCH_RATE_LIMIT_ERROR_REGEX.test(msg)) return false;
+  return SEARCH_TIMEOUT_ERROR_REGEX.test(msg);
+}
+
+function formatSearchErrorMessage(err: unknown, context: 'search' | 'load_more'): string {
+  if (err instanceof NoMediaProviderInstalledError) {
+    return 'Nenhuma fonte de músicas conectada. Abra o menu e toque em "Fonte de músicas" para ativar a busca online.';
+  }
+  if (err instanceof AllInstancesFailedError) {
+    return context === 'load_more'
+      ? 'Todas as instâncias da API falharam ao carregar mais músicas.'
+      : 'Todas as instâncias da API falharam. Verifique sua conexão ou tente mais tarde.';
+  }
+  const msg = err instanceof Error ? err.message : '';
+  if (SEARCH_RATE_LIMIT_ERROR_REGEX.test(msg)) {
+    return 'Muitas buscas em sequência. Aguarde alguns instantes e tente novamente.';
+  }
+  if (SEARCH_TIMEOUT_ERROR_REGEX.test(msg)) {
+    return context === 'load_more'
+      ? 'Demorou mais que o esperado para carregar mais músicas. Tente novamente.'
+      : 'A busca demorou mais que o esperado. Verifique sua conexão e tente novamente.';
+  }
+  return msg || (context === 'load_more'
+    ? 'Não foi possível carregar mais músicas.'
+    : 'Ocorreu um erro ao buscar músicas.');
+}
+
 function getEffectivePostPlayQueueDelayMs(): number {
   if (postPlayQueueDelayOverrideMs !== null) {
     return postPlayQueueDelayOverrideMs;
@@ -586,7 +632,7 @@ export default function App() {
       const localEpoch = ++discoveryLocalEpochRef.current;
       let netEpoch: number | null = null;
       try {
-        const [history, favDetail, localTracks, avatarCache, cachedReco, librarySignals] =
+        const [history, favDetail, localTracks, avatarCache, cachedReco, librarySignals, tasteProfile] =
           await Promise.all([
             getPlaybackHistory(500).catch(() => []),
             getPlaylistById(FAVORITES_PLAYLIST_ID).catch(() => null),
@@ -597,6 +643,7 @@ export default function App() {
               playlistTracks: [],
               downloadedTrackIds: new Set<string>(),
             })),
+            loadOnboardingTaste().catch(() => null),
             hydrateArtworkLetterboxCache().catch(() => {}),
           ]);
         if (localEpoch !== discoveryLocalEpochRef.current) return;
@@ -610,10 +657,12 @@ export default function App() {
           avatarCache,
           now,
           undefined,
-          localTracks
+          localTracks,
+          tasteProfile
         );
 
         batchUiUpdates(() => {
+          setOnboardingTaste(tasteProfile);
           setRecentHistoryTracks(recent);
           setFavoriteArtists(topArtists);
           if (cachedReco && cachedReco.tracks.length > 0) {
@@ -626,6 +675,7 @@ export default function App() {
           downloadedTrackIds: librarySignals.downloadedTrackIds,
           recentSeedKeys: cachedReco?.recentSeedKeys || [],
           avatarCache,
+          onboardingTaste: tasteProfile,
         };
         const anchorSeedKeys = getAnchorRecommendationSeedKeys(
           history,
@@ -758,10 +808,13 @@ export default function App() {
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [isBootHydrated, setIsBootHydrated] = useState(false);
   const [onboardingMode, setOnboardingMode] = useState<OnboardingMode | null>(null);
+  const [onboardingTaste, setOnboardingTaste] = useState<OnboardingTasteProfile | null>(null);
   const [isExtensionHydrated, setIsExtensionHydrated] = useState<boolean>(
     () => getExtensionManagerSnapshot().hydrated || hasRegisteredMediaProvider()
   );
   const [isSearching, setIsSearching] = useState(false);
+  const searchSeqRef = useRef(0);
+  const inFlightSearchQueryRef = useRef<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -2224,9 +2277,10 @@ export default function App() {
     epoch: number,
     positionSec: number,
     errorCode: string,
-    options?: { manualPlay?: boolean }
+    options?: { manualPlay?: boolean; errorMessage?: string }
   ) => {
     const manualPlay = Boolean(options?.manualPlay);
+    const errorMsg = options?.errorMessage ?? '';
     const last = lastPlaybackRecoveryRef.current;
     const failedWithoutProgress =
       !manualPlay &&
@@ -2236,12 +2290,16 @@ export default function App() {
       Math.abs(positionSec - last.positionSec) <= RECOVERY_PROGRESS_SEC;
     const isLocalProxySource =
       typeof track.url === 'string' && track.url.startsWith('http://127.0.0.1:');
+    const isTransientHttpStatus = /\b(?:408|429|500|502|503|504)\b/.test(errorMsg);
     const isTransientNetworkError =
       manualPlay ||
       isLocalProxySource ||
+      isTransientHttpStatus ||
+      isExtensionRateLimitedRecently() ||
       errorCode === 'manual-retry' ||
       errorCode === 'buffering-stall-timeout' ||
       errorCode.includes('network-connection') ||
+      errorCode.includes('io-unspecified') ||
       errorCode.includes('timeout');
 
     clearInterruptedPlayback();
@@ -2318,34 +2376,26 @@ export default function App() {
         if (isStale()) return;
 
         if (pending.useDownload) {
-          setErrorMessage(
-            'Stream bloqueado pelo servidor. Sincronizando faixa para reprodução offline direta...'
-          );
-          const downloaded = await downloadTrackFile(
+          setErrorMessage(null);
+          showToast('Ajustando o áudio para continuar tocando...', 'info');
+          const cached = await downloadTrackToTempCache(
             {
               id: track.id,
               title: reconciled.title || track.title || 'Música',
-              artist: reconciled.artist || 'Artista',
-              duration: track.duration || 0,
-              formattedDuration: formatSeconds(track.duration),
-              thumbnailUrl: artwork,
             },
             streamInfo.streamUrl,
-            undefined,
             streamInfo.headers ??
               (streamInfo.userAgent ? { 'User-Agent': streamInfo.userAgent } : undefined),
             { shouldAbort: isStale }
           );
           if (isStale()) return;
-          await loadOfflineTracks();
-          if (isStale()) return;
           source = {
-            id: downloaded.id,
-            url: downloaded.localAudioUri,
-            title: downloaded.title,
-            artist: downloaded.artist,
-            artwork: downloaded.localArtworkUri || artwork,
-            duration: downloaded.duration,
+            id: track.id,
+            url: cached.localAudioUri,
+            title: reconciled.title || track.title || 'Música',
+            artist: reconciled.artist || track.artist || 'Artista',
+            artwork: artwork || streamInfo.thumbnailUrl,
+            duration: streamInfo.duration || track.duration,
           };
         } else {
           source = {
@@ -2396,6 +2446,8 @@ export default function App() {
     } catch (recoveryErr) {
       if (recoveryErr instanceof DownloadCancelledError || isStale()) return;
       console.warn('[App] Falha na recuperação após PlaybackError:', recoveryErr);
+      // Evita repetir download completo em loop caso o servidor também recuse a transferência direta
+      pending.useDownload = false;
       pending.attempts += 1;
       if (!isCurrentlyOffline()) {
         showInterruptedRetryMessage(pending);
@@ -2555,7 +2607,8 @@ export default function App() {
           failedTrack,
           errorEpoch,
           progress?.position || 0,
-          String((event as { code?: unknown }).code ?? '')
+          String((event as { code?: unknown }).code ?? ''),
+          { errorMessage: String((event as { message?: unknown }).message ?? '') }
         );
       } else {
         setErrorMessage(
@@ -2734,6 +2787,7 @@ export default function App() {
       AUTH_CACHED_USER_KEY,
       AUTH_LAST_CHECKIN_DATE_KEY,
       ONBOARDING_STATE_KEY,
+      ONBOARDING_TASTE_KEY,
     ];
 
     let installedSnapshot: InstalledAppVersion | null = null;
@@ -3014,9 +3068,10 @@ export default function App() {
         ]);
         if (!isMounted) return;
 
-        const [avatarCache, cachedReco] = await Promise.all([
+        const [avatarCache, cachedReco, bootTaste] = await Promise.all([
           getCachedArtistAvatars(settingsBatch[ARTIST_AVATARS_CACHE_KEY] ?? null),
           getCachedRecommendations(settingsBatch[DISCOVERY_CACHE_KEY] ?? null),
+          loadOnboardingTaste(settingsBatch[ONBOARDING_TASTE_KEY] ?? null),
         ]);
         if (!isMounted) return;
 
@@ -3029,9 +3084,12 @@ export default function App() {
           avatarCache,
           Date.now(),
           undefined,
-          localTracks
+          localTracks,
+          bootTaste
         );
-        const seeds = selectRecommendationSeeds(history, favTracks, Date.now(), 3, localTracks);
+        const seeds = selectRecommendationSeeds(history, favTracks, Date.now(), 3, localTracks, {
+          onboardingTaste: bootTaste,
+        });
         const extSnap = getExtensionManagerSnapshot();
         const providerActiveNow = isMediaProviderAvailable() || extSnap.status === 'active';
 
@@ -3039,6 +3097,7 @@ export default function App() {
         batchUiUpdates(() => {
           setPlaylists(initialPlaylists);
           setRecentSearchQueries(recentSearches);
+          setOnboardingTaste(bootTaste);
           setHasMediaProvider(providerActiveNow);
           setExtensionRuntimeStatus(providerActiveNow ? 'active' : extSnap.status);
           setExtensionImportAuthHosts(
@@ -3807,13 +3866,41 @@ export default function App() {
     setIsExternalImportVisible(true);
   };
 
-  const handleOnboardingFinish = ({ imported }: { imported: boolean }) => {
+  const handleOnboardingFinish = ({
+    imported,
+    tasteChanged,
+    starterPlayback,
+  }: OnboardingFinishResult) => {
     if (onboardingMode === 'first_run') {
       void completeOnboarding().catch(() => {});
       void requestNotificationPermission();
     }
     setOnboardingMode(null);
+
+    if (starterPlayback) {
+      handleTabChange('search', { skipHistory: true });
+      void loadDiscoveryHome({ skipNetwork: true });
+      activePlaylistRef.current = {
+        type: 'search',
+        tracks: starterPlayback.list,
+      };
+      void handleSelectTrack(starterPlayback.track, starterPlayback.index, {
+        preservePlaylistContext: true,
+      });
+      return;
+    }
+
     handleTabChange(imported ? 'playlists' : 'search', { skipHistory: true });
+    if (tasteChanged || imported) {
+      void loadDiscoveryHome();
+    }
+  };
+
+  const handleOnboardingClose = (tasteChanged?: boolean) => {
+    setOnboardingMode(null);
+    if (tasteChanged) {
+      void loadDiscoveryHome();
+    }
   };
 
   const hasOtherModalOpen = Boolean(
@@ -4628,6 +4715,8 @@ export default function App() {
     const targetQuery = typeof overrideQuery === 'string' ? overrideQuery : query;
     const trimmed = targetQuery.trim();
     if (!trimmed) return;
+    // Evita disparar buscas idênticas simultâneas (ex.: duplo Enter) que aumentam risco de 429
+    if (inFlightSearchQueryRef.current === trimmed) return;
     lastBackExitPressRef.current = 0;
 
     if (typeof overrideQuery === 'string') {
@@ -4640,6 +4729,8 @@ export default function App() {
         .catch(() => { });
     }
 
+    const seq = ++searchSeqRef.current;
+    inFlightSearchQueryRef.current = trimmed;
     setIsSearching(true);
     setIsLoadingMoreSearch(false);
     setSearchArtistsResults([]);
@@ -4648,7 +4739,38 @@ export default function App() {
     setErrorMessage(null);
 
     try {
-      const page = await searchTracksPage(trimmed, { targetCount: 30 });
+      let page;
+      const attemptStartedAt = Date.now();
+      try {
+        page = await searchTracksPage(trimmed, { targetCount: 30 });
+      } catch (firstErr: unknown) {
+        const elapsedMs = Date.now() - attemptStartedAt;
+        const canRetryOnce =
+          seq === searchSeqRef.current &&
+          !isCurrentlyOffline() &&
+          !isExtensionRateLimitedRecently() &&
+          elapsedMs < SEARCH_RETRY_MAX_ELAPSED_MS &&
+          isRetryableSearchTimeoutError(firstErr);
+        if (!canRetryOnce) {
+          throw firstErr;
+        }
+        const retryDelayMs = searchRetryDelayOverrideMs ?? DEFAULT_SEARCH_RETRY_BACKOFF_MS;
+        if (retryDelayMs > 0) {
+          await new Promise<void>((resolve) => {
+            scheduleBackgroundTimer(resolve, retryDelayMs);
+          });
+        }
+        if (
+          seq !== searchSeqRef.current ||
+          isCurrentlyOffline() ||
+          isExtensionRateLimitedRecently()
+        ) {
+          throw firstErr;
+        }
+        page = await searchTracksPage(trimmed, { targetCount: 30 });
+      }
+      if (seq !== searchSeqRef.current) return;
+
       setSearchResults(page.tracks);
       setSearchPrewarmIds(page.tracks.slice(0, 3).map((t) => t.id));
       setSearchArtistsResults(page.artists ?? []);
@@ -4657,26 +4779,20 @@ export default function App() {
       // Consulta em lote no SQLite sem descartar IDs já carregados de playlists/aba Baixadas
       const resultIds = page.tracks.map((t) => t.id);
       const downloadedSet = await getDownloadedTrackIds(resultIds);
+      if (seq !== searchSeqRef.current) return;
       setDownloadedIds((prev) => new Set([...prev, ...downloadedSet]));
 
       const favoriteSet = await getFavoriteTrackIds(resultIds);
+      if (seq !== searchSeqRef.current) return;
       setFavoriteTrackIds(favoriteSet);
     } catch (err: unknown) {
-      if (err instanceof NoMediaProviderInstalledError) {
-        setErrorMessage(
-          'Nenhuma fonte de músicas conectada. Abra o menu e toque em "Fonte de músicas" para ativar a busca online.'
-        );
-      } else if (err instanceof AllInstancesFailedError) {
-        setErrorMessage(
-          'Todas as instâncias da API falharam. Verifique sua conexão ou tente mais tarde.'
-        );
-      } else {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Ocorreu um erro ao buscar músicas.'
-        );
-      }
+      if (seq !== searchSeqRef.current) return;
+      setErrorMessage(formatSearchErrorMessage(err, 'search'));
     } finally {
-      setIsSearching(false);
+      if (seq === searchSeqRef.current) {
+        inFlightSearchQueryRef.current = null;
+        setIsSearching(false);
+      }
     }
   };
 
@@ -4722,15 +4838,7 @@ export default function App() {
 
       setSearchContinuationToken(page.continuationToken);
     } catch (err: unknown) {
-      if (err instanceof AllInstancesFailedError) {
-        setErrorMessage(
-          'Todas as instâncias da API falharam ao carregar mais músicas.'
-        );
-      } else {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Não foi possível carregar mais músicas.'
-        );
-      }
+      setErrorMessage(formatSearchErrorMessage(err, 'load_more'));
     } finally {
       setIsLoadingMoreSearch(false);
     }
@@ -7116,10 +7224,11 @@ export default function App() {
           />
         )}
 
-        {/* Apresentação do app (primeira instalação ou pelo menu) */}
+        {/* Onboarding interativo (primeira instalação ou pelo menu "Personalizar experiência") */}
         {onboardingMode && (
           <OnboardingFlow
             mode={onboardingMode}
+            initialTaste={onboardingTaste}
             sourceStatus={extensionRuntimeStatus}
             isOffline={isNetworkOffline}
             importSources={externalImportSources}
@@ -7128,7 +7237,7 @@ export default function App() {
             onOpenSource={() => setIsExtensionModalVisible(true)}
             onOpenImport={() => void handleOnboardingOpenImport()}
             onFinish={handleOnboardingFinish}
-            onClose={() => setOnboardingMode(null)}
+            onClose={handleOnboardingClose}
           />
         )}
 

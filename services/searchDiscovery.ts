@@ -17,8 +17,11 @@ import {
   isValidMusicTrack,
   normalizeArtistLabel,
   searchArtists,
+  searchTracks,
   TrackSummary,
 } from './api';
+import { isExtensionRateLimitedRecently } from './mediaExtensionManager';
+import type { OnboardingTasteProfile } from './onboarding';
 import {
   DiscoveryPlaylistTrackSignal,
   getAppSetting,
@@ -41,6 +44,10 @@ export const RECOMMENDATIONS_LIMIT = 10;
 export const DEFAULT_RECOMMENDATION_SEEDS = 4;
 
 const FAVORITE_BONUS_SCORE = 1.5;
+const ONBOARDING_ARTIST_BASE_SCORE = 1.2;
+const ONBOARDING_GENRE_BASE_SCORE = 0.9;
+const ONBOARDING_HALF_LIFE_DAYS = 7;
+const MAX_ONBOARDING_SEEDS = 3;
 const RECENCY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000; // 14 dias
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEED_HALF_LIFE_DAYS = 14;
@@ -186,6 +193,8 @@ export interface RecommendationSeed {
   score: number;
   isRecent?: boolean;
   isLibrary?: boolean;
+  seedSource?: 'history' | 'onboarding_artist' | 'onboarding_genre';
+  genreQuery?: string;
 }
 
 export interface SelectRecommendationSeedsOptions {
@@ -193,6 +202,7 @@ export interface SelectRecommendationSeedsOptions {
   downloadedTrackIds?: Set<string>;
   recentSeedKeys?: string[];
   avatarCache?: Record<string, ArtistAvatarCacheEntry>;
+  onboardingTaste?: OnboardingTasteProfile | null;
   random?: () => number;
 }
 
@@ -363,7 +373,8 @@ export function computeFavoriteArtists(
   avatarCache: Record<string, ArtistAvatarCacheEntry> = {},
   nowMs: number = Date.now(),
   limit: number = TOP_ARTISTS_LIMIT,
-  localDeviceTracks?: LocalDeviceTrack[]
+  localDeviceTracks?: LocalDeviceTrack[],
+  onboardingTaste?: OnboardingTasteProfile | null
 ): FavoriteArtistItem[] {
   const localById = buildLocalTrackIndex(localDeviceTracks);
   const favoriteIdSet = new Set<string>(
@@ -379,6 +390,7 @@ export function computeFavoriteArtists(
       nameBestScore: number;
       score: number;
       lastPlayedAt: number;
+      channelId?: string;
       fallbackArtwork: string;
       fallbackArtworkScore: number;
     }
@@ -388,6 +400,7 @@ export function computeFavoriteArtists(
     title?: string;
     artist?: string;
     thumbnailUrl?: string;
+    channelId?: string;
     scoreDelta: number;
     playedAt: number;
   }) => {
@@ -406,6 +419,7 @@ export function computeFavoriteArtists(
         nameBestScore: params.scoreDelta,
         score: params.scoreDelta,
         lastPlayedAt: params.playedAt,
+        channelId: params.channelId,
         fallbackArtwork: thumb,
         fallbackArtworkScore: thumb ? params.scoreDelta : -1,
       });
@@ -419,6 +433,9 @@ export function computeFavoriteArtists(
     if (params.scoreDelta > existing.nameBestScore) {
       existing.name = cleanArtist;
       existing.nameBestScore = params.scoreDelta;
+    }
+    if (params.channelId && !existing.channelId) {
+      existing.channelId = params.channelId;
     }
     if (thumb && params.scoreDelta > existing.fallbackArtworkScore) {
       existing.fallbackArtwork = thumb;
@@ -458,6 +475,34 @@ export function computeFavoriteArtists(
     });
   }
 
+  // Artistas escolhidos no onboarding preenchem o Dia 1 e cedem espaço naturalmente ao histórico real
+  if (onboardingTaste?.artists?.length) {
+    const onboardingWeight =
+      ONBOARDING_ARTIST_BASE_SCORE *
+      computeHalfLifeDecay(onboardingTaste.updatedAt, nowMs, ONBOARDING_HALF_LIFE_DAYS);
+    for (const pick of onboardingTaste.artists) {
+      if (!pick?.name || isGenericArtistName(pick.name)) continue;
+      const key = normalizeArtistKey(pick.key || pick.name);
+      if (!key) continue;
+      if (buckets.has(key)) {
+        const existing = buckets.get(key)!;
+        if (pick.channelId && !existing.channelId) existing.channelId = pick.channelId;
+        if (pick.avatarUrl && !existing.fallbackArtwork) existing.fallbackArtwork = pick.avatarUrl;
+        continue;
+      }
+      buckets.set(key, {
+        key,
+        name: pick.name.trim(),
+        nameBestScore: onboardingWeight,
+        score: onboardingWeight,
+        lastPlayedAt: onboardingTaste.updatedAt || 0,
+        channelId: pick.channelId,
+        fallbackArtwork: pick.avatarUrl || '',
+        fallbackArtworkScore: pick.avatarUrl ? onboardingWeight : -1,
+      });
+    }
+  }
+
   return Array.from(buckets.values())
     .sort((a, b) => {
       if (Math.abs(b.score - a.score) > 0.001) return b.score - a.score;
@@ -473,11 +518,69 @@ export function computeFavoriteArtists(
       return {
         key: bucket.key,
         name: bucket.name,
-        channelId: hasValidCache ? cached.channelId : undefined,
+        channelId: (hasValidCache ? cached.channelId : undefined) ?? bucket.channelId,
         avatarUrl: hasValidCache ? cached.avatarUrl : bucket.fallbackArtwork,
         score: bucket.score,
       };
     });
+}
+
+/**
+ * Converte escolhas de gosto do onboarding em sementes frias (artistas primeiro, depois gêneros),
+ * limitadas para proteger contra excesso de requisições / 429.
+ */
+export function buildOnboardingRecommendationSeeds(
+  onboardingTaste: OnboardingTasteProfile | null | undefined,
+  nowMs: number = Date.now(),
+  maxSeeds: number = MAX_ONBOARDING_SEEDS
+): RecommendationSeed[] {
+  if (!onboardingTaste || maxSeeds <= 0) return [];
+  const cap = Math.min(MAX_ONBOARDING_SEEDS, maxSeeds);
+  const decay = computeHalfLifeDecay(onboardingTaste.updatedAt, nowMs, ONBOARDING_HALF_LIFE_DAYS);
+  const seeds: RecommendationSeed[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const artist of onboardingTaste.artists || []) {
+    if (seeds.length >= cap) break;
+    const name = (artist?.name || '').trim();
+    const artistKey = normalizeArtistKey(artist?.key || name);
+    if (!name || !artistKey || isGenericArtistName(name)) continue;
+    const key = `onboarding_artist:${artistKey}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seeds.push({
+      key,
+      trackId: key,
+      title: name,
+      artistName: name,
+      channelId: artist.channelId,
+      isLocalDevice: false,
+      score: ONBOARDING_ARTIST_BASE_SCORE * decay,
+      seedSource: 'onboarding_artist',
+    });
+  }
+
+  for (const rawGenre of onboardingTaste.genres || []) {
+    if (seeds.length >= cap) break;
+    const genre = (rawGenre || '').trim();
+    const slug = normalizeArtistKey(genre);
+    if (!genre || !slug) continue;
+    const key = `onboarding_genre:${slug}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seeds.push({
+      key,
+      trackId: key,
+      title: genre,
+      artistName: '',
+      isLocalDevice: false,
+      score: ONBOARDING_GENRE_BASE_SCORE * decay,
+      seedSource: 'onboarding_genre',
+      genreQuery: genre,
+    });
+  }
+
+  return seeds;
 }
 
 interface ScoredSeedCandidate extends RecommendationSeed {
@@ -656,6 +759,20 @@ export function getAnchorRecommendationSeedKeys(
     if (cand.artistKey) usedArtists.add(cand.artistKey);
     keys.push(cand.key);
   }
+  if (keys.length < maxAnchors && options?.onboardingTaste) {
+    const onboardingSeeds = buildOnboardingRecommendationSeeds(
+      options.onboardingTaste,
+      nowMs,
+      maxAnchors - keys.length
+    );
+    for (const seed of onboardingSeeds) {
+      if (keys.length >= maxAnchors) break;
+      const artistKey = seed.artistName ? normalizeArtistKey(seed.artistName) : '';
+      if (artistKey && usedArtists.has(artistKey)) continue;
+      if (artistKey) usedArtists.add(artistKey);
+      keys.push(seed.key);
+    }
+  }
   return keys;
 }
 
@@ -672,6 +789,7 @@ export function selectRecommendationSeeds(
   localDeviceTracks?: LocalDeviceTrack[],
   options?: SelectRecommendationSeedsOptions
 ): RecommendationSeed[] {
+  if (maxSeeds <= 0) return [];
   const candidates = buildScoredSeedCandidates(
     history,
     favoriteTracks,
@@ -679,7 +797,9 @@ export function selectRecommendationSeeds(
     localDeviceTracks,
     options
   );
-  if (candidates.length === 0 || maxSeeds <= 0) return [];
+  if (candidates.length === 0) {
+    return buildOnboardingRecommendationSeeds(options?.onboardingTaste, nowMs, maxSeeds);
+  }
 
   const cleanCandidates = candidates.filter((c) => c.isCleanSeed);
   const primaryPoolSource = cleanCandidates.length >= maxSeeds ? cleanCandidates : candidates;
@@ -731,7 +851,32 @@ export function selectRecommendationSeeds(
     }
   }
 
-  return selected.map(({ artistKey: _ak, isCleanSeed: _cs, ...seed }) => seed);
+  const resultSeeds: RecommendationSeed[] = selected.map(
+    ({ artistKey: _ak, isCleanSeed: _cs, ...seed }) => seed
+  );
+
+  // Completa slots faltantes apenas enquanto o usuário ainda tem poucas sementes reais
+  if (resultSeeds.length < maxSeeds && options?.onboardingTaste) {
+    const usedArtists = new Set(
+      resultSeeds
+        .map((s) => (s.artistName ? normalizeArtistKey(s.artistName) : ''))
+        .filter(Boolean)
+    );
+    const onboardingSeeds = buildOnboardingRecommendationSeeds(
+      options.onboardingTaste,
+      nowMs,
+      maxSeeds - resultSeeds.length
+    );
+    for (const seed of onboardingSeeds) {
+      if (resultSeeds.length >= maxSeeds) break;
+      const artistKey = seed.artistName ? normalizeArtistKey(seed.artistName) : '';
+      if (artistKey && usedArtists.has(artistKey)) continue;
+      if (artistKey) usedArtists.add(artistKey);
+      resultSeeds.push(seed);
+    }
+  }
+
+  return resultSeeds;
 }
 
 /**
@@ -948,6 +1093,18 @@ export interface FetchRecommendationsOptions {
 
 async function fetchBatchForSeed(seed: RecommendationSeed): Promise<TrackSummary[]> {
   try {
+    if (seed.seedSource === 'onboarding_artist') {
+      if (!seed.artistName || isExtensionRateLimitedRecently()) return [];
+      const radio = await getArtistRadio(seed.artistName, seed.channelId);
+      return radio?.tracks || [];
+    }
+
+    if (seed.seedSource === 'onboarding_genre') {
+      if (!seed.genreQuery || isExtensionRateLimitedRecently()) return [];
+      const results = await searchTracks(seed.genreQuery);
+      return Array.isArray(results) ? results : [];
+    }
+
     if (seed.isLocalDevice) {
       if (!seed.artistName) return [];
       const radio = await getArtistRadio(seed.artistName, seed.channelId, seed.title);

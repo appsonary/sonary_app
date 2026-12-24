@@ -1,5 +1,5 @@
 /**
- * Última etapa do onboarding: conectar uma fonte (só para quem não tem uma ativa) e importar playlists.
+ * Etapa 2 do onboarding: conectar uma fonte (só para quem não tem uma ativa) e importar playlists.
  * Tudo é opcional. Instalar e importar acontecem nos modais já existentes, abertos por cima desta tela.
  */
 
@@ -43,7 +43,7 @@ export interface OnboardingSetupProps {
   importJob: ExternalImportJobState | null;
   onOpenSource: () => void;
   onOpenImport: () => void;
-  onFinish: (result: { imported: boolean }) => void;
+  onNext: (result: { imported: boolean }) => void;
 }
 
 interface SetupAction {
@@ -88,7 +88,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
   importJob,
   onOpenSource,
   onOpenImport,
-  onFinish,
+  onNext,
 }) => {
   const isConnected = sourceStatus === 'active';
   const [canRetryDefault, setCanRetryDefault] = useState(false);
@@ -125,7 +125,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
 
   const job = importJob ?? (lastJob?.status === 'completed' ? lastJob : null);
   const isImporting = job?.status === 'running' || job?.status === 'paused_offline';
-  const finish = () => onFinish({ imported: isImporting || (job?.playlistsImported ?? 0) > 0 });
+  const advance = () => onNext({ imported: isImporting || (job?.playlistsImported ?? 0) > 0 });
 
   const runSourceAction = async (action: () => Promise<unknown>, failure: string) => {
     if (isBusy) return;
@@ -140,11 +140,11 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
     }
   };
 
-  const notNow: SetupAction = { label: 'Agora não', onPress: finish, testID: 'onboarding-not-now' };
-  const start: SetupAction = {
-    label: 'Começar a ouvir',
-    onPress: finish,
-    testID: 'onboarding-start',
+  const notNow: SetupAction = { label: 'Agora não', onPress: advance, testID: 'onboarding-not-now' };
+  const proceed: SetupAction = {
+    label: 'Continuar',
+    onPress: advance,
+    testID: 'onboarding-setup-continue',
   };
 
   const buildSourceView = (): SetupView => {
@@ -158,7 +158,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
         body: isSourceSlow
           ? 'Está demorando mais que o normal. Você já pode usar o app enquanto terminamos.'
           : 'É ela que traz as músicas online. Leva só alguns segundos.',
-        primary: isSourceSlow ? start : undefined,
+        primary: isSourceSlow ? proceed : undefined,
         links: isSourceSlow ? [] : [notNow],
       };
     }
@@ -267,7 +267,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
             </Text>
           </View>
         ),
-        primary: start,
+        primary: proceed,
         links: [openImport('Ver andamento')],
       };
     }
@@ -284,7 +284,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
           'músicas'
         )}`,
         notice: pending || undefined,
-        primary: start,
+        primary: proceed,
         links: pending ? [openImport('Ver músicas')] : [],
       };
     }
@@ -307,7 +307,7 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
             ))}
           </View>
         ),
-        primary: isOffline ? start : openImport('Importar playlists'),
+        primary: isOffline ? proceed : openImport('Importar playlists'),
         links: isOffline ? [] : [notNow],
       };
     }
@@ -323,9 +323,9 @@ export const OnboardingSetup: React.FC<OnboardingSetupProps> = ({
     return {
       id: 'ready',
       icon: <CheckCircle2 color={theme.colors.success} size={32} />,
-      title: 'Tudo pronto',
-      body: 'Agora é só buscar uma música e dar o play.',
-      primary: start,
+      title: 'Fonte pronta',
+      body: 'Tudo conectado. Vamos escolher sua primeira música.',
+      primary: proceed,
     };
   };
 

@@ -38,8 +38,10 @@ const AUDIO_DIRECTORY = `${FileSystem.documentDirectory}tracks/`;
 const THUMBNAIL_DIRECTORY = `${FileSystem.documentDirectory}thumbnails/`;
 export const PLAYLIST_COVERS_DIRECTORY = `${FileSystem.documentDirectory}playlist_covers/`;
 export const LOCAL_TRACK_COVERS_DIRECTORY = `${FileSystem.documentDirectory}local_track_covers/`;
+export const PLAYBACK_FALLBACK_CACHE_DIRECTORY = `${FileSystem.cacheDirectory || FileSystem.documentDirectory}playback_fallback/`;
 const MAX_LOCAL_URI_CACHE = 500;
 const localUriCache = new Map<string, string | null>();
+let activeTempFallbackFileName: string | null = null;
 let lastFsGeneration: number | undefined = undefined;
 
 function syncFileSystemGeneration(): void {
@@ -69,6 +71,7 @@ function setLocalUriCache(videoId: string, uri: string | null): void {
  */
 export function clearStorageCache(): void {
   localUriCache.clear();
+  activeTempFallbackFileName = null;
 }
 
 /**
@@ -294,20 +297,29 @@ export interface DownloadTrackFileOptions {
   shouldAbort?: () => boolean;
 }
 
-/**
- * Realiza o download de uma faixa com suporte a Scoped Storage, gravação atômica (.part -> .m4a) e persistência SQLite.
- */
-export async function downloadTrackFile(
-  track: TrackSummary,
-  streamUrl: string,
-  onProgress?: (progressPercentage: number) => void,
-  headers?: Record<string, string>,
-  options?: DownloadTrackFileOptions
-): Promise<LocalDownloadedTrack> {
-  await ensureStorageDirectories();
+async function downloadValidatedAudioFile(params: {
+  trackId: string;
+  trackTitle: string;
+  streamUrl: string;
+  partAudioUri: string;
+  finalAudioUri: string;
+  onProgress?: (progressPercentage: number) => void;
+  headers?: Record<string, string>;
+  options?: DownloadTrackFileOptions;
+}): Promise<number> {
+  const {
+    trackId,
+    trackTitle,
+    streamUrl,
+    partAudioUri,
+    finalAudioUri,
+    onProgress,
+    headers,
+    options,
+  } = params;
 
   if (options?.shouldAbort?.()) {
-    throw new DownloadCancelledError(track.id);
+    throw new DownloadCancelledError(trackId);
   }
 
   // 1. Verificação prévia de capacidade de armazenamento livre
@@ -324,11 +336,6 @@ export async function downloadTrackFile(
       throw diskErr;
     }
   }
-
-  const partAudioUri = `${AUDIO_DIRECTORY}${track.id}.part`;
-  const finalAudioUri = `${AUDIO_DIRECTORY}${track.id}.m4a`;
-  const partArtworkUri = `${THUMBNAIL_DIRECTORY}${track.id}.part.jpg`;
-  const finalArtworkUri = `${THUMBNAIL_DIRECTORY}${track.id}.jpg`;
 
   // Limpa qualquer arquivo parcial residual anterior antes de iniciar
   await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
@@ -359,7 +366,7 @@ export async function downloadTrackFile(
 
   if (options?.shouldAbort?.()) {
     await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
-    throw new DownloadCancelledError(track.id);
+    throw new DownloadCancelledError(trackId);
   }
 
   let downloadResult: FileSystem.FileSystemDownloadResult | undefined;
@@ -369,19 +376,19 @@ export async function downloadTrackFile(
     // Garante que nenhum fragmento corrompido permaneça no disco em caso de cancelamento/falha
     await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
     if (options?.shouldAbort?.()) {
-      throw new DownloadCancelledError(track.id);
+      throw new DownloadCancelledError(trackId);
     }
     throw downloadErr;
   }
 
   if (options?.shouldAbort?.()) {
     await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
-    throw new DownloadCancelledError(track.id);
+    throw new DownloadCancelledError(trackId);
   }
 
   if (!downloadResult || !downloadResult.uri) {
     await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
-    throw new Error(`Falha no download da faixa "${track.title}" (ID: ${track.id})`);
+    throw new Error(`Falha no download da faixa "${trackTitle}" (ID: ${trackId})`);
   }
 
   // Validação estrita de status HTTP retornado pelo servidor
@@ -411,7 +418,7 @@ export async function downloadTrackFile(
 
   if (options?.shouldAbort?.()) {
     await FileSystem.deleteAsync(partAudioUri, { idempotent: true });
-    throw new DownloadCancelledError(track.id);
+    throw new DownloadCancelledError(trackId);
   }
 
   // Promove atomicamente o arquivo temporário .part para .m4a final
@@ -419,6 +426,86 @@ export async function downloadTrackFile(
   await FileSystem.moveAsync({
     from: partAudioUri,
     to: finalAudioUri,
+  });
+
+  return fileInfo.size;
+}
+
+/**
+ * Baixa uma faixa em cache temporário (`cacheDirectory/playback_fallback/`) apenas para
+ * recuperação imediata de reprodução quando o streaming direto falha — sem salvar na aba Baixadas.
+ */
+export async function downloadTrackToTempCache(
+  track: Pick<TrackSummary, 'id' | 'title'>,
+  streamUrl: string,
+  headers?: Record<string, string>,
+  options?: DownloadTrackFileOptions
+): Promise<{ localAudioUri: string; fileSizeBytes: number }> {
+  const dirInfo = await FileSystem.getInfoAsync(PLAYBACK_FALLBACK_CACHE_DIRECTORY);
+  if (!dirInfo.exists) {
+    await FileSystem.makeDirectoryAsync(PLAYBACK_FALLBACK_CACHE_DIRECTORY, { intermediates: true });
+  }
+
+  const safeId = track.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const partAudioUri = `${PLAYBACK_FALLBACK_CACHE_DIRECTORY}${safeId}.part`;
+  const finalFileName = `${safeId}.m4a`;
+  const finalAudioUri = `${PLAYBACK_FALLBACK_CACHE_DIRECTORY}${finalFileName}`;
+
+  const fileSizeBytes = await downloadValidatedAudioFile({
+    trackId: track.id,
+    trackTitle: track.title || 'Música',
+    streamUrl,
+    partAudioUri,
+    finalAudioUri,
+    headers,
+    options,
+  });
+
+  activeTempFallbackFileName = finalFileName;
+
+  // Mantém apenas o arquivo temporário atual no cache de fallback para não acumular espaço em disco
+  try {
+    const existing = await FileSystem.readDirectoryAsync(PLAYBACK_FALLBACK_CACHE_DIRECTORY);
+    for (const filename of existing) {
+      if (filename !== finalFileName) {
+        await FileSystem.deleteAsync(`${PLAYBACK_FALLBACK_CACHE_DIRECTORY}${filename}`, {
+          idempotent: true,
+        });
+      }
+    }
+  } catch {
+    // Limpeza best-effort do cache temporário
+  }
+
+  return { localAudioUri: finalAudioUri, fileSizeBytes };
+}
+
+/**
+ * Realiza o download de uma faixa com suporte a Scoped Storage, gravação atômica (.part -> .m4a) e persistência SQLite.
+ */
+export async function downloadTrackFile(
+  track: TrackSummary,
+  streamUrl: string,
+  onProgress?: (progressPercentage: number) => void,
+  headers?: Record<string, string>,
+  options?: DownloadTrackFileOptions
+): Promise<LocalDownloadedTrack> {
+  await ensureStorageDirectories();
+
+  const partAudioUri = `${AUDIO_DIRECTORY}${track.id}.part`;
+  const finalAudioUri = `${AUDIO_DIRECTORY}${track.id}.m4a`;
+  const partArtworkUri = `${THUMBNAIL_DIRECTORY}${track.id}.part.jpg`;
+  const finalArtworkUri = `${THUMBNAIL_DIRECTORY}${track.id}.jpg`;
+
+  const fileSizeBytes = await downloadValidatedAudioFile({
+    trackId: track.id,
+    trackTitle: track.title,
+    streamUrl,
+    partAudioUri,
+    finalAudioUri,
+    onProgress,
+    headers,
+    options,
   });
 
   // Download do thumbnail para cache offline permanente com gravação segura
@@ -472,7 +559,7 @@ export async function downloadTrackFile(
     duration: safeDuration,
     localAudioUri: finalAudioUri,
     localArtworkUri: savedArtworkUri,
-    fileSizeBytes: fileInfo.size,
+    fileSizeBytes,
     downloadedAt,
   };
 }
@@ -629,6 +716,19 @@ export async function syncAndCleanStorage(): Promise<boolean> {
         if (!validDbIds.has(videoId) && !protectedQueueIds.has(videoId)) {
           await FileSystem.deleteAsync(`${THUMBNAIL_DIRECTORY}${filename}`, { idempotent: true });
           removedAnything = true;
+        }
+      }
+    }
+
+    // Limpa arquivos residuais do cache temporário de recuperação de reprodução
+    const fallbackDirInfo = await FileSystem.getInfoAsync(PLAYBACK_FALLBACK_CACHE_DIRECTORY);
+    if (fallbackDirInfo.exists) {
+      const fallbackFiles = await FileSystem.readDirectoryAsync(PLAYBACK_FALLBACK_CACHE_DIRECTORY);
+      for (const filename of fallbackFiles) {
+        if (filename !== activeTempFallbackFileName) {
+          await FileSystem.deleteAsync(`${PLAYBACK_FALLBACK_CACHE_DIRECTORY}${filename}`, {
+            idempotent: true,
+          });
         }
       }
     }

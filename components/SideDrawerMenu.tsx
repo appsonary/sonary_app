@@ -440,7 +440,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
       ? [
           {
             id: 'onboarding',
-            label: 'Conhecer o Sonary',
+            label: 'Personalizar experiência',
             icon: <Compass color="#D4D4D8" size={20} strokeWidth={1.6} />,
             onPress: () => dismissDrawer(onOpenOnboarding),
           },
