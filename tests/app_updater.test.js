@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const React = require('react');
 const renderer = require('react-test-renderer');
-const { AppState, Linking, NativeEventEmitter, NativeModules } = require('react-native');
+const { AppState, Linking, NativeEventEmitter, NativeModules, Platform } = require('react-native');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -33,6 +33,11 @@ const {
   subscribeUpdateDownload,
   releaseFromDownloadState,
   UPDATER_DOWNLOAD_EVENT,
+  AUTO_DOWNLOAD_RETRY_COOLDOWN_MS,
+  canAutoDownloadOnCurrentNetwork,
+  isEligibleForSilentInstall,
+  notifyUpdaterPlaybackActive,
+  scheduleSilentUpdateInstall,
 } = require('../services/updater');
 const { UpdateModal } = require('../components/UpdateModal');
 const { SideDrawerMenu } = require('../components/SideDrawerMenu');
@@ -1008,7 +1013,7 @@ test('Updater Background UI: UpdateModal hidrata estado downloading/ready ao rea
   assert.ok(getAllText(tree.root).includes('72%'));
   assert.strictEqual(installedUri, null);
 
-  // 2. Reabre modal com APK já pronto sem autoInstallOnOpen -> mostra CTA "Instalar atualização" sem instalar sozinho
+  // 2. Reabre modal com APK já pronto sem autoInstallOnOpen -> mostra CTA "Instalar agora" sem repetir tamanho de download e sem instalar sozinho
   nativeState = {
     ...nativeState,
     status: 'ready',
@@ -1035,7 +1040,10 @@ test('Updater Background UI: UpdateModal hidrata estado downloading/ready ao rea
       })
     );
   });
-  assert.ok(getAllText(tree.root).includes('Instalar atualização'));
+  const readyModalText = getAllText(tree.root);
+  assert.ok(readyModalText.includes('Atualização pronta para instalar'));
+  assert.ok(readyModalText.includes('Instalar agora'));
+  assert.ok(!readyModalText.includes('30.0 MB'));
   assert.strictEqual(installedUri, null);
 
   // 3. Reabre com autoInstallOnOpen=true (deep link da notificação) -> dispara installApk automaticamente
@@ -1201,8 +1209,10 @@ test('Updater UI Dev: clicar em "Atualizar agora" na tela simulada executa downl
   }
 });
 
-test('Updater App: cold start abre UpdateModal automaticamente para atualização persistida ou pronta, e não interrompe durante download ativo', async () => {
+test('Updater App: cold start gerencia pré-download silencioso em Wi-Fi, 4G/5G, elegibilidade ociosa e fallback de 1 toque', async () => {
   const App = require('../App').default;
+  const netInfoMock = require('./mocks/netInfoMock');
+  const { startNetworkMonitor } = require('../services/networkStatus');
   const cachedRelease = {
     versionName: '1.2.0',
     versionCode: 8,
@@ -1215,15 +1225,19 @@ test('Updater App: cold start abre UpdateModal automaticamente para atualizaçã
   };
 
   let installedUri = null;
+  let canInstall = true;
+  let silentDownloadCalls = [];
   let nativeState = { status: 'idle', progress: 0 };
   NativeModules.SonaryAppUpdater = {
     getInstalledVersion: async () => ({ versionName: '1.0.5', versionCode: 7 }),
-    startBackgroundDownload: async () => {},
+    startBackgroundDownload: async (params) => {
+      silentDownloadCalls.push(params);
+    },
     getDownloadState: async () => nativeState,
     clearDownloadState: async () => {
       nativeState = { status: 'idle', progress: 0 };
     },
-    canRequestPackageInstalls: async () => true,
+    canRequestPackageInstalls: async () => canInstall,
     installApk: async (uri) => {
       installedUri = uri;
     },
@@ -1231,13 +1245,18 @@ test('Updater App: cold start abre UpdateModal automaticamente para atualizaçã
 
   await saveCachedAvailableUpdate(cachedRelease);
 
-  // 1. Cold start com atualização pendente no SQLite -> abre UpdateModal automaticamente
+  // 1a. Cold start em rede móvel (4G/5G) com atualização persistida -> NÃO inicia auto-download e abre UpdateModal
+  netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'cellular' });
+  startNetworkMonitor();
+  await global.flushPromises();
+
   let tree1;
   try {
     await actAsync(async () => {
       tree1 = renderer.create(React.createElement(App));
     });
     const text1 = getAllText(tree1.root);
+    assert.strictEqual(silentDownloadCalls.length, 0);
     assert.ok(text1.includes('Atualização disponível'));
     assert.ok(text1.includes('v1.2.0'));
     assert.ok(!text1.includes('Pular esta versão'));
@@ -1246,6 +1265,25 @@ test('Updater App: cold start abre UpdateModal automaticamente para atualizaçã
     if (tree1) {
       await actAsync(async () => {
         tree1.unmount();
+      });
+    }
+  }
+
+  // 1b. Cold start em Wi-Fi com atualização persistida -> inicia pré-download silencioso SEM abrir UpdateModal
+  netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'wifi' });
+  let tree1Wifi;
+  try {
+    await actAsync(async () => {
+      tree1Wifi = renderer.create(React.createElement(App));
+    });
+    assert.strictEqual(silentDownloadCalls.length, 1);
+    assert.strictEqual(silentDownloadCalls[0].silent, true);
+    assert.strictEqual(silentDownloadCalls[0].versionName, '1.2.0');
+    assert.ok(!getAllText(tree1Wifi.root).includes('Atualização disponível'));
+  } finally {
+    if (tree1Wifi) {
+      await actAsync(async () => {
+        tree1Wifi.unmount();
       });
     }
   }
@@ -1274,7 +1312,7 @@ test('Updater App: cold start abre UpdateModal automaticamente para atualizaçã
     }
   }
 
-  // 3. Cold start com APK pronto (ready) mais novo que o cache -> prioriza versão mais recente e abre UpdateModal sem auto-instalar
+  // 3a. Cold start com APK pronto (ready) elegível para instalação ociosa (Android 12+ + permissão ativa) -> NÃO interrompe com modal
   nativeState = {
     status: 'ready',
     versionName: '1.3.0',
@@ -1283,16 +1321,37 @@ test('Updater App: cold start abre UpdateModal automaticamente para atualizaçã
     apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.3.0/sonary-pro-v1.3.0.apk',
     localUri: 'file:///cache/updates/sonary-pro-v1.3.0.apk',
     progress: 1,
+    silentDownload: true,
+    silentInstallBlockedVersion: null,
   };
+  canInstall = true;
+  let tree3Silent;
+  try {
+    await actAsync(async () => {
+      tree3Silent = renderer.create(React.createElement(App));
+    });
+    const text3Silent = getAllText(tree3Silent.root);
+    assert.ok(!text3Silent.includes('Atualização pronta para instalar'));
+    assert.strictEqual(installedUri, null);
+  } finally {
+    if (tree3Silent) {
+      await actAsync(async () => {
+        tree3Silent.unmount();
+      });
+    }
+  }
+
+  // 3b. Cold start com APK pronto (ready) sem permissão (1ª vez) -> abre UpdateModal direto em "Instalar agora" sem auto-instalar
+  canInstall = false;
   let tree3;
   try {
     await actAsync(async () => {
       tree3 = renderer.create(React.createElement(App));
     });
     const text3 = getAllText(tree3.root);
-    assert.ok(text3.includes('Atualização disponível'));
+    assert.ok(text3.includes('Atualização pronta para instalar'));
     assert.ok(text3.includes('v1.3.0'));
-    assert.ok(text3.includes('Instalar atualização'));
+    assert.ok(text3.includes('Instalar agora'));
     assert.strictEqual(installedUri, null);
   } finally {
     if (tree3) {
@@ -1450,7 +1509,7 @@ test('Updater: fallback de backup em appsonary.com funciona quando GitHub falha 
   }
 });
 
-test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', async () => {
+test('Updater: fallback inválido ou 404 preserva cache e aplica cooldown de 15min no modo automático (proteção GitHub API)', async () => {
   const { UPDATE_CHECK_INTERVAL_MS } = require('../services/updater');
   assert.strictEqual(UPDATE_CHECK_INTERVAL_MS, 15 * 60 * 1000);
 
@@ -1470,11 +1529,13 @@ test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', a
   };
   await saveCachedAvailableUpdate(existingRelease);
 
-  // 1. GitHub falha (403) + backup responde 200 mas com manifesto malformado -> erro, preserva cache e não grava throttle
+  // 1. GitHub falha (403) + backup responde 200 mas com manifesto malformado -> erro, preserva cache e ativa cooldown de 15min
   const t0 = 1_700_010_000_000;
+  let fetchCalls = 0;
   const malformedRes = await checkForAppUpdate({
     nowMs: t0,
     fetchImpl: async (url) => {
+      fetchCalls += 1;
       if (String(url).includes('appsonary.com')) {
         return { ok: true, status: 200, json: async () => ({ versionName: '', apkUrl: 'http://evil.invalid' }) };
       }
@@ -1483,10 +1544,23 @@ test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', a
   });
   assert.strictEqual(malformedRes.status, 'error');
   assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
+  const callsAfterFailure = fetchCalls;
 
-  // 2. GitHub API retorna release ainda em rascunho (sem APK) + backup 404 -> erro, preserva cache e não grava throttle
+  // 2. Próxima checagem automática dentro de 15min é bloqueada por cooldown sem disparar requisições à API REST
+  const throttledAfterError = await checkForAppUpdate({
+    nowMs: t0 + 60_000,
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return { ok: false, status: 500, json: async () => ({}) };
+    },
+  });
+  assert.strictEqual(throttledAfterError.status, 'throttled');
+  assert.strictEqual(fetchCalls, callsAfterFailure);
+
+  // 3. Checagem manual (force: true) com rascunho + backup 404 continua preservando cache
   const draftAnd404 = await checkForAppUpdate({
-    nowMs: t0 + 1_000,
+    force: true,
+    nowMs: t0 + 2_000,
     fetchImpl: async (url) => {
       if (String(url).includes('api.github.com')) {
         return { ok: true, status: 200, json: async () => ({ draft: true, tag_name: 'v1.3.0', assets: [] }) };
@@ -1497,9 +1571,10 @@ test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', a
   assert.strictEqual(draftAnd404.status, 'error');
   assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
 
-  // 3. Sem fallback + release em rascunho -> retorna up_to_date sem apagar cache nem ativar throttle
+  // 4. Sem fallback + release em rascunho após cooldown -> retorna up_to_date sem apagar cache e grava novo cooldown
+  const t1 = t0 + UPDATE_CHECK_INTERVAL_MS;
   const draftOnly = await checkForAppUpdate({
-    nowMs: t0 + 2_000,
+    nowMs: t1,
     fallbackManifestUrl: null,
     fetchImpl: async (url) => {
       if (String(url).includes('api.github.com')) {
@@ -1511,9 +1586,17 @@ test('Updater: fallback inválido ou 404 não apaga cache nem ativa throttle', a
   assert.strictEqual(draftOnly.status, 'up_to_date');
   assert.strictEqual((await getCachedAvailableUpdate())?.versionName, '1.2.0');
 
-  // 4. Próxima checagem logo depois (sem force) não está bloqueada por throttle
+  const throttledAfterDraft = await checkForAppUpdate({
+    nowMs: t1 + 10_000,
+    fetchImpl: async () => {
+      throw new Error('should not call fetch during cooldown');
+    },
+  });
+  assert.strictEqual(throttledAfterDraft.status, 'throttled');
+
+  // 5. Após a janela de 15min sem force, recupera normalmente
   const recovered = await checkForAppUpdate({
-    nowMs: t0 + 3_000,
+    nowMs: t1 + UPDATE_CHECK_INTERVAL_MS,
     fetchImpl: async () => ({
       ok: true,
       status: 200,
@@ -1620,6 +1703,501 @@ test('Updater App: cold start offline reexecuta check na reconexão e aguarda ou
   } finally {
     global.setTimeout = originalSetTimeout;
     global.fetch = originalFetch;
+    if (appTree) {
+      await actAsync(async () => {
+        appTree.unmount();
+      });
+    }
+  }
+});
+
+test('Updater Silent: trava anti-loop de 12h, elegibilidade Android 12+ e ponte de ociosidade', async () => {
+  assert.strictEqual(AUTO_DOWNLOAD_RETRY_COOLDOWN_MS, 12 * 60 * 60 * 1000);
+
+  let nativeState = { status: 'idle', progress: 0 };
+  const startCalls = [];
+  const playbackCalls = [];
+  let scheduleCalls = 0;
+
+  NativeModules.SonaryAppUpdater = {
+    startBackgroundDownload: async (params) => {
+      startCalls.push(params);
+    },
+    getDownloadState: async () => nativeState,
+    setPlaybackActive: (active) => {
+      playbackCalls.push(active);
+    },
+    scheduleSilentInstallIfReady: async () => {
+      scheduleCalls += 1;
+      return true;
+    },
+  };
+
+  const release = {
+    versionName: '1.6.0',
+    versionCode: 16,
+    apkName: 'sonary-pro-v1.6.0.apk',
+    apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.6.0/sonary-pro-v1.6.0.apk',
+    sha256: 'e'.repeat(64),
+    sizeBytes: 50 * 1024 * 1024,
+    releaseNotes: 'Silent update',
+    releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.6.0',
+  };
+
+  const t0 = 1_700_100_000_000;
+  // 1. Primeira tentativa silenciosa dispara com silent: true
+  assert.strictEqual(await startBackgroundUpdateDownload(release, { silent: true, nowMs: t0 }), true);
+  assert.strictEqual(startCalls.length, 1);
+  assert.strictEqual(startCalls[0].silent, true);
+
+  // 2. Mesmo se o download falhou, nova tentativa silenciosa dentro de 12h é bloqueada (protege GitHub)
+  nativeState = { status: 'error', versionName: '1.6.0', progress: 0, error: 'HTTP 503' };
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, { silent: true, nowMs: t0 + 60 * 60 * 1000 }),
+    false
+  );
+  assert.strictEqual(startCalls.length, 1);
+
+  // 3. Clique manual (silent: false) nunca é bloqueado pelo cooldown de 12h
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, { silent: false, nowMs: t0 + 60 * 60 * 1000 }),
+    true
+  );
+  assert.strictEqual(startCalls.length, 2);
+  assert.strictEqual(startCalls[1].silent, false);
+
+  // 4. Após 12h, se já estiver ready para a mesma versão, não baixa de novo
+  nativeState = { status: 'ready', versionName: '1.6.0', progress: 1, localUri: 'file:///cache/updates/sonary-pro-v1.6.0.apk' };
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, {
+      silent: true,
+      nowMs: t0 + AUTO_DOWNLOAD_RETRY_COOLDOWN_MS + 1,
+    }),
+    false
+  );
+  assert.strictEqual(startCalls.length, 2);
+
+  // 5. Após 12h e em estado error, permite nova tentativa silenciosa
+  nativeState = { status: 'error', versionName: '1.6.0', progress: 0, error: 'retry' };
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, {
+      silent: true,
+      nowMs: t0 + AUTO_DOWNLOAD_RETRY_COOLDOWN_MS + 1,
+    }),
+    true
+  );
+  assert.strictEqual(startCalls.length, 3);
+
+  // 6. Elegibilidade para instalação silenciosa
+  const originalVersion = Platform.Version;
+  try {
+    Platform.Version = 33;
+    assert.strictEqual(
+      isEligibleForSilentInstall(release, { silentInstallBlockedVersion: null }, true),
+      true
+    );
+    assert.strictEqual(
+      isEligibleForSilentInstall(release, { silentInstallBlockedVersion: null }, false),
+      false
+    );
+    assert.strictEqual(
+      isEligibleForSilentInstall(release, { silentInstallBlockedVersion: '1.6.0' }, true),
+      false
+    );
+    assert.strictEqual(
+      isEligibleForSilentInstall(release, { silentInstallBlockedVersion: '1.5.0' }, true),
+      true
+    );
+    Platform.Version = 30;
+    assert.strictEqual(
+      isEligibleForSilentInstall(release, { silentInstallBlockedVersion: null }, true),
+      false
+    );
+  } finally {
+    Platform.Version = originalVersion;
+  }
+
+  // 7. Ponte de playback e agendamento ocioso
+  notifyUpdaterPlaybackActive(true);
+  notifyUpdaterPlaybackActive(false);
+  assert.deepStrictEqual(playbackCalls, [true, false]);
+  assert.strictEqual(await scheduleSilentUpdateInstall(), true);
+  assert.strictEqual(scheduleCalls, 1);
+});
+
+test('Updater App: AppState background agenda install ocioso, retorno do background checa update e bloqueio da ROM exibe modal 1-toque', async () => {
+  const App = require('../App').default;
+  const netInfoMock = require('./mocks/netInfoMock');
+  const { startNetworkMonitor } = require('../services/networkStatus');
+  const originalFetch = global.fetch;
+
+  let fetchCalls = 0;
+  let scheduleCalls = 0;
+  const silentStarts = [];
+  const playbackEvents = [];
+  let nativeState = { status: 'idle', progress: 0 };
+
+  global.fetch = async (url) => {
+    fetchCalls += 1;
+    assert.ok(String(url).endsWith('/releases/latest/download/latest.json'));
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        versionName: '1.7.0',
+        versionCode: 17,
+        apkName: 'sonary-pro-v1.7.0.apk',
+        apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.7.0/sonary-pro-v1.7.0.apk',
+        sha256: 'f'.repeat(64),
+        sizeBytes: 52 * 1024 * 1024,
+        releaseNotes: '- Áudio: Nova engine silenciosa',
+        releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.7.0',
+      }),
+    };
+  };
+
+  NativeModules.SonaryAppUpdater = {
+    getInstalledVersion: async () => ({ versionName: '1.0.5', versionCode: 7 }),
+    startBackgroundDownload: async (params) => {
+      silentStarts.push(params);
+      nativeState = {
+        status: 'downloading',
+        versionName: params.versionName,
+        versionCode: params.versionCode,
+        apkName: params.apkName,
+        apkUrl: params.apkUrl,
+        sha256: params.sha256,
+        sizeBytes: params.sizeBytes,
+        releaseNotes: params.releaseNotes,
+        releaseUrl: params.releaseUrl,
+        progress: 0.5,
+        silentDownload: Boolean(params.silent),
+      };
+    },
+    getDownloadState: async () => nativeState,
+    canRequestPackageInstalls: async () => true,
+    setPlaybackActive: (active) => {
+      playbackEvents.push(active);
+    },
+    scheduleSilentInstallIfReady: async () => {
+      scheduleCalls += 1;
+      return true;
+    },
+  };
+
+  netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'wifi' });
+  startNetworkMonitor();
+  await global.flushPromises();
+
+  let appTree;
+  try {
+    await actAsync(async () => {
+      appTree = renderer.create(React.createElement(App));
+    });
+    assert.ok(playbackEvents.length >= 1);
+
+    // Vai para background e volta para active -> dispara checagem leve no AppState e inicia pré-download silencioso em Wi-Fi
+    await actAsync(async () => {
+      AppState.__emitState('background');
+    });
+    assert.strictEqual(scheduleCalls, 0);
+
+    await actAsync(async () => {
+      AppState.__emitState('active');
+    });
+    assert.strictEqual(fetchCalls, 1);
+    assert.strictEqual(silentStarts.length, 1);
+    assert.strictEqual(silentStarts[0].silent, true);
+    assert.ok(!getAllText(appTree.root).includes('Atualização disponível'));
+
+    // Download silencioso conclui (ready) e dispositivo é elegível -> NÃO abre modal; ao ir para background, agenda install ocioso
+    nativeState = {
+      ...nativeState,
+      status: 'ready',
+      localUri: 'file:///cache/updates/sonary-pro-v1.7.0.apk',
+      progress: 1,
+      silentDownload: true,
+      silentInstallBlockedVersion: null,
+    };
+    await actAsync(async () => {
+      NativeEventEmitter.__emit(UPDATER_DOWNLOAD_EVENT, nativeState);
+    });
+    assert.ok(!getAllText(appTree.root).includes('Atualização pronta para instalar'));
+
+    await actAsync(async () => {
+      AppState.__emitState('background');
+    });
+    assert.strictEqual(scheduleCalls, 1);
+
+    // Simula ROM/Play Protect retornando STATUS_PENDING_USER_ACTION (marca silentInstallBlockedVersion) -> abre modal 1-toque "Instalar agora"
+    nativeState = {
+      ...nativeState,
+      silentInstallBlockedVersion: '1.7.0',
+    };
+    await actAsync(async () => {
+      AppState.__emitState('active');
+      NativeEventEmitter.__emit(UPDATER_DOWNLOAD_EVENT, nativeState);
+    });
+    const fallbackText = getAllText(appTree.root);
+    assert.ok(fallbackText.includes('Atualização pronta para instalar'));
+    assert.ok(fallbackText.includes('Instalar agora'));
+    assert.ok(!fallbackText.includes('52.0 MB'));
+  } finally {
+    global.fetch = originalFetch;
+    if (appTree) {
+      await actAsync(async () => {
+        appTree.unmount();
+      });
+    }
+  }
+});
+
+test('Updater CNG Plugins & CI: permissões silenciosas Android 12+/14+, InstallReceiver e RELEASE_NOTES no workflow', () => {
+  const sampleManifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:name=".MainApplication">
+  </application>
+</manifest>`;
+  const patchedManifest = patchAndroidManifestString(sampleManifest);
+  assert.ok(patchedManifest.includes('android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION'));
+  assert.ok(patchedManifest.includes('android.permission.ENFORCE_UPDATE_OWNERSHIP'));
+  assert.ok(
+    patchedManifest.includes(
+      '<receiver android:name="com.sonarypro.app.updater.SonaryUpdaterInstallReceiver" android:exported="false"/>'
+    )
+  );
+  assert.strictEqual(patchAndroidManifestString(patchedManifest), patchedManifest);
+
+  const appJson = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '..', 'app.json'), 'utf8')
+  );
+  const perms = appJson.expo?.android?.permissions || [];
+  assert.ok(perms.includes('android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION'));
+  assert.ok(perms.includes('android.permission.ENFORCE_UPDATE_OWNERSHIP'));
+
+  const releaseYml = fs.readFileSync(
+    path.join(__dirname, '..', '.github', 'workflows', 'release.yml'),
+    'utf8'
+  );
+  assert.ok(releaseYml.includes('fetch-depth: 0'));
+  assert.ok(releaseYml.includes('RELEASE_NOTES="$RAW_NOTES" node scripts/generate-release-manifest.js'));
+});
+
+test('Updater Runtime Fix 1: canAutoDownloadOnCurrentNetwork usa rede unmetered nativa e não grava cooldown se nativo retornar false', async () => {
+  // Sem isUnmeteredNetwork nativo: fallback para wifi / ethernet
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('wifi'), true);
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('ethernet'), true);
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('cellular'), false);
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('vpn'), false);
+
+  let nativeUnmetered = true;
+  let nativeStartResult = false;
+  const startCalls = [];
+  NativeModules.SonaryAppUpdater = {
+    isUnmeteredNetwork: async () => nativeUnmetered,
+    startBackgroundDownload: async (params) => {
+      startCalls.push(params);
+      return nativeStartResult;
+    },
+    getDownloadState: async () => ({ status: 'idle', progress: 0 }),
+  };
+
+  // VPN sobre Wi-Fi (fallback 'vpn', nativo unmetered=true) -> permitido
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('vpn'), true);
+  // Wi-Fi roteado/hotspot tarifado (fallback 'wifi', nativo unmetered=false) -> bloqueado
+  nativeUnmetered = false;
+  assert.strictEqual(await canAutoDownloadOnCurrentNetwork('wifi'), false);
+
+  const release = {
+    versionName: '1.8.0',
+    versionCode: 18,
+    apkName: 'sonary-pro-v1.8.0.apk',
+    apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.8.0/sonary-pro-v1.8.0.apk',
+    sha256: 'a'.repeat(64),
+    sizeBytes: 50 * 1024 * 1024,
+    releaseNotes: 'Notas v1.8.0',
+    releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.8.0',
+  };
+
+  const t0 = 1_700_200_000_000;
+  // Quando nativo recusa (retorna false), NÃO grava cooldown de 12h no SQLite
+  nativeStartResult = false;
+  assert.strictEqual(await startBackgroundUpdateDownload(release, { silent: true, nowMs: t0 }), false);
+  assert.strictEqual(startCalls.length, 1);
+
+  // Minutos depois, quando o nativo aceitar (retorna true), consegue iniciar e grava o cooldown
+  nativeStartResult = true;
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, { silent: true, nowMs: t0 + 60_000 }),
+    true
+  );
+  assert.strictEqual(startCalls.length, 2);
+
+  // Tentativa seguinte dentro de 12h fica bloqueada pelo cooldown gravado
+  assert.strictEqual(
+    await startBackgroundUpdateDownload(release, { silent: true, nowMs: t0 + 120_000 }),
+    false
+  );
+  assert.strictEqual(startCalls.length, 2);
+
+  // Paridade nativa no plugin Kotlin
+  const pluginSrc = fs.readFileSync(path.join(__dirname, '..', 'plugins', 'withAppUpdater.js'), 'utf8');
+  assert.ok(pluginSrc.includes('NetworkCapabilities.NET_CAPABILITY_INTERNET'));
+  assert.ok(pluginSrc.includes('NetworkCapabilities.NET_CAPABILITY_NOT_METERED'));
+  assert.ok(pluginSrc.includes('ExistingWorkPolicy.REPLACE'));
+  assert.ok(!pluginSrc.includes('if (silent) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE'));
+  assert.ok(/if \(!silent\)\s*\{\s*val initialState = SonaryUpdaterState\(/.test(pluginSrc));
+});
+
+test('Updater Runtime Fix 2 & 3: playbackService sincroniza PlaybackState headless; Kotlin mantém isPlaybackActive em memória, agenda ao pausar em background e abandona sessões órfãs', async () => {
+  const TrackPlayerMod = require('react-native-track-player');
+  const TrackPlayer = TrackPlayerMod.default || TrackPlayerMod;
+  const { playbackService } = require('../service');
+  const playbackEvents = [];
+
+  NativeModules.SonaryAppUpdater = {
+    setPlaybackActive: (active) => {
+      playbackEvents.push(active);
+    },
+  };
+
+  await playbackService();
+  TrackPlayer.emit(TrackPlayerMod.Event.PlaybackState, { state: TrackPlayerMod.State.Playing });
+  TrackPlayer.emit(TrackPlayerMod.Event.PlaybackState, { state: TrackPlayerMod.State.Buffering });
+  TrackPlayer.emit(TrackPlayerMod.Event.PlaybackState, { state: TrackPlayerMod.State.Loading });
+  TrackPlayer.emit(TrackPlayerMod.Event.PlaybackState, { state: TrackPlayerMod.State.Paused });
+  TrackPlayer.emit(TrackPlayerMod.Event.PlaybackState, { state: TrackPlayerMod.State.Stopped });
+
+  assert.deepStrictEqual(playbackEvents, [true, true, true, false, false]);
+
+  const pluginSrc = fs.readFileSync(path.join(__dirname, '..', 'plugins', 'withAppUpdater.js'), 'utf8');
+  // Fix 2: isPlaybackActive em memória (SonaryUpdaterEvents), não em SharedPreferences
+  assert.ok(pluginSrc.includes('var isPlaybackActive: Boolean = false'));
+  assert.ok(!pluginSrc.includes('KEY_PLAYBACK_ACTIVE'));
+  assert.ok(pluginSrc.includes('if (SonaryUpdaterEvents.isPlaybackActive) return false'));
+  assert.ok(pluginSrc.includes('if (wasActive && !active && !SonaryUpdaterEvents.isUiForeground)'));
+  // Fix 3: abandono de sessões órfãs no receiver e antes de createSession
+  assert.ok(pluginSrc.includes('intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)'));
+  assert.ok(pluginSrc.includes('appCtx.packageManager.packageInstaller.abandonSession(sessionId)'));
+  assert.ok(pluginSrc.includes('packageInstaller.mySessions.forEach'));
+});
+
+test('Updater Runtime Fix 4: UpdateModal não auto-abre instalador ao finalizar pré-download silencioso e commit zero-click exige SHA-256', async () => {
+  let installedUri = null;
+  NativeModules.SonaryAppUpdater = {
+    startBackgroundDownload: async () => true,
+    getDownloadState: async () => ({ status: 'idle', progress: 0 }),
+    canRequestPackageInstalls: async () => true,
+    installApk: async (uri) => {
+      installedUri = uri;
+    },
+  };
+
+  const release = {
+    versionName: '1.9.0',
+    versionCode: 19,
+    apkName: 'sonary-pro-v1.9.0.apk',
+    apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.9.0/sonary-pro-v1.9.0.apk',
+    sha256: 'b'.repeat(64),
+    sizeBytes: 44 * 1024 * 1024,
+    releaseNotes: 'Notas v1.9.0',
+    releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.9.0',
+  };
+
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(
+      React.createElement(UpdateModal, {
+        visible: true,
+        installedVersion: { versionName: '1.0.5', versionCode: 7 },
+        release,
+        onClose: () => {},
+      })
+    );
+  });
+
+  // Pré-download silencioso termina enquanto modal está aberto -> vira "Instalar agora" SEM disparar installApk
+  await actAsync(async () => {
+    NativeEventEmitter.__emit(UPDATER_DOWNLOAD_EVENT, {
+      status: 'ready',
+      versionName: '1.9.0',
+      localUri: 'file:///cache/updates/sonary-pro-v1.9.0.apk',
+      progress: 1,
+      silentDownload: true,
+    });
+  });
+  const text = getAllText(tree.root);
+  assert.ok(text.includes('Atualização pronta para instalar'));
+  assert.ok(text.includes('Instalar agora'));
+  assert.strictEqual(installedUri, null);
+
+  // Download manual (silentDownload: false) continua disparando installApk ao concluir
+  await actAsync(async () => {
+    NativeEventEmitter.__emit(UPDATER_DOWNLOAD_EVENT, {
+      status: 'ready',
+      versionName: '1.9.0',
+      localUri: 'file:///cache/updates/sonary-pro-v1.9.0.apk',
+      progress: 1,
+      silentDownload: false,
+    });
+  });
+  assert.strictEqual(installedUri, 'file:///cache/updates/sonary-pro-v1.9.0.apk');
+
+  const pluginSrc = fs.readFileSync(path.join(__dirname, '..', 'plugins', 'withAppUpdater.js'), 'utf8');
+  assert.ok(pluginSrc.includes('if (state.sha256.isNullOrBlank() || !verifyFileSha256(canonicalApk, state.sha256))'));
+});
+
+test('Updater Runtime Fix 5: trocar de 4G/5G para Wi-Fi inicia pré-download silencioso para atualização pendente', async () => {
+  const App = require('../App').default;
+  const netInfoMock = require('./mocks/netInfoMock');
+  const { startNetworkMonitor } = require('../services/networkStatus');
+
+  const cachedRelease = {
+    versionName: '1.9.5',
+    versionCode: 20,
+    apkName: 'sonary-pro-v1.9.5.apk',
+    apkUrl: 'https://github.com/appsonary/sonary_app/releases/download/v1.9.5/sonary-pro-v1.9.5.apk',
+    sha256: 'c'.repeat(64),
+    sizeBytes: 49 * 1024 * 1024,
+    releaseNotes: 'Atualização pendente na troca de rede.',
+    releaseUrl: 'https://github.com/appsonary/sonary_app/releases/tag/v1.9.5',
+  };
+
+  let isUnmetered = false;
+  const startCalls = [];
+  NativeModules.SonaryAppUpdater = {
+    getInstalledVersion: async () => ({ versionName: '1.0.5', versionCode: 7 }),
+    isUnmeteredNetwork: async () => isUnmetered,
+    startBackgroundDownload: async (params) => {
+      startCalls.push(params);
+      return true;
+    },
+    getDownloadState: async () => ({ status: 'idle', progress: 0 }),
+    canRequestPackageInstalls: async () => true,
+  };
+
+  await saveCachedAvailableUpdate(cachedRelease);
+
+  // Inicia no 4G/5G (tarifado): não faz pré-download silencioso
+  netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'cellular' });
+  startNetworkMonitor();
+  await global.flushPromises();
+
+  let appTree;
+  try {
+    await actAsync(async () => {
+      appTree = renderer.create(React.createElement(App));
+    });
+    assert.strictEqual(startCalls.length, 0);
+
+    // Usuário entra no Wi-Fi não-tarifado -> dispara pré-download silencioso automaticamente
+    isUnmetered = true;
+    await actAsync(async () => {
+      netInfoMock.__emitNetInfoState({ isConnected: true, isInternetReachable: true, type: 'wifi' });
+    });
+    assert.strictEqual(startCalls.length, 1);
+    assert.strictEqual(startCalls[0].silent, true);
+    assert.strictEqual(startCalls[0].versionName, '1.9.5');
+  } finally {
     if (appTree) {
       await actAsync(async () => {
         appTree.unmount();

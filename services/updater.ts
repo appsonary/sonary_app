@@ -10,9 +10,11 @@ const appJson = require('../app.json') as {
 export const GITHUB_REPO = 'appsonary/sonary_app';
 export const FALLBACK_MANIFEST_URL = 'https://appsonary.com/releases/latest.json';
 export const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000;
+export const AUTO_DOWNLOAD_RETRY_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 export const UPDATER_DOWNLOAD_EVENT = 'SonaryUpdaterDownloadChanged';
 const UPDATER_LAST_CHECK_KEY = 'updater_last_check_at';
 const UPDATER_AVAILABLE_RELEASE_KEY = 'updater_available_release';
+const UPDATER_AUTO_DOWNLOAD_ATTEMPT_KEY = 'updater_auto_download_attempt';
 const MIN_VALID_APK_BYTES = 1024 * 1024; // 1 MB
 
 export interface InstalledAppVersion {
@@ -47,6 +49,8 @@ export interface UpdateDownloadState {
   progress: number;
   error: string | null;
   sha256Verified: boolean;
+  silentDownload?: boolean;
+  silentInstallBlockedVersion?: string | null;
   updatedAt: number;
 }
 
@@ -64,6 +68,8 @@ export const IDLE_UPDATE_DOWNLOAD_STATE: UpdateDownloadState = {
   progress: 0,
   error: null,
   sha256Verified: false,
+  silentDownload: false,
+  silentInstallBlockedVersion: null,
   updatedAt: 0,
 };
 
@@ -88,10 +94,14 @@ interface NativeUpdaterSpec {
     sizeBytes: number | null;
     releaseNotes: string;
     releaseUrl: string;
-  }) => Promise<void>;
+    silent?: boolean;
+  }) => Promise<boolean | void>;
   cancelBackgroundDownload?: () => Promise<void>;
   getDownloadState?: () => Promise<Record<string, unknown> | null>;
   clearDownloadState?: () => Promise<void>;
+  isUnmeteredNetwork?: () => Promise<boolean>;
+  setPlaybackActive?: (active: boolean) => void;
+  scheduleSilentInstallIfReady?: () => Promise<boolean>;
 }
 
 function getNativeUpdater(): NativeUpdaterSpec | null {
@@ -369,6 +379,10 @@ export async function checkForAppUpdate(
     }
 
     if (!release) {
+      if (!options.force) {
+        // Cooldown de falha (15 min) protege o limite de 60 req/h da API REST do GitHub
+        await setAppSetting(UPDATER_LAST_CHECK_KEY, String(nowMs)).catch(() => {});
+      }
       if (lastErrorMessage) {
         return {
           status: 'error',
@@ -376,7 +390,7 @@ export async function checkForAppUpdate(
           error: lastErrorMessage,
         };
       }
-      // Sem release válida (ex.: rascunho/upload incompleto): preserva cache e não ativa throttle
+      // Sem release válida (ex.: rascunho/upload incompleto): preserva cache local
       return { status: 'up_to_date', installed };
     }
 
@@ -390,6 +404,9 @@ export async function checkForAppUpdate(
     await saveCachedAvailableUpdate(release).catch(() => {});
     return { status: 'update_available', installed, release };
   } catch (err) {
+    if (!options.force) {
+      await setAppSetting(UPDATER_LAST_CHECK_KEY, String(nowMs)).catch(() => {});
+    }
     return {
       status: 'error',
       installed,
@@ -470,6 +487,11 @@ function normalizeDownloadState(raw: unknown): UpdateDownloadState {
     progress: Number.isFinite(rawProgress) ? Math.min(1, Math.max(0, rawProgress)) : 0,
     error: typeof obj.error === 'string' && obj.error ? obj.error : null,
     sha256Verified: Boolean(obj.sha256Verified),
+    silentDownload: Boolean(obj.silentDownload),
+    silentInstallBlockedVersion:
+      typeof obj.silentInstallBlockedVersion === 'string' && obj.silentInstallBlockedVersion
+        ? normalizeVersionName(obj.silentInstallBlockedVersion)
+        : null,
     updatedAt: Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : 0,
   };
 }
@@ -534,7 +556,29 @@ export function subscribeUpdateDownload(
   }
 }
 
-export async function startBackgroundUpdateDownload(release: RemoteReleaseInfo): Promise<void> {
+export async function canAutoDownloadOnCurrentNetwork(
+  fallbackConnectionType: string
+): Promise<boolean> {
+  const nativeMod = getNativeUpdater();
+  if (nativeMod?.isUnmeteredNetwork) {
+    try {
+      return Boolean(await nativeMod.isUnmeteredNetwork());
+    } catch {
+      return false;
+    }
+  }
+  return fallbackConnectionType === 'wifi' || fallbackConnectionType === 'ethernet';
+}
+
+export interface StartBackgroundUpdateOptions {
+  silent?: boolean;
+  nowMs?: number;
+}
+
+export async function startBackgroundUpdateDownload(
+  release: RemoteReleaseInfo,
+  options: StartBackgroundUpdateOptions = {}
+): Promise<boolean> {
   if (!isTrustedGitHubUrl(release.apkUrl)) {
     throw new Error('URL de download da atualização não é confiável.');
   }
@@ -542,7 +586,49 @@ export async function startBackgroundUpdateDownload(release: RemoteReleaseInfo):
   if (!nativeMod?.startBackgroundDownload) {
     throw new Error('Download em segundo plano disponível apenas no build Android instalado.');
   }
-  await nativeMod.startBackgroundDownload({
+
+  const silent = Boolean(options.silent);
+  const nowMs = options.nowMs ?? Date.now();
+  const normalizedTarget = normalizeVersionName(release.versionName);
+
+  if (silent) {
+    const currentState = await getUpdateDownloadState().catch(() => IDLE_UPDATE_DOWNLOAD_STATE);
+    const currentVersion = currentState.versionName
+      ? normalizeVersionName(currentState.versionName)
+      : '';
+    if (
+      normalizedTarget &&
+      currentVersion === normalizedTarget &&
+      (currentState.status === 'downloading' || currentState.status === 'ready')
+    ) {
+      return false;
+    }
+
+    try {
+      const rawAttempt = await getAppSetting(UPDATER_AUTO_DOWNLOAD_ATTEMPT_KEY);
+      if (rawAttempt) {
+        const parsed = JSON.parse(rawAttempt) as {
+          versionName?: string;
+          attemptedAt?: number;
+        };
+        const lastVersion = parsed?.versionName ? normalizeVersionName(parsed.versionName) : '';
+        const lastAt = Number(parsed?.attemptedAt);
+        if (
+          normalizedTarget &&
+          lastVersion === normalizedTarget &&
+          Number.isFinite(lastAt) &&
+          lastAt > 0 &&
+          nowMs - lastAt < AUTO_DOWNLOAD_RETRY_COOLDOWN_MS
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      // prossegue se leitura do cooldown falhar
+    }
+  }
+
+  const res = await nativeMod.startBackgroundDownload({
     apkUrl: release.apkUrl,
     apkName: release.apkName,
     versionName: release.versionName,
@@ -551,7 +637,53 @@ export async function startBackgroundUpdateDownload(release: RemoteReleaseInfo):
     sizeBytes: release.sizeBytes,
     releaseNotes: release.releaseNotes,
     releaseUrl: release.releaseUrl,
+    silent,
   });
+  if (silent && res === false) {
+    return false;
+  }
+
+  if (silent) {
+    await setAppSetting(
+      UPDATER_AUTO_DOWNLOAD_ATTEMPT_KEY,
+      JSON.stringify({ versionName: normalizedTarget, attemptedAt: nowMs })
+    ).catch(() => {});
+  }
+  return true;
+}
+
+export function isEligibleForSilentInstall(
+  release: Pick<RemoteReleaseInfo, 'versionName'> | null | undefined,
+  downloadState: Pick<UpdateDownloadState, 'silentInstallBlockedVersion'> | null | undefined,
+  canInstallPackages: boolean
+): boolean {
+  if (Platform.OS !== 'android') return false;
+  const apiLevel = typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
+  if (!Number.isFinite(apiLevel) || apiLevel < 31) return false;
+  if (!canInstallPackages || !supportsBackgroundUpdateDownload()) return false;
+  const targetVersion = normalizeVersionName(release?.versionName || '');
+  if (!targetVersion) return false;
+  const blocked = normalizeVersionName(downloadState?.silentInstallBlockedVersion || '');
+  if (blocked && blocked === targetVersion) return false;
+  return true;
+}
+
+export function notifyUpdaterPlaybackActive(isPlaying: boolean): void {
+  try {
+    getNativeUpdater()?.setPlaybackActive?.(Boolean(isPlaying));
+  } catch {
+    // no-op seguro em ambientes sem módulo nativo
+  }
+}
+
+export async function scheduleSilentUpdateInstall(): Promise<boolean> {
+  const nativeMod = getNativeUpdater();
+  if (!nativeMod?.scheduleSilentInstallIfReady) return false;
+  try {
+    return Boolean(await nativeMod.scheduleSilentInstallIfReady());
+  } catch {
+    return false;
+  }
 }
 
 export async function cancelBackgroundUpdateDownload(): Promise<void> {

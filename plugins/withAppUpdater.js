@@ -9,10 +9,13 @@ const {
 } = require('@expo/config-plugins');
 
 const REQUEST_INSTALL_PERM = 'android.permission.REQUEST_INSTALL_PACKAGES';
+const UPDATE_WITHOUT_USER_ACTION_PERM = 'android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION';
+const ENFORCE_UPDATE_OWNERSHIP_PERM = 'android.permission.ENFORCE_UPDATE_OWNERSHIP';
 const FGS_DATA_SYNC_PERM = 'android.permission.FOREGROUND_SERVICE_DATA_SYNC';
 const WORK_MANAGER_DEP = 'implementation("androidx.work:work-runtime-ktx:2.9.0")';
 const WORK_FGS_SERVICE = 'androidx.work.impl.foreground.SystemForegroundService';
 const UPDATER_CANCEL_RECEIVER = 'com.sonarypro.app.updater.SonaryUpdaterCancelReceiver';
+const UPDATER_INSTALL_RECEIVER = 'com.sonarypro.app.updater.SonaryUpdaterInstallReceiver';
 const UPDATER_PROVIDER_AUTHORITY = '${applicationId}.updater.fileprovider';
 const UPDATER_PACKAGE_IMPORT = 'import com.sonarypro.app.updater.SonaryUpdaterPackage';
 
@@ -44,6 +47,8 @@ data class SonaryUpdaterState(
   val progress: Double = 0.0,
   val error: String? = null,
   val sha256Verified: Boolean = false,
+  val silentDownload: Boolean = false,
+  val silentInstallBlockedVersion: String? = null,
   val updatedAt: Long = 0L,
 ) {
   fun toWritableMap(): WritableMap = Arguments.createMap().apply {
@@ -60,6 +65,12 @@ data class SonaryUpdaterState(
     putDouble("progress", progress.coerceIn(0.0, 1.0))
     if (error != null) putString("error", error) else putNull("error")
     putBoolean("sha256Verified", sha256Verified)
+    putBoolean("silentDownload", silentDownload)
+    if (silentInstallBlockedVersion != null) {
+      putString("silentInstallBlockedVersion", silentInstallBlockedVersion)
+    } else {
+      putNull("silentInstallBlockedVersion")
+    }
     putDouble("updatedAt", updatedAt.toDouble())
   }
 }
@@ -85,6 +96,8 @@ class SonaryUpdaterStateStore(context: Context) {
       progress = prefs.getFloat("progress", 0f).toDouble(),
       error = prefs.getString("error", null),
       sha256Verified = prefs.getBoolean("sha256Verified", false),
+      silentDownload = prefs.getBoolean("silentDownload", false),
+      silentInstallBlockedVersion = prefs.getString(KEY_SILENT_BLOCKED_VERSION, null),
       updatedAt = prefs.getLong("updatedAt", 0L),
     )
   }
@@ -104,17 +117,127 @@ class SonaryUpdaterStateStore(context: Context) {
       putFloat("progress", state.progress.coerceIn(0.0, 1.0).toFloat())
       putString("error", state.error)
       putBoolean("sha256Verified", state.sha256Verified)
+      putBoolean("silentDownload", state.silentDownload)
       putLong("updatedAt", state.updatedAt)
       apply()
     }
   }
 
   fun clear() {
-    prefs.edit().clear().apply()
+    prefs.edit().apply {
+      remove("status")
+      remove("versionName")
+      remove("versionCode")
+      remove("apkName")
+      remove("apkUrl")
+      remove("sha256")
+      remove("sizeBytes")
+      remove("releaseNotes")
+      remove("releaseUrl")
+      remove("localUri")
+      remove("progress")
+      remove("error")
+      remove("sha256Verified")
+      remove("silentDownload")
+      remove("updatedAt")
+      apply()
+    }
   }
+
+  fun savePendingReleaseNotes(versionName: String, releaseNotes: String?) {
+    val clean = normalizeVersion(versionName)
+    if (clean.isBlank()) return
+    prefs.edit().apply {
+      putString(KEY_PENDING_NOTES_VERSION, clean)
+      if (!releaseNotes.isNullOrBlank()) {
+        putString(KEY_PENDING_NOTES_TEXT, releaseNotes)
+      } else {
+        remove(KEY_PENDING_NOTES_TEXT)
+      }
+      apply()
+    }
+  }
+
+  fun getPendingReleaseNotes(versionName: String?): String? {
+    val clean = normalizeVersion(versionName ?: "")
+    if (clean.isBlank()) return null
+    val savedVersion = prefs.getString(KEY_PENDING_NOTES_VERSION, null) ?: return null
+    if (!savedVersion.equals(clean, ignoreCase = true)) return null
+    return prefs.getString(KEY_PENDING_NOTES_TEXT, null)
+  }
+
+  fun clearAllAfterInstallSuccess() {
+    clear()
+    prefs.edit().apply {
+      remove(KEY_SILENT_BLOCKED_VERSION)
+      remove(KEY_LAST_AUTO_ATTEMPT_VERSION)
+      remove(KEY_LAST_AUTO_ATTEMPT_AT)
+      remove(KEY_PENDING_NOTES_VERSION)
+      remove(KEY_PENDING_NOTES_TEXT)
+      apply()
+    }
+  }
+
+  fun recordAutoAttempt(versionName: String, atMs: Long = System.currentTimeMillis()) {
+    val clean = normalizeVersion(versionName)
+    if (clean.isBlank()) return
+    prefs.edit()
+      .putString(KEY_LAST_AUTO_ATTEMPT_VERSION, clean)
+      .putLong(KEY_LAST_AUTO_ATTEMPT_AT, atMs)
+      .apply()
+  }
+
+  fun getLastAutoAttemptVersion(): String? = prefs.getString(KEY_LAST_AUTO_ATTEMPT_VERSION, null)
+
+  fun getLastAutoAttemptAt(): Long = prefs.getLong(KEY_LAST_AUTO_ATTEMPT_AT, 0L)
+
+  fun canStartAutoAttempt(
+    versionName: String,
+    nowMs: Long = System.currentTimeMillis(),
+    cooldownMs: Long = AUTO_DOWNLOAD_COOLDOWN_MS,
+  ): Boolean {
+    val clean = normalizeVersion(versionName)
+    if (clean.isBlank()) return false
+    val lastVersion = getLastAutoAttemptVersion() ?: return true
+    val lastAt = getLastAutoAttemptAt()
+    if (!lastVersion.equals(clean, ignoreCase = true) || lastAt <= 0L) return true
+    return (nowMs - lastAt) >= cooldownMs
+  }
+
+  fun getSilentInstallBlockedVersion(): String? = prefs.getString(KEY_SILENT_BLOCKED_VERSION, null)
+
+  fun setSilentInstallBlockedVersion(versionName: String?) {
+    val clean = versionName?.let { normalizeVersion(it) }?.takeIf { it.isNotBlank() }
+    prefs.edit().apply {
+      if (clean != null) {
+        putString(KEY_SILENT_BLOCKED_VERSION, clean)
+      } else {
+        remove(KEY_SILENT_BLOCKED_VERSION)
+      }
+      apply()
+    }
+  }
+
+  fun recordPlaybackActiveAt(nowMs: Long = System.currentTimeMillis()) {
+    prefs.edit()
+      .putLong(KEY_LAST_PLAYBACK_ACTIVE_AT, nowMs)
+      .apply()
+  }
+
+  fun getLastPlaybackActiveAt(): Long = prefs.getLong(KEY_LAST_PLAYBACK_ACTIVE_AT, 0L)
 
   companion object {
     private const val PREFS_NAME = "sonary_app_updater_state"
+    private const val KEY_LAST_AUTO_ATTEMPT_VERSION = "lastAutoAttemptVersion"
+    private const val KEY_LAST_AUTO_ATTEMPT_AT = "lastAutoAttemptAt"
+    private const val KEY_SILENT_BLOCKED_VERSION = "silentInstallBlockedVersion"
+    private const val KEY_LAST_PLAYBACK_ACTIVE_AT = "lastPlaybackActiveAt"
+    private const val KEY_PENDING_NOTES_VERSION = "pendingReleaseNotesVersion"
+    private const val KEY_PENDING_NOTES_TEXT = "pendingReleaseNotesText"
+    const val AUTO_DOWNLOAD_COOLDOWN_MS = 12L * 60L * 60L * 1000L
+
+    fun normalizeVersion(raw: String): String =
+      raw.trim().removePrefix("v").removePrefix("V").substringBefore("-").trim()
   }
 }
 `,
@@ -135,6 +258,12 @@ object SonaryUpdaterEvents {
 
   @Volatile
   var isWorkerRunning: Boolean = false
+
+  @Volatile
+  var isUiForeground: Boolean = false
+
+  @Volatile
+  var isPlaybackActive: Boolean = false
 
   fun attachReactContext(context: ReactApplicationContext) {
     reactContext = context
@@ -170,6 +299,7 @@ class SonaryUpdaterCancelReceiver : BroadcastReceiver() {
     SonaryUpdaterEvents.cancelled = true
     System.setProperty("sonary.updater.running", "false")
     WorkManager.getInstance(appCtx).cancelUniqueWork(SonaryUpdaterWorker.UNIQUE_WORK_NAME)
+    SonaryUpdaterIdleInstallWorker.cancel(appCtx)
 
     try {
       val updatesDir = File(appCtx.cacheDir, "updates")
@@ -262,8 +392,11 @@ class SonaryUpdaterWorker(
     val sha256 = inputData.getString(KEY_SHA256)?.takeIf { it.isNotBlank() } ?: stored.sha256
     val rawSize = inputData.getLong(KEY_SIZE_BYTES, stored.sizeBytes ?: -1L)
     val sizeBytes = if (rawSize > 0L) rawSize else null
-    val releaseNotes = inputData.getString(KEY_RELEASE_NOTES) ?: stored.releaseNotes
+    val releaseNotes = inputData.getString(KEY_RELEASE_NOTES)
+      ?: store.getPendingReleaseNotes(versionName)
+      ?: stored.releaseNotes
     val releaseUrl = inputData.getString(KEY_RELEASE_URL) ?: stored.releaseUrl
+    val silent = inputData.getBoolean(KEY_SILENT, stored.silentDownload)
 
     val updatesDir = File(applicationContext.cacheDir, "updates").apply { mkdirs() }
     val partFile = File(updatesDir, "$safeName.part")
@@ -280,6 +413,8 @@ class SonaryUpdaterWorker(
       releaseNotes = releaseNotes,
       releaseUrl = releaseUrl,
       progress = 0.0,
+      silentDownload = silent,
+      silentInstallBlockedVersion = store.getSilentInstallBlockedVersion(),
       updatedAt = System.currentTimeMillis(),
     )
 
@@ -304,7 +439,9 @@ class SonaryUpdaterWorker(
       store.write(baseState)
       SonaryUpdaterEvents.emitState(baseState)
       val titleLabel = if (versionName.isNotBlank()) "Baixando Sonary v$versionName" else "Baixando atualização"
-      trySetForegroundSafely(buildProgressForegroundInfo(titleLabel, 0, true))
+      if (!silent) {
+        trySetForegroundSafely(buildProgressForegroundInfo(titleLabel, 0, true))
+      }
 
       val conn = openTrustedConnection(apkUrl)
       try {
@@ -351,7 +488,7 @@ class SonaryUpdaterWorker(
                 val progressState = baseState.copy(progress = ratio, updatedAt = now)
                 store.write(progressState)
                 SonaryUpdaterEvents.emitState(progressState)
-                if (pct != lastPct) {
+                if (!silent && pct != lastPct) {
                   lastPct = pct
                   try {
                     notificationManager.notify(
@@ -417,7 +554,11 @@ class SonaryUpdaterWorker(
       store.write(readyState)
       SonaryUpdaterEvents.emitState(readyState)
       notificationManager.cancel(NOTIFICATION_ID)
-      postReadyNotification(versionName)
+      if (silent && SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, versionName, store)) {
+        SonaryUpdaterIdleInstallWorker.enqueue(applicationContext, 65L)
+      } else if (!silent || !SonaryUpdaterEvents.isUiForeground) {
+        SonaryUpdaterInstaller.postReadyNotification(applicationContext, versionName)
+      }
       return@withContext Result.success()
     } catch (err: Throwable) {
       partFile.delete()
@@ -559,28 +700,6 @@ class SonaryUpdaterWorker(
     }
   }
 
-  private fun postReadyNotification(versionName: String) {
-    try {
-      ensureNotificationChannel()
-      val title = if (versionName.isNotBlank()) {
-        "Atualização v$versionName pronta"
-      } else {
-        "Atualização do Sonary pronta"
-      }
-      val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-        .setContentTitle(title)
-        .setContentText("Toque para instalar a nova versão.")
-        .setSmallIcon(applicationContext.applicationInfo.icon)
-        .setAutoCancel(true)
-        .setSilent(true)
-        .setContentIntent(buildOpenUpdaterPendingIntent())
-        .build()
-      notificationManager.notify(READY_NOTIFICATION_ID, notification)
-    } catch (_: Throwable) {
-      // Ignora caso POST_NOTIFICATIONS não esteja habilitada
-    }
-  }
-
   companion object {
     const val UNIQUE_WORK_NAME = "sonary_app_update_download"
     const val CHANNEL_ID = "sonary_app_updates"
@@ -596,6 +715,7 @@ class SonaryUpdaterWorker(
     const val KEY_SIZE_BYTES = "sizeBytes"
     const val KEY_RELEASE_NOTES = "releaseNotes"
     const val KEY_RELEASE_URL = "releaseUrl"
+    const val KEY_SILENT = "silent"
 
     fun isTrustedGitHubUrl(rawUrl: String): Boolean {
       return try {
@@ -615,12 +735,421 @@ class SonaryUpdaterWorker(
 }
 `,
 
+  'SonaryUpdaterInstaller.kt': `package com.sonarypro.app.updater
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+
+object SonaryUpdaterInstaller {
+  const val PLAYBACK_IDLE_GRACE_MS = 60_000L
+  private const val MIN_VALID_APK_BYTES = 1024L * 1024L
+  private const val INSTALL_RESULT_REQUEST_CODE = 4303
+
+  fun resolveLocalFile(fileUri: String): File {
+    val parsed = Uri.parse(fileUri)
+    val rawPath = if (parsed.scheme == "file" && !parsed.path.isNullOrBlank()) {
+      parsed.path!!
+    } else {
+      fileUri
+    }
+    return File(rawPath)
+  }
+
+  fun verifyFileSha256(file: File, expectedSha256: String): Boolean {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(16 * 1024)
+    FileInputStream(file).use { input ->
+      while (true) {
+        val read = input.read(buffer)
+        if (read == -1) break
+        digest.update(buffer, 0, read)
+      }
+    }
+    val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+    return actualHex.equals(expectedSha256.trim(), ignoreCase = true)
+  }
+
+  fun isNewerThanInstalled(context: Context, versionName: String?, versionCode: Int?): Boolean {
+    return try {
+      val pm = context.packageManager
+      val pkgName = context.packageName
+      val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        pm.getPackageInfo(pkgName, PackageManager.PackageInfoFlags.of(0))
+      } else {
+        @Suppress("DEPRECATION")
+        pm.getPackageInfo(pkgName, 0)
+      }
+      val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.longVersionCode.toInt()
+      } else {
+        @Suppress("DEPRECATION")
+        info.versionCode
+      }
+      if (versionCode != null && versionCode > 0 && installedCode > 0 && versionCode != installedCode) {
+        return versionCode > installedCode
+      }
+      val remoteClean = SonaryUpdaterStateStore.normalizeVersion(versionName ?: "")
+      val installedClean = SonaryUpdaterStateStore.normalizeVersion(info.versionName ?: "0.0.0")
+      if (remoteClean.isBlank()) return false
+      compareSemver(remoteClean, installedClean) > 0
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  private fun compareSemver(a: String, b: String): Int {
+    val pa = a.split(".").map { it.toIntOrNull() ?: 0 }
+    val pb = b.split(".").map { it.toIntOrNull() ?: 0 }
+    val len = maxOf(pa.size, pb.size, 3)
+    for (i in 0 until len) {
+      val da = pa.getOrElse(i) { 0 }
+      val db = pb.getOrElse(i) { 0 }
+      if (da > db) return 1
+      if (da < db) return -1
+    }
+    return 0
+  }
+
+  fun isEligibleForSilentInstall(
+    context: Context,
+    versionName: String?,
+    store: SonaryUpdaterStateStore,
+  ): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+    if (!context.packageManager.canRequestPackageInstalls()) return false
+    val cleanVersion = SonaryUpdaterStateStore.normalizeVersion(versionName ?: "")
+    if (cleanVersion.isBlank()) return false
+    val blocked = store.getSilentInstallBlockedVersion()
+    if (blocked != null && blocked.equals(cleanVersion, ignoreCase = true)) return false
+    return true
+  }
+
+  fun isDeviceIdleForSilentUpdate(
+    context: Context,
+    store: SonaryUpdaterStateStore,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Boolean {
+    if (SonaryUpdaterEvents.isUiForeground) return false
+    if (SonaryUpdaterEvents.isWorkerRunning) return false
+    val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    if (audioManager?.isMusicActive == true) return false
+    if (SonaryUpdaterEvents.isPlaybackActive) return false
+    val lastPlaybackAt = store.getLastPlaybackActiveAt()
+    if (lastPlaybackAt > 0L && (nowMs - lastPlaybackAt) <= PLAYBACK_IDLE_GRACE_MS) return false
+    if (System.getProperty("sonary.downloads.running") == "true") return false
+    if (System.getProperty("sonary.playlistimport.running") == "true") return false
+    return true
+  }
+
+  fun commitSilentInstall(context: Context, state: SonaryUpdaterState): Boolean {
+    val uri = state.localUri ?: return false
+    val file = resolveLocalFile(uri)
+    val updatesDir = File(context.cacheDir, "updates").canonicalFile
+    val canonicalApk = try {
+      file.canonicalFile
+    } catch (_: Throwable) {
+      return false
+    }
+    if (!canonicalApk.path.startsWith(updatesDir.path + File.separator)) return false
+    if (!canonicalApk.exists() || !canonicalApk.isFile || canonicalApk.length() < MIN_VALID_APK_BYTES) {
+      return false
+    }
+    if (state.sha256.isNullOrBlank() || !verifyFileSha256(canonicalApk, state.sha256)) {
+      if (!state.sha256.isNullOrBlank()) {
+        canonicalApk.delete()
+      }
+      return false
+    }
+
+    var session: PackageInstaller.Session? = null
+    return try {
+      val packageInstaller = context.packageManager.packageInstaller
+      try {
+        packageInstaller.mySessions.forEach { info ->
+          try {
+            packageInstaller.abandonSession(info.sessionId)
+          } catch (_: Throwable) {
+            // ignore
+          }
+        }
+      } catch (_: Throwable) {
+        // ignore
+      }
+      val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+        setAppPackageName(context.packageName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          setRequestUpdateOwnership(true)
+        }
+      }
+      val sessionId = packageInstaller.createSession(params)
+      val activeSession = packageInstaller.openSession(sessionId)
+      session = activeSession
+
+      FileInputStream(canonicalApk).use { input ->
+        activeSession.openWrite("sonary_update.apk", 0L, canonicalApk.length()).use { output ->
+          val buffer = ByteArray(64 * 1024)
+          while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            output.write(buffer, 0, read)
+          }
+          activeSession.fsync(output)
+        }
+      }
+
+      val callbackIntent = Intent(context, SonaryUpdaterInstallReceiver::class.java).apply {
+        setPackage(context.packageName)
+        action = SonaryUpdaterInstallReceiver.ACTION_INSTALL_STATUS
+        putExtra(SonaryUpdaterInstallReceiver.EXTRA_VERSION_NAME, state.versionName ?: "")
+      }
+      val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+      val pendingIntent = PendingIntent.getBroadcast(
+        context,
+        INSTALL_RESULT_REQUEST_CODE,
+        callbackIntent,
+        piFlags,
+      )
+      activeSession.commit(pendingIntent.intentSender)
+      activeSession.close()
+      session = null
+      true
+    } catch (_: Throwable) {
+      try {
+        session?.abandon()
+      } catch (_: Throwable) {
+        // ignore
+      }
+      false
+    }
+  }
+
+  fun postReadyNotification(context: Context, versionName: String?) {
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val channel = NotificationChannel(
+          SonaryUpdaterWorker.CHANNEL_ID,
+          "Atualizações do aplicativo",
+          NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+          setShowBadge(false)
+          setSound(null, null)
+          enableVibration(false)
+        }
+        nm.createNotificationChannel(channel)
+      }
+      val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("com.sonarypro.app://update")).apply {
+        setPackage(context.packageName)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      }
+      val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val openPi = PendingIntent.getActivity(context, SonaryUpdaterWorker.READY_NOTIFICATION_ID, openIntent, flags)
+
+      val title = if (!versionName.isNullOrBlank()) {
+        "Atualização v$versionName pronta"
+      } else {
+        "Atualização do Sonary pronta"
+      }
+      val notification = NotificationCompat.Builder(context, SonaryUpdaterWorker.CHANNEL_ID)
+        .setContentTitle(title)
+        .setContentText("Toque para instalar a nova versão.")
+        .setSmallIcon(context.applicationInfo.icon)
+        .setAutoCancel(true)
+        .setSilent(true)
+        .setContentIntent(openPi)
+        .build()
+      nm.notify(SonaryUpdaterWorker.READY_NOTIFICATION_ID, notification)
+    } catch (_: Throwable) {
+      // Ignora caso POST_NOTIFICATIONS não esteja habilitada
+    }
+  }
+}
+`,
+
+  'SonaryUpdaterIdleInstallWorker.kt': `package com.sonarypro.app.updater
+
+import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+class SonaryUpdaterIdleInstallWorker(
+  appContext: Context,
+  params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+  private val store = SonaryUpdaterStateStore(appContext)
+
+  override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+    val state = store.read()
+    if (state.status != "ready" || state.localUri.isNullOrBlank()) {
+      return@withContext Result.success()
+    }
+
+    if (!SonaryUpdaterInstaller.isNewerThanInstalled(applicationContext, state.versionName, state.versionCode)) {
+      try {
+        File(applicationContext.cacheDir, "updates").listFiles()?.forEach { file ->
+          if (file.name.endsWith(".apk") || file.name.endsWith(".part")) {
+            file.delete()
+          }
+        }
+      } catch (_: Throwable) {
+        // ignore
+      }
+      store.clearAllAfterInstallSuccess()
+      return@withContext Result.success()
+    }
+
+    if (!SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, state.versionName, store)) {
+      return@withContext Result.success()
+    }
+
+    if (!SonaryUpdaterInstaller.isDeviceIdleForSilentUpdate(applicationContext, store)) {
+      return@withContext if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+        Result.success()
+      } else {
+        Result.retry()
+      }
+    }
+
+    val committed = SonaryUpdaterInstaller.commitSilentInstall(applicationContext, state)
+    if (!committed) {
+      store.setSilentInstallBlockedVersion(state.versionName)
+      val updated = store.read().copy(updatedAt = System.currentTimeMillis())
+      store.write(updated)
+      SonaryUpdaterEvents.emitState(updated)
+      SonaryUpdaterInstaller.postReadyNotification(applicationContext, state.versionName)
+      return@withContext Result.failure()
+    }
+
+    return@withContext Result.success()
+  }
+
+  companion object {
+    const val UNIQUE_WORK_NAME = "sonary_app_update_idle_install"
+    private const val MAX_RETRY_ATTEMPTS = 16
+
+    fun enqueue(context: Context, initialDelaySeconds: Long = 65L) {
+      val request = OneTimeWorkRequestBuilder<SonaryUpdaterIdleInstallWorker>()
+        .setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.MINUTES)
+        .build()
+      WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+        UNIQUE_WORK_NAME,
+        ExistingWorkPolicy.REPLACE,
+        request,
+      )
+    }
+
+    fun cancel(context: Context) {
+      WorkManager.getInstance(context.applicationContext).cancelUniqueWork(UNIQUE_WORK_NAME)
+    }
+  }
+}
+`,
+
+  'SonaryUpdaterInstallReceiver.kt': `package com.sonarypro.app.updater
+
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import java.io.File
+
+class SonaryUpdaterInstallReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent?) {
+    if (intent == null) return
+    if (intent.action != ACTION_INSTALL_STATUS && !intent.hasExtra(PackageInstaller.EXTRA_STATUS)) {
+      return
+    }
+    val appCtx = context.applicationContext
+    val store = SonaryUpdaterStateStore(appCtx)
+    val current = store.read()
+    val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+    val versionName = intent.getStringExtra(EXTRA_VERSION_NAME)?.takeIf { it.isNotBlank() }
+      ?: current.versionName
+
+    if (status == PackageInstaller.STATUS_SUCCESS) {
+      try {
+        val updatesDir = File(appCtx.cacheDir, "updates")
+        updatesDir.listFiles()?.forEach { file ->
+          if (file.name.endsWith(".apk") || file.name.endsWith(".part")) {
+            file.delete()
+          }
+        }
+      } catch (_: Throwable) {
+        // ignore
+      }
+      val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      nm?.cancel(SonaryUpdaterWorker.NOTIFICATION_ID)
+      nm?.cancel(SonaryUpdaterWorker.READY_NOTIFICATION_ID)
+      store.clearAllAfterInstallSuccess()
+      SonaryUpdaterEvents.emitState(
+        SonaryUpdaterState(status = "idle", updatedAt = System.currentTimeMillis())
+      )
+      return
+    }
+
+    // STATUS_PENDING_USER_ACTION (MIUI/OneUI/Play Protect) ou falha: libera sessão órfã (~120 MB) e preserva o APK pronto para 1 clique
+    val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+    if (sessionId != -1) {
+      try {
+        appCtx.packageManager.packageInstaller.abandonSession(sessionId)
+      } catch (_: Throwable) {
+        // ignore
+      }
+    }
+    if (!versionName.isNullOrBlank()) {
+      store.setSilentInstallBlockedVersion(versionName)
+    }
+    val refreshed = store.read().copy(updatedAt = System.currentTimeMillis())
+    if (refreshed.status == "ready") {
+      store.write(refreshed)
+    }
+    SonaryUpdaterEvents.emitState(refreshed)
+    SonaryUpdaterInstaller.postReadyNotification(appCtx, versionName)
+  }
+
+  companion object {
+    const val ACTION_INSTALL_STATUS = "com.sonarypro.app.updater.ACTION_INSTALL_STATUS"
+    const val EXTRA_VERSION_NAME = "versionName"
+  }
+}
+`,
+
   'SonaryUpdaterModule.kt': `package com.sonarypro.app.updater
 
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -636,11 +1165,13 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.common.LifecycleState
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
@@ -648,16 +1179,40 @@ import java.util.concurrent.Executors
 
 class SonaryUpdaterModule(
   reactContext: ReactApplicationContext,
-) : ReactContextBaseJavaModule(reactContext) {
+) : ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
 
   private val ioExecutor = Executors.newSingleThreadExecutor()
   private val store = SonaryUpdaterStateStore(reactContext)
 
   init {
     SonaryUpdaterEvents.attachReactContext(reactContext)
+    SonaryUpdaterEvents.isUiForeground = reactContext.lifecycleState == LifecycleState.RESUMED
+    reactContext.addLifecycleEventListener(this)
   }
 
   override fun getName(): String = "SonaryAppUpdater"
+
+  override fun onHostResume() {
+    SonaryUpdaterEvents.isUiForeground = true
+  }
+
+  override fun onHostPause() {
+    SonaryUpdaterEvents.isUiForeground = false
+  }
+
+  override fun onHostDestroy() {
+    SonaryUpdaterEvents.isUiForeground = false
+  }
+
+  override fun invalidate() {
+    try {
+      reactApplicationContext.removeLifecycleEventListener(this)
+    } catch (_: Throwable) {
+      // ignore
+    }
+    SonaryUpdaterEvents.isUiForeground = false
+    super.invalidate()
+  }
 
   @ReactMethod
   fun addListener(eventName: String) {
@@ -667,6 +1222,70 @@ class SonaryUpdaterModule(
   @ReactMethod
   fun removeListeners(count: Int) {
     // Necessário para NativeEventEmitter no React Native
+  }
+
+  private fun isUnmeteredNetworkConnected(): Boolean {
+    return try {
+      val cm = reactApplicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return false
+      val network = cm.activeNetwork ?: return false
+      val caps = cm.getNetworkCapabilities(network) ?: return false
+      caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  @ReactMethod
+  fun isUnmeteredNetwork(promise: Promise) {
+    promise.resolve(isUnmeteredNetworkConnected())
+  }
+
+  @ReactMethod
+  fun setPlaybackActive(active: Boolean) {
+    val wasActive = SonaryUpdaterEvents.isPlaybackActive
+    SonaryUpdaterEvents.isPlaybackActive = active
+    if (active || wasActive) {
+      store.recordPlaybackActiveAt(System.currentTimeMillis())
+    }
+    if (wasActive && !active && !SonaryUpdaterEvents.isUiForeground) {
+      val current = store.read()
+      if (
+        current.status == "ready" &&
+        !current.localUri.isNullOrBlank() &&
+        SonaryUpdaterInstaller.isEligibleForSilentInstall(
+          reactApplicationContext,
+          current.versionName,
+          store,
+        )
+      ) {
+        SonaryUpdaterIdleInstallWorker.enqueue(reactApplicationContext, 65L)
+      }
+    }
+  }
+
+  @ReactMethod
+  fun scheduleSilentInstallIfReady(promise: Promise) {
+    try {
+      val current = store.read()
+      if (
+        current.status == "ready" &&
+        !current.localUri.isNullOrBlank() &&
+        SonaryUpdaterInstaller.isEligibleForSilentInstall(
+          reactApplicationContext,
+          current.versionName,
+          store,
+        )
+      ) {
+        SonaryUpdaterIdleInstallWorker.enqueue(reactApplicationContext, 65L)
+        promise.resolve(true)
+        return
+      }
+      promise.resolve(false)
+    } catch (err: Throwable) {
+      promise.reject("E_SCHEDULE_SILENT_INSTALL", err)
+    }
   }
 
   @ReactMethod
@@ -766,6 +1385,7 @@ class SonaryUpdaterModule(
 
       val nm = reactApplicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       nm?.cancel(SonaryUpdaterWorker.READY_NOTIFICATION_ID)
+      SonaryUpdaterIdleInstallWorker.cancel(reactApplicationContext)
 
       val authority = "\${reactApplicationContext.packageName}.updater.fileprovider"
       val contentUri = FileProvider.getUriForFile(reactApplicationContext, authority, file)
@@ -796,24 +1416,56 @@ class SonaryUpdaterModule(
       val sizeBytes = if (params.hasKey("sizeBytes") && !params.isNull("sizeBytes")) params.getDouble("sizeBytes").toLong() else -1L
       val releaseNotes = if (params.hasKey("releaseNotes") && !params.isNull("releaseNotes")) params.getString("releaseNotes") else null
       val releaseUrl = if (params.hasKey("releaseUrl") && !params.isNull("releaseUrl")) params.getString("releaseUrl") else null
+      val silent = if (params.hasKey("silent") && !params.isNull("silent")) params.getBoolean("silent") else false
+
+      if (silent) {
+        if (!isUnmeteredNetworkConnected()) {
+          promise.resolve(false)
+          return
+        }
+        val existing = store.read()
+        val cleanTarget = SonaryUpdaterStateStore.normalizeVersion(versionName)
+        val cleanExisting = SonaryUpdaterStateStore.normalizeVersion(existing.versionName ?: "")
+        if (
+          cleanTarget.isNotBlank() &&
+          cleanTarget.equals(cleanExisting, ignoreCase = true) &&
+          (existing.status == "downloading" || existing.status == "ready")
+        ) {
+          promise.resolve(false)
+          return
+        }
+        val now = System.currentTimeMillis()
+        if (!store.canStartAutoAttempt(versionName, now)) {
+          promise.resolve(false)
+          return
+        }
+        store.recordAutoAttempt(versionName, now)
+        store.savePendingReleaseNotes(versionName, releaseNotes)
+      } else {
+        SonaryUpdaterIdleInstallWorker.cancel(reactApplicationContext)
+      }
 
       SonaryUpdaterEvents.cancelled = false
-      val initialState = SonaryUpdaterState(
-        status = "downloading",
-        versionName = versionName.ifBlank { null },
-        versionCode = if (versionCode > 0) versionCode else null,
-        apkName = apkName,
-        apkUrl = apkUrl,
-        sha256 = sha256,
-        sizeBytes = if (sizeBytes > 0L) sizeBytes else null,
-        releaseNotes = releaseNotes,
-        releaseUrl = releaseUrl,
-        progress = 0.0,
-        error = null,
-        updatedAt = System.currentTimeMillis(),
-      )
-      store.write(initialState)
-      SonaryUpdaterEvents.emitState(initialState)
+      if (!silent) {
+        val initialState = SonaryUpdaterState(
+          status = "downloading",
+          versionName = versionName.ifBlank { null },
+          versionCode = if (versionCode > 0) versionCode else null,
+          apkName = apkName,
+          apkUrl = apkUrl,
+          sha256 = sha256,
+          sizeBytes = if (sizeBytes > 0L) sizeBytes else null,
+          releaseNotes = releaseNotes,
+          releaseUrl = releaseUrl,
+          progress = 0.0,
+          error = null,
+          silentDownload = false,
+          silentInstallBlockedVersion = store.getSilentInstallBlockedVersion(),
+          updatedAt = System.currentTimeMillis(),
+        )
+        store.write(initialState)
+        SonaryUpdaterEvents.emitState(initialState)
+      }
 
       // releaseNotes já é persistido no SonaryUpdaterStateStore (evita limite de 10KB do WorkManager Data)
       val input = Data.Builder()
@@ -824,24 +1476,27 @@ class SonaryUpdaterModule(
         .putString(SonaryUpdaterWorker.KEY_SHA256, sha256 ?: "")
         .putLong(SonaryUpdaterWorker.KEY_SIZE_BYTES, sizeBytes)
         .putString(SonaryUpdaterWorker.KEY_RELEASE_URL, releaseUrl ?: "")
+        .putBoolean(SonaryUpdaterWorker.KEY_SILENT, silent)
         .build()
 
       val constraints = Constraints.Builder()
-        .setRequiredNetworkType(NetworkType.CONNECTED)
+        .setRequiredNetworkType(if (silent) NetworkType.UNMETERED else NetworkType.CONNECTED)
         .build()
 
-      val request = OneTimeWorkRequestBuilder<SonaryUpdaterWorker>()
+      val requestBuilder = OneTimeWorkRequestBuilder<SonaryUpdaterWorker>()
         .setInputData(input)
         .setConstraints(constraints)
-        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-        .build()
+      if (!silent) {
+        requestBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+      }
+      val request = requestBuilder.build()
 
       WorkManager.getInstance(reactApplicationContext).enqueueUniqueWork(
         SonaryUpdaterWorker.UNIQUE_WORK_NAME,
         ExistingWorkPolicy.REPLACE,
         request,
       )
-      promise.resolve(null)
+      promise.resolve(true)
     } catch (err: Throwable) {
       promise.reject("E_START_BG_UPDATE", err)
     }
@@ -854,6 +1509,7 @@ class SonaryUpdaterModule(
       System.setProperty("sonary.updater.running", "false")
       WorkManager.getInstance(reactApplicationContext)
         .cancelUniqueWork(SonaryUpdaterWorker.UNIQUE_WORK_NAME)
+      SonaryUpdaterIdleInstallWorker.cancel(reactApplicationContext)
 
       val updatesDir = File(reactApplicationContext.cacheDir, "updates")
       updatesDir.listFiles()?.forEach { file ->
@@ -1045,6 +1701,18 @@ function patchAndroidManifestString(contents) {
       `$1\n  <uses-permission android:name="${REQUEST_INSTALL_PERM}"/>`
     );
   }
+  if (!next.includes(UPDATE_WITHOUT_USER_ACTION_PERM)) {
+    next = next.replace(
+      /(<manifest[^>]*>)/,
+      `$1\n  <uses-permission android:name="${UPDATE_WITHOUT_USER_ACTION_PERM}"/>`
+    );
+  }
+  if (!next.includes(ENFORCE_UPDATE_OWNERSHIP_PERM)) {
+    next = next.replace(
+      /(<manifest[^>]*>)/,
+      `$1\n  <uses-permission android:name="${ENFORCE_UPDATE_OWNERSHIP_PERM}"/>`
+    );
+  }
   if (!next.includes(FGS_DATA_SYNC_PERM)) {
     next = next.replace(
       /(<manifest[^>]*>)/,
@@ -1058,6 +1726,10 @@ function patchAndroidManifestString(contents) {
   if (!next.includes(UPDATER_CANCEL_RECEIVER)) {
     const receiverTag = `    <receiver android:name="${UPDATER_CANCEL_RECEIVER}" android:exported="false"/>\n`;
     next = next.replace(/(<application[^>]*>)/, `$1\n${receiverTag}`);
+  }
+  if (!next.includes(UPDATER_INSTALL_RECEIVER)) {
+    const installReceiverTag = `    <receiver android:name="${UPDATER_INSTALL_RECEIVER}" android:exported="false"/>\n`;
+    next = next.replace(/(<application[^>]*>)/, `$1\n${installReceiverTag}`);
   }
   if (!next.includes(UPDATER_PROVIDER_AUTHORITY)) {
     const providerTag = [
@@ -1141,7 +1813,12 @@ const withAppUpdater = (config) => {
       manifest.manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
     }
     manifest.manifest['uses-permission'] = manifest.manifest['uses-permission'] || [];
-    for (const perm of [REQUEST_INSTALL_PERM, FGS_DATA_SYNC_PERM]) {
+    for (const perm of [
+      REQUEST_INSTALL_PERM,
+      UPDATE_WITHOUT_USER_ACTION_PERM,
+      ENFORCE_UPDATE_OWNERSHIP_PERM,
+      FGS_DATA_SYNC_PERM,
+    ]) {
       const hasPerm = manifest.manifest['uses-permission'].some(
         (p) => p.$ && p.$['android:name'] === perm
       );
@@ -1169,16 +1846,18 @@ const withAppUpdater = (config) => {
     }
 
     mainApplication.receiver = mainApplication.receiver || [];
-    const hasCancelReceiver = mainApplication.receiver.some(
-      (r) => r.$ && r.$['android:name'] === UPDATER_CANCEL_RECEIVER
-    );
-    if (!hasCancelReceiver) {
-      mainApplication.receiver.push({
-        $: {
-          'android:name': UPDATER_CANCEL_RECEIVER,
-          'android:exported': 'false',
-        },
-      });
+    for (const receiverName of [UPDATER_CANCEL_RECEIVER, UPDATER_INSTALL_RECEIVER]) {
+      const hasReceiver = mainApplication.receiver.some(
+        (r) => r.$ && r.$['android:name'] === receiverName
+      );
+      if (!hasReceiver) {
+        mainApplication.receiver.push({
+          $: {
+            'android:name': receiverName,
+            'android:exported': 'false',
+          },
+        });
+      }
     }
 
     mainApplication.provider = mainApplication.provider || [];

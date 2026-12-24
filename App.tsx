@@ -389,6 +389,8 @@ import { UpdateModal } from './components/UpdateModal';
 import { OnboardingFinishResult, OnboardingFlow } from './components/OnboardingFlow';
 import type { OnboardingLocalScanResult } from './components/OnboardingLocalMediaStep';
 import {
+  canAutoDownloadOnCurrentNetwork,
+  canRequestPackageInstalls,
   checkForAppUpdate,
   cleanupCachedUpdateApks,
   clearUpdateDownloadState,
@@ -397,10 +399,16 @@ import {
   getUpdateDownloadState,
   IDLE_UPDATE_DOWNLOAD_STATE,
   InstalledAppVersion,
+  isEligibleForSilentInstall,
   isNewerRelease,
+  normalizeVersionName,
+  notifyUpdaterPlaybackActive,
   releaseFromDownloadState,
   RemoteReleaseInfo,
+  scheduleSilentUpdateInstall,
+  startBackgroundUpdateDownload,
   subscribeUpdateDownload,
+  supportsBackgroundUpdateDownload,
   UpdateDownloadState,
 } from './services/updater';
 
@@ -861,6 +869,8 @@ export default function App() {
     [drawerProgress, width]
   );
   const [availableUpdate, setAvailableUpdate] = useState<RemoteReleaseInfo | null>(null);
+  const availableUpdateRef = useRef<RemoteReleaseInfo | null>(null);
+  availableUpdateRef.current = availableUpdate;
   const [updateDownloadState, setUpdateDownloadState] = useState<UpdateDownloadState | null>(null);
   const [installedAppVersion, setInstalledAppVersion] = useState<InstalledAppVersion | null>(null);
   const [isUpdateModalVisible, setIsUpdateModalVisible] = useState(false);
@@ -870,10 +880,20 @@ export default function App() {
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
   const hasAutoPromptedUpdateRef = useRef(false);
   const updateDownloadStatusRef = useRef<UpdateDownloadState['status']>('idle');
+  const updateDownloadStateRef = useRef<UpdateDownloadState | null>(null);
+  const isPlaybackActiveForUpdaterRef = useRef(false);
   const isAppMountedRef = useRef(true);
   const autoUpdateCheckInFlightRef = useRef(false);
   const needsUpdateCheckOnReconnectRef = useRef(false);
   const hasOtherModalOpenRef = useRef(false);
+  const runAutoUpdateCheckRef = useRef<() => Promise<void>>(async () => {});
+  const handleDetectedUpdateRef = useRef<
+    (
+      release: RemoteReleaseInfo,
+      stateOverride?: UpdateDownloadState | null,
+      options?: { silentOnly?: boolean }
+    ) => Promise<void>
+  >(async () => {});
   const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
   const [favoriteTrackIds, setFavoriteTrackIds] = useState<Set<string>>(new Set());
   const [isCurrentFavorite, setIsCurrentFavorite] = useState(false);
@@ -1934,6 +1954,65 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toastMessage, toastVariant]);
 
+  const queueAutoUpdatePrompt = useCallback(() => {
+    if (hasAutoPromptedUpdateRef.current) return;
+    hasAutoPromptedUpdateRef.current = true;
+    if (hasOtherModalOpenRef.current) {
+      setPendingAutoUpdatePrompt(true);
+    } else {
+      setIsUpdateModalVisible(true);
+    }
+  }, []);
+
+  const handleDetectedUpdate = useCallback(
+    async (
+      release: RemoteReleaseInfo,
+      stateOverride?: UpdateDownloadState | null,
+      options?: { silentOnly?: boolean }
+    ) => {
+      const currentState = stateOverride ?? updateDownloadStateRef.current;
+      const targetVersion = normalizeVersionName(release.versionName);
+      const stateVersion = currentState?.versionName
+        ? normalizeVersionName(currentState.versionName)
+        : '';
+      const isSameVersion = Boolean(targetVersion && stateVersion && targetVersion === stateVersion);
+
+      if (currentState?.status === 'downloading') {
+        return;
+      }
+
+      if (isSameVersion && currentState?.status === 'ready') {
+        const allowed = await canRequestPackageInstalls().catch(() => false);
+        if (!isAppMountedRef.current) return;
+        if (isEligibleForSilentInstall(release, currentState, allowed)) {
+          if (AppState.currentState !== 'active' && !isPlaybackActiveForUpdaterRef.current) {
+            void scheduleSilentUpdateInstall();
+          }
+          return;
+        }
+        if (!options?.silentOnly) {
+          queueAutoUpdatePrompt();
+        }
+        return;
+      }
+
+      if (
+        supportsBackgroundUpdateDownload() &&
+        (await canAutoDownloadOnCurrentNetwork(getConnectionType()))
+      ) {
+        if (!isAppMountedRef.current) return;
+        await startBackgroundUpdateDownload(release, { silent: true }).catch(() => false);
+        return;
+      }
+
+      if (!options?.silentOnly) {
+        queueAutoUpdatePrompt();
+      }
+    },
+    [queueAutoUpdatePrompt]
+  );
+  handleDetectedUpdateRef.current = handleDetectedUpdate;
+
   const runAutoUpdateCheck = useCallback(async () => {
     if (autoUpdateCheckInFlightRef.current) return;
     if (isCurrentlyOffline()) {
@@ -1948,17 +2027,7 @@ export default function App() {
       if (res.status === 'update_available') {
         needsUpdateCheckOnReconnectRef.current = false;
         setAvailableUpdate(res.release);
-        if (
-          !hasAutoPromptedUpdateRef.current &&
-          updateDownloadStatusRef.current !== 'downloading'
-        ) {
-          hasAutoPromptedUpdateRef.current = true;
-          if (hasOtherModalOpenRef.current) {
-            setPendingAutoUpdatePrompt(true);
-          } else {
-            setIsUpdateModalVisible(true);
-          }
-        }
+        await handleDetectedUpdate(res.release);
       } else if (res.status === 'up_to_date') {
         needsUpdateCheckOnReconnectRef.current = false;
         if (res.release) {
@@ -1974,7 +2043,14 @@ export default function App() {
     } finally {
       autoUpdateCheckInFlightRef.current = false;
     }
-  }, []);
+  }, [handleDetectedUpdate]);
+  runAutoUpdateCheckRef.current = runAutoUpdateCheck;
+
+  const isPlaybackActiveForUpdater = Boolean(effectiveIsPlaying || isBuffering);
+  isPlaybackActiveForUpdaterRef.current = isPlaybackActiveForUpdater;
+  useEffect(() => {
+    notifyUpdaterPlaybackActive(isPlaybackActiveForUpdater);
+  }, [isPlaybackActiveForUpdater]);
 
   // Monitoramento contínuo de conectividade (NetInfo + telemetria passiva HTTP/Player)
   useEffect(() => {
@@ -2029,6 +2105,11 @@ export default function App() {
           void refreshUpcomingUrlsRef.current();
         }
         lastRealConnType = nextType;
+        if (availableUpdateRef.current && updateDownloadStatusRef.current === 'idle') {
+          void handleDetectedUpdateRef.current(availableUpdateRef.current, undefined, {
+            silentOnly: true,
+          });
+        }
       }
     });
 
@@ -2803,6 +2884,7 @@ export default function App() {
         const reconstructed = releaseFromDownloadState(state);
         if (reconstructed && installed && !isNewerRelease(installed, reconstructed)) {
           updateDownloadStatusRef.current = 'idle';
+          updateDownloadStateRef.current = IDLE_UPDATE_DOWNLOAD_STATE;
           batchUiUpdates(() => {
             setUpdateDownloadState(IDLE_UPDATE_DOWNLOAD_STATE);
             setAvailableUpdate((prev) =>
@@ -2813,6 +2895,7 @@ export default function App() {
           return;
         }
         updateDownloadStatusRef.current = state.status;
+        updateDownloadStateRef.current = state;
         batchUiUpdates(() => {
           setUpdateDownloadState(state);
           if (reconstructed) {
@@ -2823,6 +2906,7 @@ export default function App() {
       }
 
       updateDownloadStatusRef.current = state.status;
+      updateDownloadStateRef.current = state;
       batchUiUpdates(() => {
         setUpdateDownloadState(state);
         if (state.status === 'idle' && installed) {
@@ -2871,20 +2955,8 @@ export default function App() {
               : cachedRelease ?? validReconstructed;
 
           if (startupRelease) {
-            batchUiUpdates(() => {
-              setAvailableUpdate(startupRelease);
-              if (
-                updateDownloadStatusRef.current !== 'downloading' &&
-                !hasAutoPromptedUpdateRef.current
-              ) {
-                hasAutoPromptedUpdateRef.current = true;
-                if (hasOtherModalOpenRef.current) {
-                  setPendingAutoUpdatePrompt(true);
-                } else {
-                  setIsUpdateModalVisible(true);
-                }
-              }
-            });
+            setAvailableUpdate(startupRelease);
+            await handleDetectedUpdateRef.current(startupRelease, state);
           }
         })
         .catch(() => {});
@@ -3144,6 +3216,12 @@ export default function App() {
       const cameFromBackground = prevAppState === 'background';
       prevAppState = nextState;
       setGenjutsuAppActive(nextState === 'active');
+      if (nextState === 'background') {
+        if (!isPlaybackActiveForUpdaterRef.current && updateDownloadStatusRef.current === 'ready') {
+          void scheduleSilentUpdateInstall();
+        }
+        return;
+      }
       if (nextState === 'active') {
         void hydrateDownloadQueue().then(() => loadOfflineTracks());
         void hydrateExternalImportJob({
@@ -3151,6 +3229,11 @@ export default function App() {
           hasMediaProvider: isMediaProviderAvailable() || isMediaProviderBooting(),
           onPlaylistsUpdated: () => refreshExternalImportPlaylistsRef.current(),
         }).catch(() => {});
+        if (cameFromBackground) {
+          void getUpdateDownloadState()
+            .then((state) => applyUpdateDownloadState(state))
+            .catch(() => {});
+        }
         if (cameFromBackground && !isCurrentlyOffline()) {
           // Retoma recuperação de áudio ou preenchimento de fila que tenha esgotado/pausado em segundo plano
           if (interruptedPlaybackRef.current && !interruptedPlaybackRef.current.inFlight) {
@@ -3159,6 +3242,7 @@ export default function App() {
           }
           resetAwaitingNextTrackBackoff();
           void resumeQueueAndFillRef.current(queueGenerationRef.current);
+          void runAutoUpdateCheckRef.current();
           if (!isFastTestBoot) {
             void syncSessionOnResume();
           }
@@ -3182,6 +3266,15 @@ export default function App() {
 
     const unsubscribeUpdateDownload = subscribeUpdateDownload((state) => {
       applyUpdateDownloadState(state);
+      if (state.status === 'ready' && (state.silentDownload || state.silentInstallBlockedVersion)) {
+        const reconstructed = releaseFromDownloadState(state);
+        if (
+          reconstructed &&
+          (!installedSnapshot || isNewerRelease(installedSnapshot, reconstructed))
+        ) {
+          void handleDetectedUpdateRef.current(reconstructed, state);
+        }
+      }
     });
 
     const handleImportStatusDeepLink = (url: string | null | undefined) => {
@@ -3246,7 +3339,7 @@ export default function App() {
 
     scheduleBootTimer(() => {
       void cleanupCachedUpdateApks();
-      void runAutoUpdateCheck();
+      void runAutoUpdateCheckRef.current();
     }, 3500);
 
     return () => {

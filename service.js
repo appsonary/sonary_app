@@ -1,4 +1,5 @@
-import TrackPlayer, { Event } from 'react-native-track-player';
+import TrackPlayer, { Event, State } from 'react-native-track-player';
+import { notifyUpdaterPlaybackActive } from './services/updater';
 
 /**
  * Android Foreground Playback Service
@@ -88,6 +89,13 @@ export const playbackService = async function () {
     } else {
       await TrackPlayer.play();
     }
+  });
+
+  TrackPlayer.addEventListener(Event.PlaybackState, (event) => {
+    const state = event?.state;
+    notifyUpdaterPlaybackActive(
+      state === State.Playing || state === State.Buffering || state === State.Loading
+    );
   });
 
   /**

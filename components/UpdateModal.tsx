@@ -283,7 +283,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   useEffect(() => {
     if (!visible || !supportsBackgroundUpdateDownload()) return;
     return subscribeUpdateDownload((state) => {
-      applyNativeDownloadState(state, true);
+      applyNativeDownloadState(state, !state.silentDownload);
     });
   }, [visible, applyNativeDownloadState]);
 
@@ -481,7 +481,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     </View>
                   </View>
                   <View style={styles.headerText}>
-                    <Text style={styles.title}>Atualização disponível</Text>
+                    <Text style={styles.title}>
+                      {stage === 'ready'
+                        ? 'Atualização pronta para instalar'
+                        : 'Atualização disponível'}
+                    </Text>
                     <View style={styles.subtitleRow}>
                       {installedVersion && (
                         <Text style={styles.subtitleText}>
@@ -491,7 +495,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       <View style={styles.versionBadge}>
                         <Text style={styles.versionBadgeText}>{`v${effectiveRelease.versionName}`}</Text>
                       </View>
-                      {sizeLabel && (
+                      {stage !== 'ready' && sizeLabel && (
                         <Text style={styles.subtitleText}>{`• ${sizeLabel}`}</Text>
                       )}
                     </View>
@@ -615,12 +619,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                         onPress={() => void handleStartUpdate()}
                         activeOpacity={0.85}
                         accessibilityRole="button"
-                        accessibilityLabel="Atualizar agora"
+                        accessibilityLabel={stage === 'ready' ? 'Instalar agora' : 'Atualizar agora'}
                       >
                         <Download color="#030303" size={18} />
                         <Text style={styles.primaryButtonText}>
                           {stage === 'ready'
-                            ? 'Instalar atualização'
+                            ? 'Instalar agora'
                             : stage === 'error'
                               ? 'Tentar novamente'
                               : sizeLabel
