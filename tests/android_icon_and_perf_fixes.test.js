@@ -17,6 +17,10 @@ const {
   syncNativeBuildMemoryLimits,
 } = require('../scripts/patch-android');
 const { patchTrackPlayerMusicService } = require('../plugins/withTrackPlayerFGS');
+const {
+  applyDisableAndroidBackup,
+  syncApplicationBackupManifestAttrs,
+} = require('../plugins/withAndroidStartupFix');
 
 test('Android icon cache guard: app.json bumps versionCode and patch-android.js syncs Gradle & detects asset hash changes', () => {
   const rootDir = path.resolve(__dirname, '..');
@@ -305,6 +309,42 @@ test('AndroidManifest soft input guard: syncMainActivityManifestAttrs enforces a
   const inserted = syncMainActivityManifestAttrs(withoutAttr);
   assert.ok(inserted.includes('android:windowSoftInputMode="adjustNothing"'));
   assert.ok(inserted.includes('android:theme="@style/AppTheme"'));
+});
+
+test('Android Auto Backup disabled: app.json, AndroidManifest attributes, and data_extraction_rules.xml are enforced idempotently', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const appJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
+  assert.strictEqual(appJson.expo?.android?.allowBackup, false, 'app.json must set android.allowBackup=false');
+
+  const manifestWithBackup =
+    '<manifest><application android:name=".MainApplication" android:allowBackup="true"><activity android:name=".MainActivity"/></application></manifest>';
+  const patched = syncApplicationBackupManifestAttrs(manifestWithBackup);
+  assert.ok(patched.includes('android:allowBackup="false"'));
+  assert.ok(!patched.includes('android:allowBackup="true"'));
+  assert.ok(patched.includes('android:fullBackupContent="false"'));
+  assert.ok(patched.includes('android:dataExtractionRules="@xml/sonary_data_extraction_rules"'));
+  assert.strictEqual(syncApplicationBackupManifestAttrs(patched), patched, 'Manifest backup patch must be idempotent');
+
+  const manifestWithoutAttrs = '<manifest><application android:name=".MainApplication"></application></manifest>';
+  const inserted = syncApplicationBackupManifestAttrs(manifestWithoutAttrs);
+  assert.ok(inserted.includes('android:allowBackup="false"'));
+  assert.ok(inserted.includes('android:fullBackupContent="false"'));
+  assert.ok(inserted.includes('android:dataExtractionRules="@xml/sonary_data_extraction_rules"'));
+
+  const tmpResDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonary-backup-rules-'));
+  try {
+    assert.strictEqual(applyDisableAndroidBackup(tmpResDir), true);
+    const xmlPath = path.join(tmpResDir, 'xml', 'sonary_data_extraction_rules.xml');
+    const xml = fs.readFileSync(xmlPath, 'utf8');
+    assert.ok(xml.includes('<cloud-backup>') && xml.includes('<device-transfer>'));
+    for (const domain of ['root', 'file', 'database', 'sharedpref', 'external']) {
+      const matches = xml.match(new RegExp(`<exclude domain="${domain}" path="\\." />`, 'g')) || [];
+      assert.strictEqual(matches.length, 2, `Domain "${domain}" must be excluded from cloud-backup and device-transfer`);
+    }
+    assert.strictEqual(applyDisableAndroidBackup(tmpResDir), false, 'Second call must be idempotent');
+  } finally {
+    fs.rmSync(tmpResDir, { recursive: true, force: true });
+  }
 });
 
 test('BackgroundDownloads plugin: applies WorkManager, dataSync FGS, MainApplication package, and Kotlin worker idempotently', () => {

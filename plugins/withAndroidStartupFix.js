@@ -8,6 +8,28 @@ const {
   AndroidConfig,
 } = require('@expo/config-plugins');
 
+const DATA_EXTRACTION_RULES_REF = '@xml/sonary_data_extraction_rules';
+
+// Desativa backup automático em nuvem (Google Drive) e transferência dispositivo-a-dispositivo (Android 12+)
+const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+  <cloud-backup>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+  </cloud-backup>
+  <device-transfer>
+    <exclude domain="root" path="." />
+    <exclude domain="file" path="." />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="external" path="." />
+  </device-transfer>
+</data-extraction-rules>
+`;
+
 const V31_STYLES_XML = `<resources xmlns:tools="http://schemas.android.com/tools">
   <style name="AppTheme" parent="Theme.AppCompat.Light.NoActionBar">
     <item name="android:textColor">@android:color/black</item>
@@ -88,6 +110,36 @@ function applyBlackSplashTheme(resDir) {
   }
 
   return changed;
+}
+
+function upsertManifestTagAttr(tag, attrName, value) {
+  const escaped = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const attrRegex = new RegExp(`${escaped}="[^"]*"`);
+  if (attrRegex.test(tag)) {
+    return tag.replace(attrRegex, `${attrName}="${value}"`);
+  }
+  return tag.replace(/\s*(\/?>)$/, ` ${attrName}="${value}"$1`);
+}
+
+function syncApplicationBackupManifestAttrs(manifestContent) {
+  return manifestContent.replace(/<application\b[^>]*>/, (tag) => {
+    let nextTag = upsertManifestTagAttr(tag, 'android:allowBackup', 'false');
+    nextTag = upsertManifestTagAttr(nextTag, 'android:fullBackupContent', 'false');
+    nextTag = upsertManifestTagAttr(nextTag, 'android:dataExtractionRules', DATA_EXTRACTION_RULES_REF);
+    return nextTag;
+  });
+}
+
+function applyDisableAndroidBackup(resDir) {
+  const xmlDir = path.join(resDir, 'xml');
+  const rulesPath = path.join(xmlDir, 'sonary_data_extraction_rules.xml');
+  const prev = fs.existsSync(rulesPath) ? fs.readFileSync(rulesPath, 'utf8') : null;
+  if (prev === DATA_EXTRACTION_RULES_XML) {
+    return false;
+  }
+  fs.mkdirSync(xmlDir, { recursive: true });
+  fs.writeFileSync(rulesPath, DATA_EXTRACTION_RULES_XML, 'utf8');
+  return true;
 }
 
 /**
@@ -231,18 +283,22 @@ const withAndroidStartupFix = (config) => {
     const mainActivity = AndroidConfig.Manifest.getMainActivityOrThrow(modConfig.modResults);
 
     mainApplication.$['android:theme'] = '@style/AppTheme';
+    mainApplication.$['android:allowBackup'] = 'false';
+    mainApplication.$['android:fullBackupContent'] = 'false';
+    mainApplication.$['android:dataExtractionRules'] = DATA_EXTRACTION_RULES_REF;
     mainActivity.$['android:theme'] = '@style/AppTheme';
     mainActivity.$['android:windowSoftInputMode'] = 'adjustNothing';
 
     return modConfig;
   });
 
-  // 4. Aplica fundo preto (#000000) na Splash Screen nativa (Android <=11 e Android 12+ values-v31)
+  // 4. Aplica fundo preto (#000000) na Splash Screen nativa e desativa backup automático do Android
   config = withDangerousMod(config, [
     'android',
     (modConfig) => {
       const resDir = path.join(modConfig.modRequest.platformProjectRoot, 'app', 'src', 'main', 'res');
       applyBlackSplashTheme(resDir);
+      applyDisableAndroidBackup(resDir);
       return modConfig;
     },
   ]);
@@ -251,6 +307,8 @@ const withAndroidStartupFix = (config) => {
 };
 
 withAndroidStartupFix.applyBlackSplashTheme = applyBlackSplashTheme;
+withAndroidStartupFix.applyDisableAndroidBackup = applyDisableAndroidBackup;
+withAndroidStartupFix.syncApplicationBackupManifestAttrs = syncApplicationBackupManifestAttrs;
 withAndroidStartupFix.patchMainApplicationOkHttpTimeouts = patchMainApplicationOkHttpTimeouts;
 module.exports = withAndroidStartupFix;
 

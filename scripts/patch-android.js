@@ -18,6 +18,8 @@ const crypto = require('crypto');
 const { execSync } = require('child_process');
 const {
   applyBlackSplashTheme,
+  applyDisableAndroidBackup,
+  syncApplicationBackupManifestAttrs,
   patchMainApplicationOkHttpTimeouts,
 } = require('../plugins/withAndroidStartupFix');
 const { patchTrackPlayerMusicService } = require('../plugins/withTrackPlayerFGS');
@@ -369,8 +371,8 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
-  // Garante android:theme="@style/AppTheme" e android:windowSoftInputMode="adjustNothing" na MainActivity
-  const updatedManifest = syncMainActivityManifestAttrs(content);
+  // Garante android:theme="@style/AppTheme", adjustNothing na MainActivity e desativa Auto Backup do Android
+  const updatedManifest = syncApplicationBackupManifestAttrs(syncMainActivityManifestAttrs(content));
   if (updatedManifest !== content) {
     content = updatedManifest;
     modified = true;
@@ -387,13 +389,19 @@ if (fs.existsSync(manifestPath)) {
   console.warn(`[SonaryPro] ⚠️ Arquivo não encontrado: ${manifestPath}`);
 }
 
-// 4b. Patch: Splash Screen & Window Background (#000000 no Android <=11 e Android 12+)
+// 4b. Patch: Splash Screen & Window Background (#000000 no Android <=11 e Android 12+) + desativar Auto Backup
 const resDir = path.join(ANDROID_DIR, 'app', 'src', 'main', 'res');
 if (applyBlackSplashTheme(resDir)) {
   patchesApplied++;
   console.log('[SonaryPro] ✅ Android Splash/Theme: Fundo preto (#000000) aplicado em values e values-v31.');
 } else {
   console.log('[SonaryPro] ✔️ Android Splash/Theme: Já está com fundo preto (#000000).');
+}
+if (applyDisableAndroidBackup(resDir)) {
+  patchesApplied++;
+  console.log('[SonaryPro] ✅ Android Auto Backup: Desativado (sonary_data_extraction_rules.xml aplicado).');
+} else {
+  console.log('[SonaryPro] ✔️ Android Auto Backup: Já está desativado.');
 }
 
 // 4c. Patch: Sincroniza versionCode e versionName do app.json para o build.gradle
