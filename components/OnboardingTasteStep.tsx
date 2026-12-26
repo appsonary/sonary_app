@@ -1,15 +1,13 @@
 /**
  * Etapa 1 do onboarding: boas-vindas curta + seleção de artistas favoritos em carrossel de avatares
- * circulares (mesma identidade visual de "Artistas favoritos" da Home) e fileira horizontal compacta
- * de estilos musicais com ícones.
+ * circulares (mesma identidade visual de "Artistas favoritos" da Home) e chips compactos de estilos
+ * musicais em scroll único para nunca esmagar as tags quando busca e selecionados estão ativos.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
-  Keyboard,
-  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -17,6 +15,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { ScrollView as GHScrollView } from 'react-native-gesture-handler';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
   Check,
@@ -103,22 +102,10 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
   const [results, setResults] = useState<ArtistSearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchNotice, setSearchNotice] = useState<string | null>(null);
-  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const searchSeqRef = useRef(0);
 
   const canSearchArtists = sourceStatus === 'active' && !isOffline;
   const isSourceLoading = sourceStatus === 'loading' && !isOffline;
-
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const showSub = Keyboard?.addListener?.(showEvent, () => setIsKeyboardVisible(true));
-    const hideSub = Keyboard?.addListener?.(hideEvent, () => setIsKeyboardVisible(false));
-    return () => {
-      showSub?.remove?.();
-      hideSub?.remove?.();
-    };
-  }, []);
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -176,174 +163,184 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
 
   return (
     <View style={styles.container} testID="onboarding-step-taste">
-      {/* Parte superior fixa: cabeçalho + Artistas favoritos */}
-      <View style={styles.topSection}>
-        <Text style={styles.eyebrow}>SEU SOM</Text>
-        <Text style={styles.title} accessibilityRole="header">
-          Deixe o Sonary com a sua cara
-        </Text>
-        <Text style={styles.body}>
-          {canSearchArtists || isSourceLoading
-            ? 'Escolha seus artistas e estilos favoritos para sua tela inicial já nascer no seu ritmo.'
-            : 'Escolha seus estilos favoritos para sua tela inicial já nascer no seu ritmo.'}
-        </Text>
+      {/* Scroll único no corpo para manter artistas e estilos legíveis mesmo com busca e escolhidos abertos */}
+      <View style={styles.bodyFrame}>
+        <ScrollView
+          style={styles.bodyScroll}
+          contentContainerStyle={styles.bodyScrollContent}
+          showsVerticalScrollIndicator={false}
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          testID="onboarding-taste-scroll"
+        >
+          <Text style={styles.eyebrow}>SEU SOM</Text>
+          <Text style={styles.title} accessibilityRole="header">
+            Deixe o Sonary com a sua cara
+          </Text>
+          <Text style={styles.body}>
+            {canSearchArtists || isSourceLoading
+              ? 'Escolha seus artistas e estilos favoritos para sua tela inicial já nascer no seu ritmo.'
+              : 'Escolha seus estilos favoritos para sua tela inicial já nascer no seu ritmo.'}
+          </Text>
 
-        {/* Destaque principal: Artistas favoritos em carrossel circular */}
-        {canSearchArtists ? (
-          <View style={styles.sectionBlock}>
-            <View style={styles.sectionHeaderRow}>
-              <Text style={styles.sectionLabel}>Artistas favoritos</Text>
-              <Text style={styles.counterText}>
-                {`${selectedArtists.length}/${MAX_ONBOARDING_ARTISTS}`}
-              </Text>
-            </View>
+          {/* Destaque principal: Artistas favoritos em carrossel circular */}
+          {canSearchArtists ? (
+            <View style={styles.sectionBlock}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionLabel}>Artistas favoritos</Text>
+                <Text style={styles.counterText}>
+                  {`${selectedArtists.length}/${MAX_ONBOARDING_ARTISTS}`}
+                </Text>
+              </View>
 
-            <View style={styles.searchInputRow}>
-              <Search color="#A1A1AA" size={18} />
-              <TextInput
-                style={styles.searchInput}
-                value={query}
-                onChangeText={setQuery}
-                placeholder="Buscar artista (ex: Linkin Park, Djavan...)"
-                placeholderTextColor="#71717A"
-                returnKeyType="search"
-                autoCorrect={false}
-                autoCapitalize="words"
-                accessibilityLabel="Buscar artistas favoritos"
-                testID="onboarding-artist-search"
-              />
-              {isSearching ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : query.length > 0 ? (
-                <TouchableOpacity
-                  onPress={() => setQuery('')}
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Limpar busca de artista"
-                  testID="onboarding-artist-search-clear"
+              <View style={styles.searchInputRow}>
+                <Search color="#A1A1AA" size={18} />
+                <TextInput
+                  style={styles.searchInput}
+                  value={query}
+                  onChangeText={setQuery}
+                  placeholder="Buscar artista (ex: Linkin Park, Djavan...)"
+                  placeholderTextColor="#71717A"
+                  returnKeyType="search"
+                  autoCorrect={false}
+                  autoCapitalize="words"
+                  accessibilityLabel="Buscar artistas favoritos"
+                  testID="onboarding-artist-search"
+                />
+                {isSearching ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : query.length > 0 ? (
+                  <TouchableOpacity
+                    onPress={() => setQuery('')}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Limpar busca de artista"
+                    testID="onboarding-artist-search-clear"
+                  >
+                    <X color="#A1A1AA" size={16} />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              {searchNotice ? (
+                <Text style={styles.searchNotice} testID="onboarding-artist-search-notice">
+                  {searchNotice}
+                </Text>
+              ) : null}
+
+              {results.length > 0 ? (
+                <GHScrollView
+                  horizontal
+                  disallowInterruption
+                  showsHorizontalScrollIndicator={false}
+                  nestedScrollEnabled
+                  keyboardShouldPersistTaps="handled"
+                  style={styles.bleedCarousel}
+                  contentContainerStyle={styles.artistsCarouselContent}
+                  testID="onboarding-artist-results-carousel"
                 >
-                  <X color="#A1A1AA" size={16} />
-                </TouchableOpacity>
+                  {results.map((item, idx) => {
+                    const pick = toArtistPick(item);
+                    const isSelected = selectedArtistKeys.has(pick.key);
+                    const atLimit = !isSelected && selectedArtists.length >= MAX_ONBOARDING_ARTISTS;
+                    return (
+                      <TouchableOpacity
+                        key={item.id || `${pick.key}_${idx}`}
+                        style={[styles.artistItem, atLimit && styles.itemMuted]}
+                        onPress={() => onToggleArtist(pick)}
+                        disabled={atLimit}
+                        activeOpacity={0.78}
+                        accessibilityRole="button"
+                        accessibilityLabel={item.name}
+                        accessibilityState={{ selected: isSelected, disabled: atLimit }}
+                        testID={`onboarding-artist-result-${idx}`}
+                      >
+                        <View style={styles.avatarWrap}>
+                          <View
+                            style={[
+                              styles.avatarRing,
+                              isSelected && styles.avatarRingSelected,
+                            ]}
+                          >
+                            {item.thumbnailUrl ? (
+                              <Image
+                                source={{ uri: item.thumbnailUrl }}
+                                style={styles.avatarImage}
+                                resizeMode="cover"
+                              />
+                            ) : (
+                              <View style={styles.avatarFallback}>
+                                <User color={theme.colors.textSecondary} size={28} />
+                              </View>
+                            )}
+                          </View>
+                          <View
+                            style={[
+                              styles.avatarCornerBadge,
+                              isSelected
+                                ? styles.avatarBadgeSelected
+                                : styles.avatarBadgeUnselected,
+                            ]}
+                          >
+                            {isSelected ? (
+                              <Check color="#030303" size={12} strokeWidth={2.8} />
+                            ) : (
+                              <Plus color="#FFFFFF" size={12} strokeWidth={2.4} />
+                            )}
+                          </View>
+                        </View>
+                        <Text
+                          style={[
+                            styles.artistName,
+                            isSelected && styles.artistNameSelected,
+                          ]}
+                          numberOfLines={1}
+                          ellipsizeMode="tail"
+                        >
+                          {item.name}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </GHScrollView>
               ) : null}
             </View>
+          ) : isSourceLoading ? (
+            <View style={styles.loadingHint} testID="onboarding-artist-loading-hint">
+              <ActivityIndicator size="small" color="#A1A1AA" />
+              <Text style={styles.loadingHintText}>Conectando sua fonte para busca de artistas…</Text>
+            </View>
+          ) : null}
 
-            {searchNotice ? (
-              <Text style={styles.searchNotice} testID="onboarding-artist-search-notice">
-                {searchNotice}
-              </Text>
-            ) : null}
-
-            {results.length > 0 ? (
-              <ScrollView
+          {/* Pílulas compactas dos artistas escolhidos para economizar altura vertical */}
+          {selectedArtists.length > 0 ? (
+            <View style={styles.sectionBlock}>
+              <View style={styles.sectionHeaderRow}>
+                <Text style={styles.sectionSubLabel}>SEUS ESCOLHIDOS</Text>
+                <Text style={styles.counterText}>toque para remover</Text>
+              </View>
+              <GHScrollView
                 horizontal
+                disallowInterruption
                 showsHorizontalScrollIndicator={false}
                 nestedScrollEnabled
                 keyboardShouldPersistTaps="handled"
                 style={styles.bleedCarousel}
-                contentContainerStyle={styles.artistsCarouselContent}
-                testID="onboarding-artist-results-carousel"
+                contentContainerStyle={styles.selectedArtistsCarouselContent}
+                testID="onboarding-selected-artists-carousel"
               >
-                {results.map((item, idx) => {
-                  const pick = toArtistPick(item);
-                  const isSelected = selectedArtistKeys.has(pick.key);
-                  const atLimit = !isSelected && selectedArtists.length >= MAX_ONBOARDING_ARTISTS;
-                  return (
-                    <TouchableOpacity
-                      key={item.id || `${pick.key}_${idx}`}
-                      style={[styles.artistItem, atLimit && styles.itemMuted]}
-                      onPress={() => onToggleArtist(pick)}
-                      disabled={atLimit}
-                      activeOpacity={0.78}
-                      accessibilityRole="button"
-                      accessibilityLabel={item.name}
-                      accessibilityState={{ selected: isSelected, disabled: atLimit }}
-                      testID={`onboarding-artist-result-${idx}`}
-                    >
-                      <View style={styles.avatarWrap}>
-                        <View
-                          style={[
-                            styles.avatarRing,
-                            isSelected && styles.avatarRingSelected,
-                          ]}
-                        >
-                          {item.thumbnailUrl ? (
-                            <Image
-                              source={{ uri: item.thumbnailUrl }}
-                              style={styles.avatarImage}
-                              resizeMode="cover"
-                            />
-                          ) : (
-                            <View style={styles.avatarFallback}>
-                              <User color={theme.colors.textSecondary} size={28} />
-                            </View>
-                          )}
-                        </View>
-                        <View
-                          style={[
-                            styles.avatarCornerBadge,
-                            isSelected
-                              ? styles.avatarBadgeSelected
-                              : styles.avatarBadgeUnselected,
-                          ]}
-                        >
-                          {isSelected ? (
-                            <Check color="#030303" size={12} strokeWidth={2.8} />
-                          ) : (
-                            <Plus color="#FFFFFF" size={12} strokeWidth={2.4} />
-                          )}
-                        </View>
-                      </View>
-                      <Text
-                        style={[
-                          styles.artistName,
-                          isSelected && styles.artistNameSelected,
-                        ]}
-                        numberOfLines={1}
-                        ellipsizeMode="tail"
-                      >
-                        {item.name}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            ) : null}
-          </View>
-        ) : isSourceLoading ? (
-          <View style={styles.loadingHint} testID="onboarding-artist-loading-hint">
-            <ActivityIndicator size="small" color="#A1A1AA" />
-            <Text style={styles.loadingHintText}>Conectando sua fonte para busca de artistas…</Text>
-          </View>
-        ) : null}
-
-        {/* Carrossel circular dos artistas já escolhidos (mesmo estilo de "Artistas favoritos") */}
-        {selectedArtists.length > 0 ? (
-          <View style={styles.sectionBlock}>
-            <View style={styles.sectionHeaderRow}>
-              <Text style={styles.sectionSubLabel}>SEUS ESCOLHIDOS</Text>
-              <Text style={styles.counterText}>toque para remover</Text>
-            </View>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              nestedScrollEnabled
-              keyboardShouldPersistTaps="handled"
-              style={styles.bleedCarousel}
-              contentContainerStyle={styles.selectedArtistsCarouselContent}
-              testID="onboarding-selected-artists-carousel"
-            >
-              {selectedArtists.map((artist) => (
-                <TouchableOpacity
-                  key={artist.key}
-                  style={styles.artistItem}
-                  onPress={() => onToggleArtist(artist)}
-                  activeOpacity={0.78}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remover ${artist.name}`}
-                  testID={`onboarding-selected-artist-${artist.key}`}
-                >
-                  <View style={styles.avatarWrap}>
-                    <View style={[styles.avatarRing, styles.avatarRingSelected]}>
+                {selectedArtists.map((artist) => (
+                  <TouchableOpacity
+                    key={artist.key}
+                    style={styles.selectedArtistChip}
+                    onPress={() => onToggleArtist(artist)}
+                    activeOpacity={0.78}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remover ${artist.name}`}
+                    testID={`onboarding-selected-artist-${artist.key}`}
+                  >
+                    <View style={styles.selectedAvatarMini}>
                       {artist.avatarUrl ? (
                         <Image
                           source={{ uri: artist.avatarUrl }}
@@ -352,43 +349,30 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
                         />
                       ) : (
                         <View style={styles.avatarFallback}>
-                          <User color={theme.colors.textSecondary} size={28} />
+                          <User color={theme.colors.textSecondary} size={14} />
                         </View>
                       )}
                     </View>
-                    <View style={[styles.avatarCornerBadge, styles.avatarBadgeRemove]}>
-                      <X color="#FFFFFF" size={12} strokeWidth={2.5} />
-                    </View>
-                  </View>
-                  <Text style={[styles.artistName, styles.artistNameSelected]} numberOfLines={1}>
-                    {artist.name}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
-          </View>
-        ) : null}
-      </View>
+                    <Text style={styles.selectedArtistName} numberOfLines={1}>
+                      {artist.name}
+                    </Text>
+                    <X color="#A1A1AA" size={14} strokeWidth={2.4} />
+                  </TouchableOpacity>
+                ))}
+              </GHScrollView>
+            </View>
+          ) : null}
 
-      {/* Scroll isolado apenas na lista de estilos rápidos (oculta durante busca com teclado aberto) */}
-      {!(isKeyboardVisible && canSearchArtists) ? (
-        <View style={styles.genresSection}>
-          <View style={styles.sectionHeaderRow}>
-            <Text style={styles.sectionLabel}>Estilos rápidos</Text>
-            <Text style={styles.counterText}>
-              {`${selectedGenres.length}/${MAX_ONBOARDING_GENRES}`}
-            </Text>
-          </View>
+          {/* Estilos rápidos em chips flexíveis (sempre legíveis, sem fresta cortada) */}
+          <View style={styles.genresSection}>
+            <View style={styles.sectionHeaderRow}>
+              <Text style={styles.sectionLabel}>Estilos rápidos</Text>
+              <Text style={styles.counterText}>
+                {`${selectedGenres.length}/${MAX_ONBOARDING_GENRES}`}
+              </Text>
+            </View>
 
-          <View style={styles.genresListFrame}>
-            <ScrollView
-              style={styles.genresScroll}
-              contentContainerStyle={styles.genreList}
-              showsVerticalScrollIndicator={false}
-              nestedScrollEnabled
-              keyboardShouldPersistTaps="handled"
-              testID="onboarding-genres-list"
-            >
+            <View style={styles.genreChipsWrap} testID="onboarding-genres-list">
               {ONBOARDING_GENRES.map((genre) => {
                 const Icon = GENRE_ICONS[genre];
                 const isSelected = selectedGenreSet.has(genre);
@@ -397,8 +381,8 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
                   <TouchableOpacity
                     key={genre}
                     style={[
-                      styles.genreRow,
-                      isSelected && styles.genreRowSelected,
+                      styles.genreChip,
+                      isSelected && styles.genreChipSelected,
                       atLimit && styles.itemMuted,
                     ]}
                     onPress={() => onToggleGenre(genre)}
@@ -409,47 +393,35 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
                     accessibilityState={{ selected: isSelected, disabled: atLimit }}
                     testID={`onboarding-genre-${genre}`}
                   >
-                    <View
-                      style={[
-                        styles.genreIconBadge,
-                        isSelected && styles.genreIconBadgeSelected,
-                      ]}
+                    <Icon
+                      color={isSelected ? '#FFFFFF' : '#8E8E93'}
+                      size={16}
+                      strokeWidth={2}
+                    />
+                    <Text
+                      style={[styles.genreChipText, isSelected && styles.genreChipTextSelected]}
+                      numberOfLines={1}
                     >
-                      <Icon
-                        color={isSelected ? '#030303' : '#D4D4D8'}
-                        size={16}
-                        strokeWidth={2}
-                      />
-                    </View>
-                    <Text style={[styles.genreText, isSelected && styles.genreTextSelected]}>
                       {genre}
                     </Text>
-                    <View
-                      style={[
-                        styles.genreCheckBadge,
-                        isSelected && styles.genreCheckBadgeSelected,
-                      ]}
-                    >
-                      {isSelected ? (
-                        <Check color="#030303" size={14} strokeWidth={2.6} />
-                      ) : (
-                        <Plus color="#A1A1AA" size={14} strokeWidth={2.2} />
-                      )}
-                    </View>
+                    {isSelected ? (
+                      <View style={styles.genreCheckDot}>
+                        <Check color="#030303" size={11} strokeWidth={3} />
+                      </View>
+                    ) : null}
                   </TouchableOpacity>
                 );
               })}
-            </ScrollView>
-            <LinearGradient
-              colors={['rgba(3, 3, 3, 0)', 'rgba(3, 3, 3, 0.92)']}
-              style={styles.genresBottomFade}
-              pointerEvents="none"
-            />
+            </View>
           </View>
-        </View>
-      ) : (
-        <View style={styles.keyboardSpacer} />
-      )}
+        </ScrollView>
+
+        <LinearGradient
+          colors={['rgba(3, 3, 3, 0)', 'rgba(3, 3, 3, 0.92)']}
+          style={styles.bodyBottomFade}
+          pointerEvents="none"
+        />
+      </View>
 
       <View style={styles.actions}>
         <TouchableOpacity
@@ -481,9 +453,25 @@ export const OnboardingTasteStep: React.FC<OnboardingTasteStepProps> = ({
 
 const styles = StyleSheet.create({
   container: { flex: 1, width: '100%', maxWidth: 460, alignSelf: 'center' },
-  topSection: {
+  bodyFrame: {
+    flex: 1,
+    minHeight: 0,
+    position: 'relative',
+  },
+  bodyScroll: {
+    flex: 1,
+  },
+  bodyScrollContent: {
     paddingHorizontal: 24,
     paddingTop: 8,
+    paddingBottom: 28,
+  },
+  bodyBottomFade: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 24,
   },
   eyebrow: {
     color: theme.colors.textSecondary,
@@ -513,28 +501,7 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   genresSection: {
-    flex: 1,
-    minHeight: 0,
-    paddingHorizontal: 24,
-  },
-  genresListFrame: {
-    flex: 1,
-    minHeight: 0,
-    position: 'relative',
-    overflow: 'hidden',
-  },
-  genresScroll: {
-    flex: 1,
-  },
-  genresBottomFade: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: 24,
-  },
-  keyboardSpacer: {
-    flex: 1,
+    marginTop: 2,
   },
   sectionHeaderRow: {
     flexDirection: 'row',
@@ -592,16 +559,41 @@ const styles = StyleSheet.create({
   },
   selectedArtistsCarouselContent: {
     paddingHorizontal: 24,
-    paddingTop: 2,
-    paddingBottom: 4,
-    gap: 14,
+    paddingVertical: 2,
+    gap: 8,
+  },
+  selectedArtistChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 40,
+    paddingLeft: 5,
+    paddingRight: 11,
+    paddingVertical: 5,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+  },
+  selectedAvatarMini: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    overflow: 'hidden',
+    backgroundColor: '#181818',
+  },
+  selectedArtistName: {
+    maxWidth: 140,
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
   },
   artistItem: {
     width: 82,
     alignItems: 'center',
   },
   itemMuted: {
-    opacity: 0.42,
+    opacity: 0.52,
   },
   avatarWrap: {
     width: 74,
@@ -649,9 +641,6 @@ const styles = StyleSheet.create({
   avatarBadgeUnselected: {
     backgroundColor: '#27272A',
   },
-  avatarBadgeRemove: {
-    backgroundColor: '#27272A',
-  },
   artistName: {
     marginTop: 7,
     width: '100%',
@@ -664,57 +653,46 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '700',
   },
-  genreList: {
-    gap: 6,
-    paddingBottom: 22,
+  genreChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
   },
-  genreRow: {
+  genreChip: {
+    flexBasis: '47%',
+    flexGrow: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    minHeight: 48,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    gap: 9,
+    minHeight: 44,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
     borderRadius: 12,
-    backgroundColor: 'rgba(255, 255, 255, 0.04)',
+    backgroundColor: 'rgba(255, 255, 255, 0.045)',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.07)',
+    borderColor: 'rgba(255, 255, 255, 0.08)',
   },
-  genreRowSelected: {
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    borderColor: 'rgba(255, 255, 255, 0.24)',
+  genreChipSelected: {
+    backgroundColor: 'rgba(255, 255, 255, 0.13)',
+    borderColor: 'rgba(255, 255, 255, 0.44)',
   },
-  genreIconBadge: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: 'rgba(255, 255, 255, 0.07)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  genreIconBadgeSelected: {
-    backgroundColor: '#FFFFFF',
-  },
-  genreText: {
+  genreChipText: {
     flex: 1,
-    color: '#E5E5EA',
-    fontSize: 14.5,
+    color: '#D4D4D8',
+    fontSize: 13.5,
     fontWeight: '500',
   },
-  genreTextSelected: {
+  genreChipTextSelected: {
     color: '#FFFFFF',
-    fontWeight: '700',
+    fontWeight: '600',
   },
-  genreCheckBadge: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  genreCheckDot: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  genreCheckBadgeSelected: {
-    backgroundColor: '#FFFFFF',
   },
   loadingHint: {
     flexDirection: 'row',

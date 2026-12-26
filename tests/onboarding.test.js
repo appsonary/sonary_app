@@ -426,6 +426,13 @@ test('OnboardingFlow: navegação entre 4 etapas (com fonte ativa), Voltar e per
     assert.ok(has(root, 'onboarding-artist-result-0'));
     await press(root, 'onboarding-artist-result-0');
     assert.ok(has(root, 'onboarding-selected-artist-djavan'));
+    // Com resultados e artista selecionado abertos juntos, corpo usa scroll único e mantém estilos em wrap sem ScrollView isolado espremido
+    const bodyScroll = hosts(root, 'onboarding-taste-scroll')[0];
+    assert.ok(bodyScroll && bodyScroll.type === 'ScrollView');
+    const genresWrap = hosts(root, 'onboarding-genres-list')[0];
+    assert.strictEqual(genresWrap.type, 'View');
+    assert.strictEqual(genresWrap.props.style.flexWrap, 'wrap');
+    assert.ok(has(root, 'onboarding-genre-Rock'));
 
     // Avança para Etapa 2 e verifica persistência do gosto
     await press(root, 'onboarding-taste-continue');
@@ -435,11 +442,15 @@ test('OnboardingFlow: navegação entre 4 etapas (com fonte ativa), Voltar e per
     assert.strictEqual(saved.artists[0].name, 'Djavan');
     assert.strictEqual(saved.artists[0].channelId, 'UC_djavan');
 
-    // Avança para Etapa 3 (Músicas do celular) e testa varredura inline
+    // Avança para Etapa 3 (Músicas do celular) e testa varredura inline (prévia sem play, não pula Etapa 4)
     await press(root, 'onboarding-not-now');
     assert.strictEqual(step(root), 'Etapa 3 de 4');
     assert.ok(has(root, 'onboarding-enable-local-media'));
     await press(root, 'onboarding-enable-local-media');
+    const localPreviewRow = hosts(root, 'onboarding-local-track-0')[0];
+    assert.ok(localPreviewRow);
+    assert.strictEqual(localPreviewRow.type, 'View');
+    assert.strictEqual(localPreviewRow.props.onPress, undefined);
     assert.ok(has(root, 'onboarding-local-continue'));
 
     // Avança para Etapa 4 (Primeiro play) e volta via BackHandler

@@ -39,7 +39,8 @@ export interface OnboardingLocalMediaStepProps {
   /** `inline`: etapa intermediária que avança para o Primeiro play. `terminal`: etapa final do ramo sem fonte. */
   variant: 'inline' | 'terminal';
   onEnableLocalMedia?: () => Promise<OnboardingLocalScanResult>;
-  onPlayLocalTrack: (track: TrackSummary, list: TrackSummary[], index: number) => void;
+  /** Usado apenas no modo `terminal` (etapa final offline) para entrar tocando. */
+  onPlayLocalTrack?: (track: TrackSummary, list: TrackSummary[], index: number) => void;
   /** Usado no modo `inline` para avançar para a próxima etapa. */
   onNext?: (activated: boolean) => void;
   /** Usado no modo `terminal` para concluir o onboarding. */
@@ -65,6 +66,7 @@ export const OnboardingLocalMediaStep: React.FC<OnboardingLocalMediaStepProps> =
 
   const isInline = variant === 'inline';
   const canActivateLocal = typeof onEnableLocalMedia === 'function';
+  const canPlayTrack = !isInline && typeof onPlayLocalTrack === 'function';
 
   const proceed = (activated: boolean) => {
     if (isInline) {
@@ -114,7 +116,7 @@ export const OnboardingLocalMediaStep: React.FC<OnboardingLocalMediaStepProps> =
       ? 'Verificando os arquivos de áudio salvos no aparelho.'
       : phase === 'found'
         ? isInline
-          ? 'Suas músicas locais já estão na biblioteca. Toque em uma para ouvir ou continue.'
+          ? 'Suas músicas locais já estão na biblioteca. Você pode continuar.'
           : 'Toque em uma faixa para já entrar ouvindo ou abra sua biblioteca offline.'
         : phase === 'empty'
           ? isInline
@@ -155,39 +157,57 @@ export const OnboardingLocalMediaStep: React.FC<OnboardingLocalMediaStepProps> =
 
         {phase === 'found' && tracks.length > 0 ? (
           <View style={styles.trackList} testID="onboarding-local-tracks">
-            {tracks.map((track, index) => (
-              <TouchableOpacity
-                key={track.id}
-                style={styles.trackRow}
-                onPress={() => onPlayLocalTrack(track, tracks, index)}
-                activeOpacity={0.8}
-                accessibilityRole="button"
-                accessibilityLabel={`Tocar ${track.title} de ${track.artist}`}
-                testID={`onboarding-local-track-${index}`}
-              >
-                {track.thumbnailUrl ? (
-                  <Image source={{ uri: track.thumbnailUrl }} style={styles.trackCover} />
-                ) : (
-                  <View style={[styles.trackCover, styles.coverFallback]}>
-                    <Music2 color="#A1A1AA" size={20} />
+            {tracks.map((track, index) => {
+              const rowContent = (
+                <>
+                  {track.thumbnailUrl ? (
+                    <Image source={{ uri: track.thumbnailUrl }} style={styles.trackCover} />
+                  ) : (
+                    <View style={[styles.trackCover, styles.coverFallback]}>
+                      <Music2 color="#A1A1AA" size={20} />
+                    </View>
+                  )}
+                  <View style={styles.trackInfo}>
+                    <Text style={styles.trackTitle} numberOfLines={1}>
+                      {track.title}
+                    </Text>
+                    <Text style={styles.trackArtist} numberOfLines={1}>
+                      {track.artist}
+                    </Text>
                   </View>
-                )}
-                <View style={styles.trackInfo}>
-                  <Text style={styles.trackTitle} numberOfLines={1}>
-                    {track.title}
-                  </Text>
-                  <Text style={styles.trackArtist} numberOfLines={1}>
-                    {track.artist}
-                  </Text>
+                  {track.formattedDuration ? (
+                    <Text style={styles.trackDuration}>{track.formattedDuration}</Text>
+                  ) : null}
+                  {canPlayTrack ? (
+                    <View style={styles.playBadge}>
+                      <Play color="#030303" fill="#030303" size={14} />
+                    </View>
+                  ) : null}
+                </>
+              );
+
+              return canPlayTrack ? (
+                <TouchableOpacity
+                  key={track.id}
+                  style={styles.trackRow}
+                  onPress={() => onPlayLocalTrack(track, tracks, index)}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Tocar ${track.title} de ${track.artist}`}
+                  testID={`onboarding-local-track-${index}`}
+                >
+                  {rowContent}
+                </TouchableOpacity>
+              ) : (
+                <View
+                  key={track.id}
+                  style={styles.trackRow}
+                  testID={`onboarding-local-track-${index}`}
+                >
+                  {rowContent}
                 </View>
-                {track.formattedDuration ? (
-                  <Text style={styles.trackDuration}>{track.formattedDuration}</Text>
-                ) : null}
-                <View style={styles.playBadge}>
-                  <Play color="#030303" fill="#030303" size={14} />
-                </View>
-              </TouchableOpacity>
-            ))}
+              );
+            })}
           </View>
         ) : null}
 

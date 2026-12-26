@@ -496,17 +496,6 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               <OnboardingLocalMediaStep
                 variant="inline"
                 onEnableLocalMedia={onEnableLocalMedia}
-                onPlayLocalTrack={(track, list, index) => {
-                  if (tasteChangedRef.current) void persistTasteDraft();
-                  leave(() =>
-                    onFinish({
-                      imported: effectiveImported,
-                      localMediaActivated: true,
-                      tasteChanged: tasteChangedRef.current,
-                      starterPlayback: { track, list, index },
-                    })
-                  );
-                }}
                 onNext={handleLocalInlineNext}
               />
             </View>
