@@ -70,6 +70,7 @@ import { isArtworkAspectRatioKnown, recordArtworkDimensions } from '../services/
 import { PlaylistOptionsSheet } from './PlaylistOptionsSheet';
 import { EditPlaylistModal, EditPlaylistSavePayload } from './EditPlaylistModal';
 import { CoverCropModal } from './CoverCropModal';
+import { ConfirmModal } from './ConfirmModal';
 import { ToastVariant } from './ToastBanner';
 import { scheduleNextFrame } from './sheetMotion';
 import { getEaseOutCubic, theme } from '../theme';
@@ -384,6 +385,7 @@ export const PlaylistDetailModal: React.FC<PlaylistDetailModalProps> = ({
   const [loadError, setLoadError] = useState<boolean>(false);
   const [showOptionsSheet, setShowOptionsSheet] = useState<boolean>(false);
   const [showEditModal, setShowEditModal] = useState<boolean>(false);
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState<boolean>(false);
   const [pendingCropAsset, setPendingCropAsset] = useState<PickedCoverAsset | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isReordering, setIsReordering] = useState<boolean>(false);
@@ -568,6 +570,7 @@ export const PlaylistDetailModal: React.FC<PlaylistDetailModalProps> = ({
       !showOptionsSheet &&
       !showEditModal &&
       !pendingCropAsset &&
+      !isConfirmingDelete &&
       !menuItem
     ),
     () => {
@@ -804,30 +807,21 @@ export const PlaylistDetailModal: React.FC<PlaylistDetailModalProps> = ({
   const handleDelete = () => {
     if (!playlist || playlist.isSystem) return;
 
-    Alert.alert(
-      'Excluir playlist',
-      `Tem certeza que deseja excluir "${playlist.name}"? As músicas não serão apagadas do seu dispositivo.`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              const prevCover = playlist.hasCustomCover
-                ? playlist.thumbnailUrl
-                : null;
-              await deletePlaylist(playlist.id);
-              await deletePlaylistCover(prevCover);
-              onPlaylistDeleted?.(playlist.id);
-              onClose();
-            } catch (err) {
-              console.error('[PlaylistDetailModal] Falha ao excluir playlist:', err);
-            }
-          },
-        },
-      ]
-    );
+    setIsConfirmingDelete(true);
+  };
+
+  const handleConfirmDelete = async () => {
+    setIsConfirmingDelete(false);
+    if (!playlist || playlist.isSystem) return;
+    try {
+      const prevCover = playlist.hasCustomCover ? playlist.thumbnailUrl : null;
+      await deletePlaylist(playlist.id);
+      await deletePlaylistCover(prevCover);
+      onPlaylistDeleted?.(playlist.id);
+      onClose();
+    } catch (err) {
+      console.error('[PlaylistDetailModal] Falha ao excluir playlist:', err);
+    }
   };
 
   const handleRemoveTrack = async (trackId: string) => {
@@ -1306,6 +1300,17 @@ export const PlaylistDetailModal: React.FC<PlaylistDetailModalProps> = ({
         onSharePlaylistFile={handleSharePlaylistFile}
         onSavePlaylistToDevice={handleSavePlaylistToDevice}
         onDeletePlaylist={handleDelete}
+      />
+
+      <ConfirmModal
+        visible={isConfirmingDelete}
+        title="Excluir playlist"
+        message={`Tem certeza que deseja excluir "${playlist?.name ?? ''}"? As músicas não serão apagadas do seu dispositivo.`}
+        confirmLabel="Excluir"
+        destructive
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setIsConfirmingDelete(false)}
+        testID="playlist-delete-confirm"
       />
 
       {/* Modal dedicado para editar nome, descrição e capa */}

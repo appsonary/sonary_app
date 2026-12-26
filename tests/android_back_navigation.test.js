@@ -649,7 +649,7 @@ test('BackNavigation: Deleting Playlist B after Playlist A -> B returns once to 
     });
     assert.ok(getAllText(root).includes('Beta Song'));
 
-    // Delete Playlist B via Options -> Excluir playlist (Alert auto-confirms in mock)
+    // Delete Playlist B via Options -> Excluir playlist, com confirmação
     const optionsBtn = root.find(
       (n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Mais opções da playlist'
     );
@@ -661,6 +661,26 @@ test('BackNavigation: Deleting Playlist B after Playlist A -> B returns once to 
     );
     await actAsync(async () => {
       await deleteBtn.props.onPress();
+    });
+    const byId = (testID) => root.findAll((n) => n.type === 'TouchableOpacity' && n.props.testID === testID)[0];
+
+    // Cancelar não apaga nada
+    await actAsync(async () => {
+      byId('playlist-delete-confirm-cancel-btn').props.onPress();
+    });
+    assert.ok(!byId('playlist-delete-confirm-confirm-btn'), 'Cancelar fecha a confirmação');
+    assert.ok(getAllText(root).includes('Beta Song'), 'Cancelar mantém a playlist aberta');
+
+    await actAsync(async () => {
+      optionsBtn.props.onPress();
+    });
+    await actAsync(async () => {
+      await root
+        .find((n) => n.type === 'TouchableOpacity' && n.props.accessibilityLabel === 'Excluir playlist')
+        .props.onPress();
+    });
+    await actAsync(async () => {
+      await byId('playlist-delete-confirm-confirm-btn').props.onPress();
     });
 
     // Must return to Playlist A (NOT skip past it back to Search!)
