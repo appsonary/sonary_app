@@ -13,9 +13,11 @@ import { cancelBackgroundTimer, scheduleBackgroundTimer } from './backgroundTime
 import { artistCandidateMatchesTarget, normalizeArtistKey } from './searchDiscovery';
 import {
   COLLAB_TAIL_REGEX,
+  EDITION_DECORATOR_REGEX,
   extractTrackMetadata,
   isGenericArtistName,
   isValidMusicTrack,
+  isVersionSuffixOnly,
   OFFICIAL_TITLE_TAG_REGEX,
   splitArtistCollaborators,
 } from './trackMetadata';
@@ -52,6 +54,7 @@ export interface MatchExternalTracksOptions {
   shouldCancel?: () => boolean;
   /** Cache compartilhado entre playlists do mesmo job para evitar buscas repetidas. */
   sharedCache?: Map<string, Omit<TrackMatchResult, 'source'>>;
+  onTrackStarted?: (index: number, source: ExternalTrackCandidate) => void;
   onTrackResolved?: (index: number, result: TrackMatchResult) => void | Promise<void>;
   onProgress?: (done: number, total: number, currentTrackTitle: string) => void;
 }
@@ -78,9 +81,25 @@ const VERSION_MODIFIER_PATTERNS: ReadonlyArray<{ key: string; regex: RegExp }> =
   { key: 'nightcore', regex: /\b(?:nightcore)\b/i },
 ];
 
+/** Versões que são outra gravação: pedir uma delas e receber o estúdio não é a mesma faixa. */
+const DISTINCT_RECORDING_MODIFIERS: ReadonlyArray<string> = ['live', 'acoustic', 'remix'];
+
 const INLINE_FEAT_REGEX =
   /\s*(?:\((?:feat\.?|ft\.?|part\.?|with)\s+[^)]*\)|\[(?:feat\.?|ft\.?|part\.?|with)\s+[^\]]*\])/gi;
-const BRACKET_SEGMENT_REGEX = /\s*(?:\([^)]*\)|\[[^\]]*\])/g;
+const BRACKET_SEGMENT_REGEX = /\s*(?:\(([^)]*)\)|\[([^\]]*)\])/g;
+// Só traço cercado de espaços separa segmentos; hífens internos ("Jay-Z", "Lo-Fi") são preservados
+const TRAILING_DASH_SEGMENT_REGEX = /\s+[-–—]\s+((?:(?!\s[-–—]\s).)+)$/;
+const DANGLING_DASH_REGEX = /\s+[-–—]+\s*$/;
+const YEAR_SEGMENT_REGEX = /^(?:19|20)\d{2}$/;
+const REMASTER_SEGMENT_REGEX = /\bremaster(?:ed)?\b/i;
+const COLLAB_SEGMENT_START_REGEX = /^(?:feat\.?|ft\.?|part\.?|with)\s+/i;
+// Sem delimitador, só expressões inequívocas: "We Live" e "Under Cover" são nomes de música
+const TRAILING_VERSION_EXPRESSION_REGEX =
+  /\s+(?:ao vivo|en vivo|sped up|fast version|club mix|extended mix|dub mix|(?:live|acoustic|remix|instrumental|karaoke|cover) version)$/i;
+const TRAILING_AMBIGUOUS_WORD_PATTERNS: ReadonlyArray<{ key: string; regex: RegExp }> = [
+  { key: 'live', regex: /\S\s+live$/i },
+  { key: 'cover', regex: /\S\s+(?:cover|tribute|tributo)$/i },
+];
 
 function stripDiacritics(value: string): string {
   return (value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -94,19 +113,120 @@ function normalizeText(value: string): string {
     .toLowerCase();
 }
 
+function hasAnyVersionModifier(value: string): boolean {
+  const normalized = stripDiacritics(value || '').toLowerCase();
+  if (!normalized) return false;
+  return VERSION_MODIFIER_PATTERNS.some(({ regex }) => regex.test(normalized));
+}
+
+function isEditionOrCollabSegment(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  return EDITION_DECORATOR_REGEX.test(trimmed) || COLLAB_SEGMENT_START_REGEX.test(trimmed);
+}
+
+/**
+ * Remove, da direita para a esquerda, os segmentos após " - " aceitos por `shouldStrip`.
+ * Um ano isolado só sai quando faz par com remaster (" - 2011 - Remaster" / " - Remastered - 2011").
+ */
+function stripTrailingDashSegments(
+  title: string,
+  shouldStrip: (segment: string) => boolean
+): string {
+  let current = title;
+  let removedRemaster = false;
+  while (true) {
+    const match = current.match(TRAILING_DASH_SEGMENT_REGEX);
+    if (!match) return current;
+    const segment = match[1].trim();
+    const prefix = current.slice(0, match.index).trim();
+    if (!prefix) return current;
+    if (YEAR_SEGMENT_REGEX.test(segment)) {
+      const previousSegment = prefix.match(TRAILING_DASH_SEGMENT_REGEX)?.[1].trim() ?? '';
+      const pairsWithPrevious =
+        REMASTER_SEGMENT_REGEX.test(previousSegment) &&
+        EDITION_DECORATOR_REGEX.test(previousSegment);
+      if (!removedRemaster && !pairsWithPrevious) return current;
+      removedRemaster = false;
+    } else {
+      if (!shouldStrip(segment)) return current;
+      removedRemaster = REMASTER_SEGMENT_REGEX.test(segment);
+    }
+    current = prefix;
+  }
+}
+
+/**
+ * Remove decoradores de edição/remasterização/collab em parênteses/colchetes ou após hífen,
+ * preservando modificadores reais de versão musical (Live/Ao Vivo, Acoustic, Remix, etc.).
+ */
+function stripEditionDecorators(rawTitle: string): string {
+  let cleaned = (rawTitle || '').replace(OFFICIAL_TITLE_TAG_REGEX, '').trim();
+  if (!cleaned) return '';
+
+  // Remove segmentos entre () ou [] que sejam puramente decoradores de edição/remasterização
+  const withoutEditionBrackets = cleaned
+    .replace(BRACKET_SEGMENT_REGEX, (full, parenInner?: string, squareInner?: string) => {
+      const inner = (parenInner ?? squareInner ?? '').trim();
+      if (inner && EDITION_DECORATOR_REGEX.test(inner)) {
+        return ' ';
+      }
+      return full;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (withoutEditionBrackets) {
+    cleaned = withoutEditionBrackets;
+  }
+
+  // Remove sufixos finais após hífen que sejam decoradores de edição ou feat. (iterativo da direita p/ esquerda)
+  cleaned = stripTrailingDashSegments(cleaned, isEditionOrCollabSegment);
+
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+function stripTrailingVersionExpressions(normalized: string): string {
+  let current = normalized;
+  while (current) {
+    const next = current.replace(TRAILING_VERSION_EXPRESSION_REGEX, '').trim();
+    if (!next || next === current) break;
+    current = next;
+  }
+  return current;
+}
+
 function cleanTitleForComparison(rawTitle: string, stripBrackets: boolean): string {
-  let cleaned = (rawTitle || '')
-    .replace(OFFICIAL_TITLE_TAG_REGEX, '')
+  let cleaned = stripEditionDecorators(rawTitle)
     .replace(INLINE_FEAT_REGEX, '')
     .replace(COLLAB_TAIL_REGEX, '')
+    .replace(DANGLING_DASH_REGEX, '')
     .trim();
-  if (stripBrackets) {
-    const withoutBrackets = cleaned.replace(BRACKET_SEGMENT_REGEX, ' ').trim();
-    if (withoutBrackets) {
-      cleaned = withoutBrackets;
-    }
+
+  // Remove parênteses/colchetes que carregam modificadores de versão (ou todos quando stripBrackets=true)
+  // para que `computeTitleSimilarity` compare o nome real da música sem dupla contagem com `modifierScore`.
+  const withoutBrackets = cleaned
+    .replace(BRACKET_SEGMENT_REGEX, (full, parenInner?: string, squareInner?: string) => {
+      if (stripBrackets) return ' ';
+      const inner = (parenInner ?? squareInner ?? '').trim();
+      if (inner && (hasAnyVersionModifier(inner) || EDITION_DECORATOR_REGEX.test(inner))) {
+        return ' ';
+      }
+      return full;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (withoutBrackets) {
+    cleaned = withoutBrackets;
   }
-  return normalizeText(cleaned);
+
+  // Remove segmentos finais após hífen que sejam modificadores de versão ou decoradores de edição
+  cleaned = stripTrailingDashSegments(
+    cleaned,
+    (segment) => hasAnyVersionModifier(segment) || isEditionOrCollabSegment(segment)
+  );
+
+  const normalized = normalizeText(cleaned);
+  return stripTrailingVersionExpressions(normalized) || normalized;
 }
 
 function detectVersionModifiers(rawTitle: string): Set<string> {
@@ -119,6 +239,33 @@ function detectVersionModifiers(rawTitle: string): Set<string> {
     }
   }
   return detected;
+}
+
+/** Separa o nome da música do que está entre parênteses/colchetes ou em segmentos de versão após " - ". */
+function splitDelimitedSegments(rawTitle: string): { base: string; delimited: string } {
+  const title = stripDiacritics(rawTitle || '');
+  const bracketed = title.match(BRACKET_SEGMENT_REGEX) || [];
+  const withoutBrackets = title.replace(BRACKET_SEGMENT_REGEX, ' ').trim();
+  const base = stripTrailingDashSegments(
+    withoutBrackets,
+    (segment) => hasAnyVersionModifier(segment) || isEditionOrCollabSegment(segment)
+  );
+  return { base, delimited: [...bracketed, withoutBrackets.slice(base.length)].join(' ') };
+}
+
+/**
+ * Modificadores que só aparecem como palavra final solta do título ("We Live"): fazem parte do
+ * nome da música e não equivalem à versão delimitada de outra ("We (Live)").
+ */
+function detectAmbiguousTrailingModifiers(rawTitle: string): Set<string> {
+  const { base, delimited } = splitDelimitedSegments(rawTitle);
+  const delimitedMods = detectVersionModifiers(delimited);
+  const ambiguous = new Set<string>();
+  for (const { key, regex } of TRAILING_AMBIGUOUS_WORD_PATTERNS) {
+    // "We Live (Live)" traz a versão delimitada além do nome: deixa de ser ambíguo
+    if (regex.test(base) && !delimitedMods.has(key)) ambiguous.add(key);
+  }
+  return ambiguous;
 }
 
 function tokenize(normalized: string): Set<string> {
@@ -289,7 +436,7 @@ function computeDurationScore(sourceDurationSec?: number, candidateDurationSec?:
   const delta = Math.abs(sourceDurationSec - candidateDurationSec);
   if (delta <= 4) return 35;
   if (delta <= 10) return 20;
-  if (delta <= 20) return -5;
+  if (delta <= 18) return 5;
   if (delta <= 25) return -15;
   return -35;
 }
@@ -324,8 +471,11 @@ export function scoreTrackCandidate(
   const candMods = detectVersionModifiers(candidate.title);
   let modifierScore = 0;
   let hasUnexpectedModifier = false;
+  const sourceAmbiguousMods = detectAmbiguousTrailingModifiers(source.title);
+  const candAmbiguousMods = detectAmbiguousTrailingModifiers(candidate.title);
   for (const mod of candMods) {
-    if (!sourceMods.has(mod)) {
+    const onlySourceIsAmbiguous = sourceAmbiguousMods.has(mod) && !candAmbiguousMods.has(mod);
+    if (!sourceMods.has(mod) || onlySourceIsAmbiguous) {
       hasUnexpectedModifier = true;
       break;
     }
@@ -353,27 +503,83 @@ export function scoreTrackCandidate(
     }
   }
 
-  let total = titleSim.score + artistScore + durationScore + modifierScore + albumBonus;
+  const hasValidDurationPair =
+    typeof source.durationSec === 'number' &&
+    Number.isFinite(source.durationSec) &&
+    source.durationSec > 0 &&
+    typeof candidate.duration === 'number' &&
+    Number.isFinite(candidate.duration) &&
+    candidate.duration > 0;
+  // Quando a fonte não fornece duração, dá margem segura acima do limiar apenas em título
+  // praticamente exato (substring como "Amor" em "Meu Amor" não basta) e sem modificador inesperado
+  const isNearExactTitle = titleSim.ratio >= 0.95;
+  const noDurationConfirmationBonus =
+    !hasValidDurationPair &&
+    !hasUnexpectedModifier &&
+    modifierScore >= 0 &&
+    isNearExactTitle &&
+    artistScore >= 24
+      ? 10
+      : 0;
+
+  let total =
+    titleSim.score +
+    artistScore +
+    durationScore +
+    modifierScore +
+    albumBonus +
+    noDurationConfirmationBonus;
   // Evita falso positivo quando o título não corresponde, mesmo com mesmo artista e duração igual
   if (titleSim.ratio < 0.2) {
     total = Math.min(total - 35, 25);
+  }
+  // Sem duração para confirmar, título apenas parecido é no máximo sugestão, mesmo que os bônus de
+  // versão/álbum somem ("Amor (Ao Vivo)" x "Meu Amor (Ao Vivo)")
+  if (!hasValidDurationPair && !isNearExactTitle) {
+    total = Math.min(total, DEFAULT_HIGH_CONFIDENCE_SCORE - 1);
+  }
+  // Versão pedida de forma explícita ("Song - Live") sem confirmação no candidato é só sugestão
+  const requestedMods = detectVersionModifiers(splitDelimitedSegments(source.title).delimited);
+  const candAlbumMods = detectVersionModifiers(candidate.album || '');
+  const hasUnconfirmedVersion = DISTINCT_RECORDING_MODIFIERS.some((mod) => {
+    if (!requestedMods.has(mod) || candAlbumMods.has(mod)) return false;
+    if (!candMods.has(mod)) return true;
+    // "We Live" pode ser o nome da música: a palavra solta precisa da duração para confirmar "We (Live)"
+    return candAmbiguousMods.has(mod) && durationScore < 35;
+  });
+  if (hasUnconfirmedVersion) {
+    total = Math.min(total, DEFAULT_HIGH_CONFIDENCE_SCORE - 1);
   }
 
   return Math.max(0, Math.min(100, Math.round(total)));
 }
 
 function buildFallbackCleanTitle(rawTitle: string): string {
-  return (rawTitle || '')
+  let cleaned = stripEditionDecorators(rawTitle)
     .replace(BRACKET_SEGMENT_REGEX, ' ')
     .replace(COLLAB_TAIL_REGEX, '')
+    .replace(DANGLING_DASH_REGEX, '')
     .replace(/\s+/g, ' ')
     .trim();
+
+  cleaned = stripTrailingDashSegments(
+    cleaned,
+    (segment) =>
+      hasAnyVersionModifier(segment) ||
+      isVersionSuffixOnly(segment) ||
+      isEditionOrCollabSegment(segment)
+  )
+    .replace(DANGLING_DASH_REGEX, '')
+    .trim();
+
+  return cleaned || (rawTitle || '').trim();
 }
 
 function buildCacheKey(source: ExternalTrackCandidate): string {
   const artistKey = normalizeArtistKey(source.artist || '');
   const titleKey = cleanTitleForComparison(source.title || '', false) || normalizeText(source.title || '');
-  return `${artistKey}::${titleKey}`;
+  const modsKey = Array.from(detectVersionModifiers(source.title || '')).sort().join(',');
+  return `${artistKey}::${titleKey}::${modsKey}`;
 }
 
 function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
@@ -600,7 +806,8 @@ export async function matchExternalTracks(
   const resolveSingle = async (
     source: ExternalTrackCandidate
   ): Promise<Omit<TrackMatchResult, 'source'>> => {
-    const primaryQuery = `${source.artist || ''} ${source.title || ''}`.trim();
+    const primaryTitle = stripEditionDecorators(source.title || '');
+    const primaryQuery = `${source.artist || ''} ${primaryTitle}`.trim();
     if (!primaryQuery) {
       return { status: 'not_found', bestMatch: null, score: 0, alternatives: [] };
     }
@@ -657,6 +864,7 @@ export async function matchExternalTracks(
       if (index >= total) return;
 
       const source = candidates[index];
+      options.onTrackStarted?.(index, source);
       const cacheKey = buildCacheKey(source);
       const preCached = sharedCache?.get(cacheKey);
       let outcome: Omit<TrackMatchResult, 'source'>;

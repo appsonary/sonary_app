@@ -130,7 +130,6 @@ function buildVmSandboxBridge(manifest, bundleCode) {
     AbortController,
     setTimeout,
     clearTimeout,
-    Promise,
     JSON,
     Object,
     Array,
@@ -591,6 +590,243 @@ test('trackMatcher.matchExternalTracks: classifies matched/low_confidence/not_fo
     cancelBatch.results.length < slowTracks.length,
     `Cancelamento deve interromper antes de processar todas as faixas (${cancelBatch.results.length}/${slowTracks.length})`
   );
+});
+
+test('trackMatcher: strips hyphen edition decorators in primary/fallback queries, prevents Live/Ao Vivo false positives, and calibrates missing/near duration cleanly', async () => {
+  // 1. Falso positivo crítico: músicas diferentes do mesmo artista compartilhando "Ao Vivo" / "Live" / "Remix"
+  const evidenciasSource = {
+    title: 'Evidências - Ao Vivo',
+    artist: 'Chitãozinho & Xororó',
+    durationSec: 279,
+  };
+  const wrongLiveCandidate = makeTrack({
+    id: 'wrong_live_1',
+    title: 'Como Nossos Pais (Ao Vivo)',
+    artist: 'Chitãozinho & Xororó',
+    duration: 277,
+  });
+  const rightLiveCandidate = makeTrack({
+    id: 'right_live_1',
+    title: 'Evidências (Ao Vivo)',
+    artist: 'Chitãozinho & Xororó',
+    duration: 277,
+  });
+  const wrongLiveScore = scoreTrackCandidate(evidenciasSource, wrongLiveCandidate);
+  const rightLiveScore = scoreTrackCandidate(evidenciasSource, rightLiveCandidate);
+  assert.ok(
+    wrongLiveScore < 40,
+    `Músicas diferentes que só compartilham "Ao Vivo" nunca podem dar match ou low_confidence (score=${wrongLiveScore})`
+  );
+  assert.ok(
+    rightLiveScore >= 90,
+    `A música correta "Evidências (Ao Vivo)" deve continuar com score alto (score=${rightLiveScore})`
+  );
+
+  const wrongRemixScore = scoreTrackCandidate(
+    { title: 'Midnight Sky - Club Remix', artist: 'Aurora Pulse', durationSec: 210 },
+    makeTrack({ id: 'wrong_rmx', title: 'Solar Wind (Club Remix)', artist: 'Aurora Pulse', duration: 210 })
+  );
+  assert.ok(
+    wrongRemixScore < 40,
+    `Músicas diferentes compartilhando "Club Remix" nunca podem dar match (score=${wrongRemixScore})`
+  );
+
+  // 2. Faixa válida SEM durationSec ganha margem segura (> 65), sem abrir brecha para covers/remixes inesperados
+  const noDurationSource = { title: 'Neon Horizon', artist: 'Solar Echo' };
+  const exactNoDurScore = scoreTrackCandidate(
+    noDurationSource,
+    makeTrack({ id: 'nd_exact', title: 'Neon Horizon', artist: 'Solar Echo', duration: 210 })
+  );
+  const coverNoDurScore = scoreTrackCandidate(
+    noDurationSource,
+    makeTrack({ id: 'nd_cover', title: 'Neon Horizon (Piano Cover)', artist: 'Solar Echo', duration: 210 })
+  );
+  assert.ok(exactNoDurScore > 65, `Match exato sem durationSec deve ter margem acima de 65 (score=${exactNoDurScore})`);
+  assert.ok(coverNoDurScore < 40, `Cover inesperado sem durationSec deve continuar rejeitado (score=${coverNoDurScore})`);
+
+  // 3. Pequena variação de duração (12–15s) em título+artista exatos dá matched na 1ª busca; >25s continua rejeitado
+  const slightDeltaSource = { title: 'Neon Horizon', artist: 'Solar Echo', durationSec: 210 };
+  const slightDeltaScore = scoreTrackCandidate(
+    slightDeltaSource,
+    makeTrack({ id: 'sd_14', title: 'Neon Horizon', artist: 'Solar Echo', duration: 224 })
+  );
+  const hugeDeltaScore = scoreTrackCandidate(
+    slightDeltaSource,
+    makeTrack({ id: 'sd_35', title: 'Neon Horizon', artist: 'Solar Echo', duration: 245 })
+  );
+  assert.ok(slightDeltaScore >= 65, `Variação de 14s em título+artista exatos deve dar matched (score=${slightDeltaScore})`);
+  assert.ok(hugeDeltaScore < 40, `Variação de 35s deve continuar rejeitada (score=${hugeDeltaScore})`);
+
+  // 4. Sufixos de hífen (Remastered 2021, 2009 Remaster, Radio Edit, Single Version, Deluxe Edition, Bonus Track, feat.)
+  //    limpam a primaryQuery, preservam títulos compostos legítimos e mantêm Ao Vivo com fallback limpo
+  const calledQueries = [];
+  const batch = await matchExternalTracks(
+    [
+      { title: 'Smells Like Teen Spirit - Remastered 2021', artist: 'Nirvana', durationSec: 301 },
+      { title: 'Come As You Are - 2009 Remaster', artist: 'Nirvana', durationSec: 219 },
+      { title: 'Blinding Lights - Radio Edit', artist: 'The Weeknd', durationSec: 200 },
+      { title: 'Billie Jean - Single Version', artist: 'Michael Jackson', durationSec: 294 },
+      { title: 'Midnight Sky - Deluxe Edition', artist: 'Aurora Pulse', durationSec: 210 },
+      { title: 'Starlight - Bonus Track', artist: 'Aurora Pulse', durationSec: 205 },
+      { title: 'Echoes - feat. Luna', artist: 'Aurora Pulse', durationSec: 215 },
+      { title: 'Breathe - In the Air', artist: 'Pink Floyd', durationSec: 169 },
+      { title: 'Evidências - Ao Vivo', artist: 'Chitãozinho & Xororó', durationSec: 279 },
+      { title: 'Neon Horizon', artist: 'Solar Echo', durationSec: 210 },
+    ],
+    {
+      concurrency: 1,
+      requestDelayMs: 0,
+      retryBackoffMs: 0,
+      searchTracks: async (q) => {
+        calledQueries.push(q);
+        if (q === 'Nirvana Smells Like Teen Spirit') {
+          return [makeTrack({ id: 'n_slts', title: 'Smells Like Teen Spirit', artist: 'Nirvana', duration: 301 })];
+        }
+        if (q === 'Nirvana Come As You Are') {
+          return [makeTrack({ id: 'n_caya', title: 'Come As You Are', artist: 'Nirvana', duration: 219 })];
+        }
+        if (q === 'The Weeknd Blinding Lights') {
+          return [makeTrack({ id: 'tw_bl', title: 'Blinding Lights', artist: 'The Weeknd', duration: 200 })];
+        }
+        if (q === 'Michael Jackson Billie Jean') {
+          return [makeTrack({ id: 'mj_bj', title: 'Billie Jean', artist: 'Michael Jackson', duration: 294 })];
+        }
+        if (q === 'Aurora Pulse Midnight Sky') {
+          return [makeTrack({ id: 'ap_ms', title: 'Midnight Sky', artist: 'Aurora Pulse', duration: 210 })];
+        }
+        if (q === 'Aurora Pulse Starlight') {
+          return [makeTrack({ id: 'ap_sl', title: 'Starlight', artist: 'Aurora Pulse', duration: 205 })];
+        }
+        if (q === 'Aurora Pulse Echoes') {
+          return [makeTrack({ id: 'ap_ec', title: 'Echoes', artist: 'Aurora Pulse', duration: 215 })];
+        }
+        if (q === 'Pink Floyd Breathe - In the Air') {
+          return [makeTrack({ id: 'pf_ba', title: 'Breathe - In the Air', artist: 'Pink Floyd', duration: 169 })];
+        }
+        if (q === 'Chitãozinho & Xororó Evidências - Ao Vivo') {
+          // Simula 1ª busca retornando apenas música errada (Ao Vivo) -> não pode dar falso positivo!
+          return [wrongLiveCandidate];
+        }
+        if (q === 'Chitãozinho & Xororó Evidências') {
+          // 2ª busca com título base limpo retorna a faixa certa (Ao Vivo)
+          return [rightLiveCandidate];
+        }
+        if (q === 'Solar Echo Neon Horizon') {
+          // Variação de 14s -> deve fechar na 1ª busca sem 2ª busca
+          return [makeTrack({ id: 'se_nh', title: 'Neon Horizon', artist: 'Solar Echo', duration: 224 })];
+        }
+        return [];
+      },
+    }
+  );
+
+  assert.strictEqual(batch.matched.length, 10, `Todas as 10 faixas devem dar matched (matched=${batch.matched.length})`);
+  assert.ok(calledQueries.includes('Nirvana Smells Like Teen Spirit'));
+  assert.strictEqual(
+    calledQueries.some((q) => /Remastered 2021|2009 Remaster|Radio Edit|Single Version|Deluxe Edition|Bonus Track|feat\. Luna/i.test(q)),
+    false,
+    'Decoradores de edição após hífen não devem poluir a query de busca'
+  );
+  assert.ok(
+    calledQueries.includes('Pink Floyd Breathe - In the Air'),
+    'Título composto legítimo não pode ser cortado no hífen'
+  );
+  assert.ok(
+    calledQueries.includes('Chitãozinho & Xororó Evidências - Ao Vivo') &&
+      calledQueries.includes('Chitãozinho & Xororó Evidências'),
+    'Deve preservar Ao Vivo na 1ª busca e cair para título base limpo na 2ª busca'
+  );
+  const evidenciasMatch = batch.results.find((r) => r.source.title === 'Evidências - Ao Vivo');
+  assert.strictEqual(evidenciasMatch.bestMatch.id, 'right_live_1');
+  assert.strictEqual(
+    calledQueries.filter((q) => q === 'Solar Echo Neon Horizon').length,
+    1,
+    'Variação pequena de 14s em match exato não deve disparar 2ª busca'
+  );
+});
+
+test('trackMatcher: substring sem duração, hífens internos/ano em sufixos e "Live"/"Cover" como parte do nome', async () => {
+  const score = (sourceTitle, candidateTitle, durationSec) =>
+    scoreTrackCandidate(
+      { title: sourceTitle, artist: 'Aurora Pulse', durationSec },
+      makeTrack({ id: 'cand', title: candidateTitle, artist: 'Aurora Pulse', duration: 210 })
+    );
+  const searchedFor = async (title) => {
+    const queries = [];
+    await matchExternalTracks([{ title, artist: 'Aurora Pulse', durationSec: 210 }], {
+      requestDelayMs: 0,
+      retryBackoffMs: 0,
+      searchTracks: async (q) => {
+        queries.push(q);
+        return [];
+      },
+    });
+    return queries;
+  };
+
+  // 1. Título contido em outro, sem duração, é só sugestão
+  for (const [source, candidate] of [
+    ['Amor', 'Meu Amor'],
+    ['Fire', 'On Fire'],
+    ['Amor (Ao Vivo)', 'Meu Amor (Ao Vivo)'],
+    ['Fire - Remix', 'On Fire (Remix)'],
+  ]) {
+    const value = score(source, candidate);
+    assert.ok(value >= 40 && value < 65, `"${source}" x "${candidate}" (score=${value})`);
+  }
+  assert.ok(score('Amor', 'Amor') >= 65, 'título exato sem duração continua matched');
+  assert.ok(score('Amor (Ao Vivo)', 'Amor - Ao Vivo') >= 65, 'mesma versão com título exato continua matched');
+  const { results } = await matchExternalTracks([{ title: 'Amor', artist: 'Aurora Pulse' }], {
+    requestDelayMs: 0,
+    retryBackoffMs: 0,
+    searchTracks: async () => [
+      makeTrack({ id: 'meu_amor', title: 'Meu Amor', artist: 'Aurora Pulse', duration: 210 }),
+    ],
+  });
+  assert.strictEqual(results[0].status, 'low_confidence');
+
+  // 2. Sufixos com hífen interno e par ano/remaster saem inteiros, sem hífen pendurado
+  for (const title of ['Song - feat. Jay-Z', 'Song - 2011 - Remaster', 'Song - Remastered - 2011']) {
+    assert.deepStrictEqual(await searchedFor(title), ['Aurora Pulse Song'], title);
+    assert.ok(score(title, 'Song', 210) >= 90, title);
+  }
+  assert.deepStrictEqual(await searchedFor('Song - Lo-Fi Remix'), [
+    'Aurora Pulse Song - Lo-Fi Remix',
+    'Aurora Pulse Song',
+  ]);
+  assert.deepStrictEqual(await searchedFor('Song - (feat. Ne-Yo)'), [
+    'Aurora Pulse Song - (feat. Ne-Yo)',
+    'Aurora Pulse Song',
+  ]);
+  assert.deepStrictEqual(
+    await searchedFor('Song - 2011'),
+    ['Aurora Pulse Song - 2011'],
+    'ano sem remaster faz parte do título'
+  );
+
+  // 3. "Live"/"Cover" soltos no fim são nome da música, não versão
+  for (const [source, candidate] of [['We Live', 'We (Live)'], ['Under Cover', 'Under (Cover)']]) {
+    const value = score(source, candidate, 210);
+    assert.ok(value < 65, `"${source}" x "${candidate}" (score=${value})`);
+    assert.ok(score(source, source, 210) >= 90, `"${source}" exato`);
+  }
+  assert.ok(score('Song Ao Vivo', 'Song (Ao Vivo)', 210) >= 90, 'expressão inequívoca é versão');
+
+  // 4. Versão pedida explicitamente e não confirmada pelo candidato é só sugestão
+  for (const source of ['Song - Live', 'Song (Ao Vivo)', 'Song - Acoustic', 'Song (Remix)', '(Live) Song']) {
+    for (const durationSec of [210, 216]) {
+      const value = score(source, 'Song', durationSec);
+      assert.ok(value >= 40 && value < 65, `"${source}" x "Song" (score=${value})`);
+    }
+  }
+  assert.ok(score('Song - Live', 'Song (Live)', 210) >= 90);
+  assert.ok(score('Song - Live', 'Song Live', 210) >= 90, 'mesma duração confirma "Live" solto');
+  assert.ok(score('We (Live)', 'We Live', 216) < 65, 'sem duração próxima, "We Live" pode ser outra música');
+  const liveAlbumScore = scoreTrackCandidate(
+    { title: 'Song - Ao Vivo', artist: 'Aurora Pulse', durationSec: 210 },
+    makeTrack({ id: 'alb', title: 'Song', artist: 'Aurora Pulse', album: 'Aurora Pulse Ao Vivo', duration: 210 })
+  );
+  assert.ok(liveAlbumScore >= 65, `álbum ao vivo confirma a versão (score=${liveAlbumScore})`);
 });
 
 test('MediaProviderExtensionModal displays importAuthHosts in install review and installed details', async () => {

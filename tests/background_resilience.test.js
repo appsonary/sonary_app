@@ -448,7 +448,6 @@ test('Frente 2b: timers setTimeout/clearTimeout dentro do bundle.js da sandbox d
         throw new Error('setTimeout > 0ms não deve usar timer nativo do Chromium/VM');
       },
       clearTimeout: () => {},
-      Promise,
       JSON,
       Object,
       Array,
@@ -596,7 +595,6 @@ test('Auditoria #4: setTimeout(fn, 0) e setTimeout(fn) no bundle da sandbox dele
       clearTimeout: () => {
         throw new Error('clearTimeout não pode usar o clearTimeout nativo do Chromium/VM');
       },
-      Promise,
       JSON,
       Object,
       Array,

@@ -265,7 +265,6 @@ test('E2E Sandbox VM: extension bundle.js boots inside CSP HTML and handles RPC 
     AbortController,
     setTimeout,
     clearTimeout,
-    Promise,
     JSON,
     Object,
     Array,

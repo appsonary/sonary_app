@@ -7,6 +7,7 @@ const React = require('react');
 const renderer = require('react-test-renderer');
 const { AppState, NativeEventEmitter, NativeModules } = require('react-native');
 const { initDatabase, getAppSetting, getPlaylists, getPlaylistById } = require('../services/database');
+const SQLite = require('expo-sqlite');
 const database = require('../services/database');
 const {
   EXTERNAL_IMPORT_JOB_KEY,
@@ -1461,4 +1462,359 @@ test('Auditoria #5: queda de !isProviderReady() com isOffline=false grava pauseR
   } finally {
     if (prevProvider) registerMediaProvider(prevProvider);
   }
+});
+
+test('Fase 2: currentTrackTitle atualiza ao iniciar cada busca e batch SQLite preserva faixas em cancelamento/checkpoint intermediário', async () => {
+  let releaseTrack2;
+  let track2Started;
+  const track2StartedPromise = new Promise((r) => {
+    track2Started = r;
+  });
+  let releaseTrack4;
+  let track4Started;
+  const track4StartedPromise = new Promise((r) => {
+    track4Started = r;
+  });
+
+  const searchTracks = async (query) => {
+    if (query.includes('Faixa 1')) return [makeTrack('bt_1', 'Faixa 1')];
+    if (query.includes('Faixa 2')) {
+      track2Started();
+      await new Promise((r) => {
+        releaseTrack2 = r;
+      });
+      return [makeTrack('bt_2', 'Faixa 2')];
+    }
+    if (query.includes('Faixa 3')) return [makeTrack('bt_3', 'Faixa 3')];
+    if (query.includes('Faixa 4')) {
+      track4Started();
+      await new Promise((r) => {
+        releaseTrack4 = r;
+      });
+      return [makeTrack('bt_4', 'Faixa 4')];
+    }
+    return [];
+  };
+
+  try {
+    const job = await startJob(tracksOf('Faixa 1', 'Faixa 2', 'Faixa 3', 'Faixa 4'), {
+      searchTracks,
+      name: 'Playlist Batch Responsive',
+      retryPolicyOverride: { maxSearchAttempts: 2, outageErrorThreshold: 10 },
+    });
+
+    // Enquanto Faixa 2 ainda está sendo buscada, currentTrackTitle já deve mostrar "Faixa 2" (não congelado na "Faixa 1")
+    await track2StartedPromise;
+    assert.strictEqual(
+      getExternalImportJobSnapshot()?.currentTrackTitle,
+      'Faixa 2',
+      'currentTrackTitle deve refletir a faixa em busca no momento'
+    );
+
+    // Libera Faixa 2 e Faixa 3 -> checkpoint automático (3 faixas) faz flush em lote no SQLite antes da Faixa 4
+    releaseTrack2();
+    await track4StartedPromise;
+    assert.strictEqual(getExternalImportJobSnapshot()?.currentTrackTitle, 'Faixa 4');
+
+    const persistedCp = JSON.parse(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY));
+    assert.deepStrictEqual(persistedCp.playlists[0].resolvedIndices, [0, 1, 2]);
+    assert.deepStrictEqual(
+      await playlistTrackIds('Playlist Batch Responsive'),
+      ['bt_1', 'bt_2', 'bt_3'],
+      'Faixas 1..3 devem estar gravadas no SQLite junto ao checkpoint automático'
+    );
+
+    // Cancelar durante Faixa 4 preserva as 3 faixas já concluídas
+    await cancelExternalImportJob();
+    const cancelled = await job.completion;
+    assert.strictEqual(cancelled.status, 'cancelled');
+    assert.strictEqual(cancelled.tracksImported, 3);
+    assert.deepStrictEqual(await playlistTrackIds('Playlist Batch Responsive'), ['bt_1', 'bt_2', 'bt_3']);
+  } finally {
+    releaseTrack2?.();
+    releaseTrack4?.();
+  }
+});
+
+test('checkpoint nunca marca como resolvida uma faixa que ainda não está em playlist_tracks (queda logo após o checkpoint)', async () => {
+  const db = SQLite.dbInstance;
+  const originalRunAsync = db.runAsync;
+  const name = 'Playlist Checkpoint';
+  const titles = ['Faixa 0', 'Faixa 1', 'Faixa 2', 'Faixa 3', 'Faixa 4', 'Faixa 5'];
+  const violations = [];
+  let writingTrack2;
+  const track2Writing = new Promise((r) => {
+    writingTrack2 = r;
+  });
+  let crashed = false;
+  let resolvedDuringWrite = false;
+  let onCheckpoint;
+  const checkpointWritten = new Promise((r) => {
+    onCheckpoint = r;
+  });
+  let releaseOldRun;
+  const oldRunGate = new Promise((r) => {
+    releaseOldRun = r;
+  });
+
+  db.runAsync = async function (sql, params = []) {
+    if (/INTO playlist_tracks/.test(sql) && params[1] === 'ck_2' && !crashed) {
+      // Escrita lenta do lote do checkpoint: o outro worker resolve a Faixa 3 neste intervalo
+      writingTrack2();
+      await waitUntil(() => {
+        const snap = getExternalImportJobSnapshot();
+        return snap?.playlists[0].resolvedIndices.includes(3);
+      });
+      resolvedDuringWrite = true;
+    }
+    const result = await originalRunAsync.call(this, sql, params);
+    if (params[0] === EXTERNAL_IMPORT_JOB_KEY && params[1]) {
+      const pl = JSON.parse(params[1]).playlists[0];
+      const saved = new Set(db.playlistTracks.map((t) => t.trackId));
+      for (const idx of pl.resolvedIndices) {
+        if (!saved.has(`ck_${idx}`)) violations.push(idx);
+      }
+      if (pl.resolvedIndices.length >= 3) onCheckpoint();
+    }
+    return result;
+  };
+
+  const searchTracks = async (query) => {
+    const idx = Number(query.match(/Faixa (\d)/)[1]);
+    if (idx === 3 && !crashed) await track2Writing;
+    if (idx > 3 && !crashed) await oldRunGate;
+    return [makeTrack(`ck_${idx}`, `Faixa ${idx}`)];
+  };
+  const hooks = {
+    isOffline: false,
+    hasMediaProvider: true,
+    matchOptionsOverride: { ...FAST_MATCH, concurrency: 2, searchTracks },
+    retryPolicyOverride: NO_WAIT_POLICY,
+  };
+
+  try {
+    await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [{ externalId: 'pl_ck', name, likedSongsMode: 'favorites', tracks: tracksOf(...titles) }],
+      },
+      hooks
+    );
+    await checkpointWritten;
+    assert.strictEqual(resolvedDuringWrite, true, 'o cenário precisa resolver uma faixa durante a escrita');
+
+    // Queda do processo: só o SQLite sobrevive
+    crashed = true;
+    resetExternalImportMemoryOnlyForTests();
+    releaseOldRun();
+
+    await hydrateExternalImportJob(hooks);
+    const done = await waitForExternalImportJobIdle();
+    assert.strictEqual(done.status, 'completed');
+    assert.deepStrictEqual(violations, []);
+    assert.strictEqual(done.tracksImported, titles.length);
+    assert.deepStrictEqual(
+      (await playlistTrackIds(name)).sort(),
+      titles.map((_, idx) => `ck_${idx}`)
+    );
+  } finally {
+    db.runAsync = originalRunAsync;
+    releaseOldRun();
+  }
+});
+
+test('falha ao gravar no SQLite: passageira não perde faixa; permanente termina em revisão, sem job "running" zumbi', async () => {
+  const db = SQLite.dbInstance;
+  const originalRunAsync = db.runAsync;
+  let failuresLeft = 3;
+  db.runAsync = async function (sql, params = []) {
+    if (/INTO playlist_tracks/.test(sql)) {
+      if (params[1] === 'id_Ruim') throw new Error('constraint failed');
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error('database is locked');
+      }
+    }
+    return originalRunAsync.call(this, sql, params);
+  };
+  try {
+    const job = await startJob(tracksOf('Um', 'Dois', 'Ruim', 'Quatro'), {
+      searchTracks: makeSearch(() => false).search,
+      name: 'Playlist Falha DB',
+      retryPolicyOverride: { maxSearchAttempts: 4 },
+    });
+    const done = await job.completion;
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.tracksImported, 3);
+    assert.strictEqual(done.playlists[0].matchedCount, 3);
+    assert.strictEqual(done.playlistsImported, 1);
+    assert.deepStrictEqual(done.notFoundItems.map((i) => i.source.title), ['Ruim']);
+    assert.deepStrictEqual((await playlistTrackIds('Playlist Falha DB')).sort(), [
+      'id_Dois',
+      'id_Quatro',
+      'id_Um',
+    ]);
+  } finally {
+    db.runAsync = originalRunAsync;
+  }
+});
+
+test('database: transações simultâneas são serializadas na conexão única e a fila avança após erro', async () => {
+  const db = SQLite.dbInstance;
+  const originalTx = db.withTransactionAsync;
+  let active = false;
+  let transactions = 0;
+  let failNext = false;
+  db.withTransactionAsync = async function (task) {
+    if (active) throw new Error('cannot start a transaction within a transaction');
+    active = true;
+    transactions += 1;
+    try {
+      await new Promise((r) => setTimeout(r, 5));
+      if (failNext) {
+        failNext = false;
+        throw new Error('disk full');
+      }
+      await originalTx.call(this, task);
+    } finally {
+      active = false;
+    }
+  };
+  const localRow = {
+    id: 'local_tx',
+    mediaStoreId: '1',
+    contentUri: 'content://media/external/audio/media/1',
+    fileName: 'a.mp3',
+    folderName: 'Download',
+    relativePath: 'Download',
+    fileSize: 500,
+    dateModified: 1,
+    title: 'Local',
+    artist: 'Banda',
+    duration: 100,
+    scannedAt: 1,
+  };
+  try {
+    const pl = await database.createPlaylist('Playlist Tx');
+    failNext = true;
+    const failing = assert.rejects(
+      () => database.addTracksToPlaylistBatch(pl.id, [makeTrack('tx_fail', 'Falha')]),
+      /disk full/
+    );
+    const [, , localTracks] = await Promise.all([
+      failing,
+      database.addTracksToPlaylistBatch(pl.id, [makeTrack('tx_1', 'Um'), makeTrack('tx_2', 'Dois')]),
+      database.syncLocalDeviceTracks([localRow]),
+      database.addTracksToPlaylistBatch(pl.id, [makeTrack('tx_3', 'Três')]),
+      database.reorderPlaylistTracks(pl.id, ['tx_2', 'tx_1']),
+      database.createPlaylistWithTracks({ name: 'Outra Tx', tracks: [] }),
+      database.upsertPersistedDownloadQueueBatch([
+        { trackId: 'dl_1', title: 'A', artist: 'B', duration: 1, thumbnailUrl: '', status: 'pending' },
+      ]),
+    ]);
+    assert.strictEqual(transactions, 7);
+    assert.deepStrictEqual(localTracks.map((t) => t.id), ['local_tx']);
+    assert.deepStrictEqual((await playlistTrackIds('Playlist Tx')).sort(), ['tx_1', 'tx_2', 'tx_3']);
+  } finally {
+    db.withTransactionAsync = originalTx;
+  }
+});
+
+test('queda entre criar a playlist e o 1º checkpoint de faixas: a retomada reusa a mesma playlist', async () => {
+  const db = SQLite.dbInstance;
+  const name = 'Playlist Sem Duplicata';
+  let crashed = false;
+  let releaseOldRun;
+  const oldRunGate = new Promise((r) => {
+    releaseOldRun = r;
+  });
+  const hooks = {
+    isOffline: false,
+    hasMediaProvider: true,
+    matchOptionsOverride: {
+      ...FAST_MATCH,
+      searchTracks: async (query) => {
+        const idx = Number(query.match(/Faixa (\d)/)[1]);
+        if (idx > 0 && !crashed) await oldRunGate;
+        return [makeTrack(`nd_${idx}`, `Faixa ${idx}`)];
+      },
+    },
+    retryPolicyOverride: NO_WAIT_POLICY,
+  };
+  try {
+    await startExternalImportJob(
+      {
+        sourceId: 'example-music',
+        sourceName: 'Example Music',
+        playlists: [
+          { externalId: 'pl_nd', name, likedSongsMode: 'favorites', tracks: tracksOf('Faixa 0', 'Faixa 1', 'Faixa 2') },
+        ],
+      },
+      hooks
+    );
+    await waitUntil(() => db.playlistTracks.some((t) => t.trackId === 'nd_0'));
+    const persisted = JSON.parse(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY));
+    assert.deepStrictEqual(persisted.playlists[0].resolvedIndices, [], 'a queda precisa ser antes do checkpoint');
+
+    crashed = true;
+    resetExternalImportMemoryOnlyForTests();
+    releaseOldRun();
+    await hydrateExternalImportJob(hooks);
+    const done = await waitForExternalImportJobIdle();
+
+    assert.strictEqual(done.status, 'completed');
+    assert.strictEqual(done.playlistsImported, 1);
+    assert.strictEqual((await getPlaylists()).filter((p) => p.name === name).length, 1);
+    assert.deepStrictEqual((await playlistTrackIds(name)).sort(), ['nd_0', 'nd_1', 'nd_2']);
+  } finally {
+    releaseOldRun();
+  }
+});
+
+test('pausa offline ainda encerrando: cancelar vence a pausa e a volta da rede retoma o job', async () => {
+  const startPausing = async (name) => {
+    let searching;
+    const started = new Promise((r) => {
+      searching = r;
+    });
+    let calls = 0;
+    const job = await startJob(tracksOf('Um', 'Dois'), {
+      name,
+      searchTracks: async (query) => {
+        calls += 1;
+        // A 1ª busca só termina pelo abort da pausa
+        if (calls === 1) {
+          searching();
+          await new Promise(() => {});
+        }
+        const title = query.replace(/^Banda\s+/, '');
+        return [makeTrack(`id_${title}`, title)];
+      },
+    });
+    await started;
+    await hydrateExternalImportJob({ isOffline: true });
+    assert.strictEqual(getExternalImportJobSnapshot().status, 'paused_offline');
+    return job;
+  };
+
+  const cancelledJob = await startPausing('Pausa Cancelada');
+  await cancelExternalImportJob();
+  await cancelledJob.completion;
+  await waitForExternalImportJobIdle();
+  assert.strictEqual(getExternalImportJobSnapshot().status, 'cancelled');
+  assert.strictEqual(JSON.parse(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY)).status, 'cancelled');
+
+  const resumedJob = await startPausing('Pausa Retomada');
+  await hydrateExternalImportJob({ isOffline: false });
+  assert.strictEqual((await resumedJob.completion).status, 'completed');
+  assert.strictEqual((await waitForExternalImportJobIdle()).tracksImported, 2);
+
+  // Rede volta e cai de novo antes do fim: continua pausado, sem laço de retomadas
+  const flappingJob = await startPausing('Pausa Oscilante');
+  await hydrateExternalImportJob({ isOffline: false });
+  await hydrateExternalImportJob({ isOffline: true });
+  assert.strictEqual((await flappingJob.completion).status, 'paused_offline');
+  await cancelExternalImportJob();
+  assert.strictEqual(getExternalImportJobSnapshot().status, 'cancelled');
 });

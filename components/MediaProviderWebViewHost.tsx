@@ -92,10 +92,17 @@ interface PendingRpc {
   args: unknown[];
   sentAt: number;
   replayed: boolean;
+  hasOwnActivity: boolean;
+  lastOwnActivityAt: number;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: BackgroundTimerHandle;
   probeTimer: BackgroundTimerHandle | null;
+}
+
+interface ActiveFetchEntry {
+  controller: AbortController;
+  rpcId: string | null;
 }
 
 /**
@@ -115,6 +122,79 @@ export function buildSandboxHtml(bundleCode: string): string {
   var pendingTimers = Object.create(null);
   var timerSeq = 1000001;
   var activeProvider = null;
+  var currentRpcId = null;
+
+  // --- Contexto de RPC em cadeias assíncronas -------------------------------------------------
+  // Um "await" nativo de Promise nativa não chama Promise.prototype.then. Ele só passa por "then"
+  // quando "promise.constructor" difere da Promise intrínseca; por isso o construtor exposto é um
+  // substituto equivalente e "then" é um getter, lido de forma síncrona no próprio "await".
+  var NativePromise = Promise;
+  var nativeThen = NativePromise.prototype.then;
+  var settledPromise = NativePromise.resolve();
+  // Quantos "await" seguidos de valor comum (que não passam por "then") mantêm o contexto
+  var RPC_SCOPE_DEPTH = 8;
+
+  function scheduleRpcScopeEdge(rpcId, depth) {
+    nativeThen.call(settledPromise, function() {
+      currentRpcId = rpcId;
+      if (depth > 1) scheduleRpcScopeEdge(rpcId, depth - 1);
+    });
+  }
+
+  // A fila de microtasks é FIFO: abrir e fechar o escopo em volta de "fn" cobre exatamente as
+  // continuações que "fn" enfileira, inclusive a retomada de uma função async.
+  function runWithRpcId(rpcId, fn, thisArg, args) {
+    var prevRpcId = currentRpcId;
+    currentRpcId = rpcId;
+    scheduleRpcScopeEdge(rpcId, RPC_SCOPE_DEPTH);
+    try {
+      return fn.apply(thisArg, args);
+    } finally {
+      currentRpcId = prevRpcId;
+      scheduleRpcScopeEdge(null, RPC_SCOPE_DEPTH);
+    }
+  }
+
+  function bindToRpcId(rpcId, fn) {
+    if (typeof fn !== "function") return fn;
+    return function() {
+      return runWithRpcId(rpcId, fn, this, arguments);
+    };
+  }
+
+  function SandboxPromise(executor) {
+    if (!(this instanceof SandboxPromise)) {
+      throw new TypeError("Promise constructor cannot be invoked without 'new'");
+    }
+    return Reflect.construct(NativePromise, [executor], new.target);
+  }
+  Object.setPrototypeOf(SandboxPromise, NativePromise);
+  SandboxPromise.prototype = NativePromise.prototype;
+  Object.defineProperty(SandboxPromise, "name", { value: "Promise", configurable: true });
+  Object.defineProperty(NativePromise.prototype, "constructor", {
+    value: SandboxPromise,
+    writable: true,
+    configurable: true
+  });
+  Object.defineProperty(NativePromise.prototype, "then", {
+    configurable: true,
+    get: function() {
+      var readRpcId = currentRpcId;
+      return function then(onFulfilled, onRejected) {
+        var boundRpcId = readRpcId || currentRpcId;
+        return nativeThen.call(
+          this,
+          bindToRpcId(boundRpcId, onFulfilled),
+          bindToRpcId(boundRpcId, onRejected)
+        );
+      };
+    },
+    set: function(value) {
+      Object.defineProperty(this, "then", { value: value, writable: true, configurable: true });
+    }
+  });
+  globalThis.Promise = SandboxPromise;
+  window.Promise = SandboxPromise;
 
   function postToHost(msg) {
     if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === "function") {
@@ -128,17 +208,23 @@ export function buildSandboxHtml(bundleCode: string): string {
     if (!isFinite(ms) || ms < 0) ms = 0;
     var id = timerSeq++;
     var cb = typeof fn === "function" ? fn : function() {};
+    var boundRpcId = currentRpcId;
     pendingTimers[id] = function() {
-      cb.apply(globalThis, args);
+      runWithRpcId(boundRpcId, cb, globalThis, args);
     };
-    postToHost({ type: "timer_set", id: id, delayMs: Math.round(ms) });
+    postToHost({
+      type: "timer_set",
+      id: id,
+      rpcId: boundRpcId || undefined,
+      delayMs: Math.round(ms)
+    });
     return id;
   }
 
   function sandboxClearTimeout(id) {
     if (id != null && Object.prototype.hasOwnProperty.call(pendingTimers, id)) {
       delete pendingTimers[id];
-      postToHost({ type: "timer_clear", id: id });
+      postToHost({ type: "timer_clear", id: id, rpcId: currentRpcId || undefined });
     }
   }
 
@@ -169,6 +255,7 @@ export function buildSandboxHtml(bundleCode: string): string {
   }
 
   function sandboxFetch(url, init) {
+    var boundRpcId = currentRpcId;
     return new Promise(function(resolve, reject) {
       var id = "f_" + (fetchSeq++);
       var reqHeaders = {};
@@ -194,7 +281,7 @@ export function buildSandboxHtml(bundleCode: string): string {
 
       var onAbort = function() {
         delete pendingFetches[id];
-        postToHost({ type: "http_fetch_abort", id: id });
+        postToHost({ type: "http_fetch_abort", id: id, rpcId: boundRpcId || undefined });
         var abortErr = new Error("Aborted");
         abortErr.name = "AbortError";
         reject(abortErr);
@@ -204,7 +291,7 @@ export function buildSandboxHtml(bundleCode: string): string {
       }
 
       pendingFetches[id] = {
-        resolve: function(payload) {
+        resolve: bindToRpcId(boundRpcId, function(payload) {
           if (signal && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", onAbort);
           }
@@ -224,20 +311,21 @@ export function buildSandboxHtml(bundleCode: string): string {
               }
             }
           });
-        },
-        reject: function(errPayload) {
+        }),
+        reject: bindToRpcId(boundRpcId, function(errPayload) {
           if (signal && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", onAbort);
           }
           var err = new Error(String((errPayload && errPayload.message) || "Network request failed"));
           if (errPayload && errPayload.name) err.name = String(errPayload.name);
           reject(err);
-        }
+        })
       };
 
       postToHost({
         type: "http_fetch",
         id: id,
+        rpcId: boundRpcId || undefined,
         url: String(url),
         init: {
           method: (init && init.method) ? String(init.method) : "GET",
@@ -307,7 +395,7 @@ export function buildSandboxHtml(bundleCode: string): string {
       }
       Promise.resolve()
         .then(function() {
-          return activeProvider[method].apply(activeProvider, args);
+          return runWithRpcId(reqId, activeProvider[method], activeProvider, args);
         })
         .then(function(result) {
           postToHost({ type: "rpc_result", id: reqId, result: result === undefined ? null : result });
@@ -421,9 +509,27 @@ export function createWebViewProviderBridge(options: {
   let consecutiveSilentTimeouts = 0;
   let silentProbeInFlight = false;
   const pendingRpcs = new Map<string, PendingRpc>();
+  // Só timeouts: um RPC concluído ainda pode ter trabalho legítimo em segundo plano na extensão
+  const expiredRpcIds = new Set<string>();
   const pendingPings = new Map<string, { resolve: (ok: boolean) => void; timer: BackgroundTimerHandle }>();
-  const activeFetchControllers = new Map<string, AbortController>();
+  const activeFetchControllers = new Map<string, ActiveFetchEntry>();
   const activeSandboxTimers = new Map<number, BackgroundTimerHandle>();
+
+  const hasActiveFetchForRpc = (rpcId: string): boolean => {
+    for (const fetchEntry of activeFetchControllers.values()) {
+      if (fetchEntry.rpcId === rpcId) return true;
+    }
+    return false;
+  };
+
+  const abortFetchesForRpc = (rpcId: string): void => {
+    for (const [fetchId, fetchEntry] of Array.from(activeFetchControllers.entries())) {
+      if (fetchEntry.rpcId === rpcId) {
+        activeFetchControllers.delete(fetchId);
+        fetchEntry.controller.abort();
+      }
+    }
+  };
   const queuedBeforeReady: Array<{
     method: string;
     args: unknown[];
@@ -469,6 +575,8 @@ export function createWebViewProviderBridge(options: {
             args,
             sentAt,
             replayed,
+            hasOwnActivity: false,
+            lastOwnActivityAt: 0,
             resolve: (val) => resolve(val as T),
             reject,
             timer: null as unknown as BackgroundTimerHandle,
@@ -478,12 +586,13 @@ export function createWebViewProviderBridge(options: {
           const onTimeoutTick = () => {
             if (!pendingRpcs.has(id)) return;
             const now = Date.now();
-            // Se a sandbox segue ativa (fetch em voo ou atividade recente), estende até o teto sem duplicar requisições
+            // Estende até o teto somente quando ESTE RPC tem fetch/atividade própria (evita contaminação entre workers)
+            const hasOwnRecentActivity =
+              entry.lastOwnActivityAt > lastCheckAt &&
+              now - entry.lastOwnActivityAt < timeoutMs / 2;
             const isActivelyWorking =
               now < hardDeadline &&
-              (activeFetchControllers.size > 0 ||
-                (lastSandboxActivityAt > lastCheckAt &&
-                  now - lastSandboxActivityAt < timeoutMs / 2));
+              (hasActiveFetchForRpc(id) || hasOwnRecentActivity);
             if (isActivelyWorking) {
               lastCheckAt = now;
               const nextDelay = Math.max(1, Math.min(timeoutMs, hardDeadline - now));
@@ -492,6 +601,8 @@ export function createWebViewProviderBridge(options: {
             }
 
             pendingRpcs.delete(id);
+            expiredRpcIds.add(id);
+            abortFetchesForRpc(id);
             if (entry.probeTimer) {
               cancelBackgroundTimer(entry.probeTimer);
               entry.probeTimer = null;
@@ -607,6 +718,13 @@ export function createWebViewProviderBridge(options: {
 
     lastSandboxActivityAt = Date.now();
     consecutiveSilentTimeouts = 0;
+    const originRpcId = typeof msg.rpcId === 'string' ? msg.rpcId : null;
+    const originRpc = originRpcId ? pendingRpcs.get(originRpcId) : undefined;
+    if (originRpc) {
+      // Timers e fetches só contam como atividade do RPC que os criou
+      originRpc.hasOwnActivity = true;
+      originRpc.lastOwnActivityAt = lastSandboxActivityAt;
+    }
 
     if (msg.type === 'pong' && typeof msg.id === 'string') {
       const pending = pendingPings.get(msg.id);
@@ -704,30 +822,60 @@ export function createWebViewProviderBridge(options: {
     }
 
     if (msg.type === 'http_fetch_abort' && typeof msg.id === 'string') {
-      const ctrl = activeFetchControllers.get(msg.id);
-      if (ctrl) {
+      const fetchEntry = activeFetchControllers.get(msg.id);
+      if (fetchEntry) {
         activeFetchControllers.delete(msg.id);
-        ctrl.abort();
+        fetchEntry.controller.abort();
       }
       return;
     }
 
     if (msg.type === 'http_fetch' && typeof msg.id === 'string' && typeof msg.url === 'string') {
       const reqId = msg.id;
+      if (originRpcId && expiredRpcIds.has(originRpcId)) {
+        // Cascata de fallback de um RPC que o host já descartou: encerra sem tocar na rede
+        sendToSandbox({
+          type: 'http_fetch_error',
+          id: reqId,
+          error: { name: 'AbortError', message: 'RPC aborted' },
+        });
+        return;
+      }
       const reqUrl = msg.url;
       const reqInit = (msg.init || {}) as ExtensionFetchInit;
+      const ownerRpcId = originRpc ? originRpcId : null;
       const fetchController = new AbortController();
-      activeFetchControllers.set(reqId, fetchController);
+      const fetchEntry: ActiveFetchEntry = {
+        controller: fetchController,
+        rpcId: ownerRpcId,
+      };
+      activeFetchControllers.set(reqId, fetchEntry);
       void executeExtensionFetch(reqUrl, reqInit, undefined, manifest.allowedHosts, fetchController.signal)
         .then((payload) => {
           if (!disposed) {
-            lastSandboxActivityAt = Date.now();
+            const doneAt = Date.now();
+            lastSandboxActivityAt = doneAt;
+            if (ownerRpcId) {
+              const ownerPending = pendingRpcs.get(ownerRpcId);
+              if (ownerPending) {
+                ownerPending.lastOwnActivityAt = doneAt;
+              }
+            }
             sendToSandbox({ type: 'http_fetch_result', id: reqId, payload });
           }
         })
         .catch((err: unknown) => {
           if (!disposed) {
-            lastSandboxActivityAt = Date.now();
+            if (!fetchController.signal.aborted) {
+              const doneAt = Date.now();
+              lastSandboxActivityAt = doneAt;
+              if (ownerRpcId) {
+                const ownerPending = pendingRpcs.get(ownerRpcId);
+                if (ownerPending) {
+                  ownerPending.lastOwnActivityAt = doneAt;
+                }
+              }
+            }
             sendToSandbox({
               type: 'http_fetch_error',
               id: reqId,
@@ -739,7 +887,7 @@ export function createWebViewProviderBridge(options: {
           }
         })
         .finally(() => {
-          if (activeFetchControllers.get(reqId) === fetchController) {
+          if (activeFetchControllers.get(reqId) === fetchEntry) {
             activeFetchControllers.delete(reqId);
           }
         });
@@ -767,7 +915,7 @@ export function createWebViewProviderBridge(options: {
       }
       // Replay único somente quando a sandbox congelou antes de enviar qualquer mensagem/fetch (zero duplicação HTTP)
       const forwarded =
-        lastSandboxActivityAt < pending.sentAt && !pending.replayed
+        !pending.hasOwnActivity && lastSandboxActivityAt < pending.sentAt && !pending.replayed
           ? onCallWhileDisposed?.(pending.method, pending.args, { replayed: true })
           : null;
       if (forwarded) {
@@ -782,8 +930,8 @@ export function createWebViewProviderBridge(options: {
       pending.resolve(false);
     }
     pendingPings.clear();
-    for (const [, ctrl] of activeFetchControllers) {
-      ctrl.abort();
+    for (const [, fetchEntry] of activeFetchControllers) {
+      fetchEntry.controller.abort();
     }
     activeFetchControllers.clear();
     for (const [, handle] of activeSandboxTimers) {

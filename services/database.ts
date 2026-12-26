@@ -153,6 +153,8 @@ const MAX_PLAYLIST_DETAIL_CACHE = 20;
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<void> | null = null;
 let cacheEpoch = 0;
+/** Fim da última transação enfileirada (nunca rejeita). */
+let transactionChain: Promise<void> = Promise.resolve();
 let lastMockGeneration: number | undefined = undefined;
 
 let playlistsCache: PlaylistSummary[] | null = null;
@@ -203,6 +205,7 @@ function syncMockGeneration(): void {
   if (typeof gen === 'number') {
     if (lastMockGeneration !== undefined && gen !== lastMockGeneration) {
       invalidateDatabaseCaches();
+      transactionChain = Promise.resolve();
     }
     lastMockGeneration = gen;
   }
@@ -254,6 +257,38 @@ async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
   }
   syncMockGeneration();
   return dbInstance;
+}
+
+/**
+ * Executa `task` em transação, uma por vez. O `withTransactionAsync` do expo-sqlite emite
+ * BEGIN/COMMIT direto na conexão única, então duas transações simultâneas falhariam com
+ * "cannot start a transaction within a transaction". Não é reentrante: `task` não pode chamar
+ * outra função que também use este helper.
+ */
+function runSerializedTransaction<T>(
+  db: SQLite.SQLiteDatabase,
+  task: () => Promise<T>
+): Promise<T> {
+  const execute = async (): Promise<T> => {
+    const dbWithTx = db as unknown as {
+      withTransactionAsync?: (fn: () => Promise<void>) => Promise<void>;
+    };
+    if (typeof dbWithTx.withTransactionAsync !== 'function') {
+      return task();
+    }
+    let result!: T;
+    await dbWithTx.withTransactionAsync(async () => {
+      result = await task();
+    });
+    return result;
+  };
+  const run = transactionChain.then(execute);
+  // A fila avança mesmo quando a transação falha; o erro vai só para quem a pediu
+  transactionChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
 }
 
 const DB_SCHEMA_VERSION = 1;
@@ -678,14 +713,7 @@ export async function createPlaylistWithTracks(
     }
   };
 
-  const dbWithTx = db as SQLite.SQLiteDatabase & {
-    withTransactionAsync?: (task: () => Promise<void>) => Promise<void>;
-  };
-  if (typeof dbWithTx.withTransactionAsync === 'function') {
-    await dbWithTx.withTransactionAsync(runCreate);
-  } else {
-    await runCreate();
-  }
+  await runSerializedTransaction(db, runCreate);
 
   invalidatePlaylistCaches(id);
 
@@ -1121,6 +1149,63 @@ export async function addTrackToPlaylist(
 }
 
 /**
+ * Adiciona múltiplas faixas a uma playlist dentro de uma única transação SQLite.
+ * Preserva a posição original de faixas já existentes e invalida o cache uma única vez.
+ */
+export async function addTracksToPlaylistBatch(
+  playlistId: string,
+  tracks: TrackInput[]
+): Promise<void> {
+  if (!tracks.length) return;
+  await initDatabase();
+  const db = await getDatabase();
+  const now = Date.now();
+
+  const runBatch = async () => {
+    const maxRow = await db.getFirstAsync<{ nextPos: number }>(
+      `SELECT COALESCE(MAX(position), -1) + 1 AS nextPos 
+       FROM playlist_tracks 
+       WHERE playlistId = ?;`,
+      [playlistId]
+    );
+    let nextPosition = maxRow ? maxRow.nextPos : 0;
+
+    for (const track of tracks) {
+      const existing = await db.getFirstAsync<{ position: number }>(
+        `SELECT position FROM playlist_tracks WHERE playlistId = ? AND trackId = ?;`,
+        [playlistId, track.id]
+      );
+      const position = existing ? existing.position : nextPosition++;
+
+      await db.runAsync(
+        `INSERT OR REPLACE INTO playlist_tracks (
+          playlistId, trackId, title, artist, duration, thumbnailUrl, position, addedAt
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          playlistId,
+          track.id,
+          track.title,
+          track.artist,
+          track.duration,
+          track.thumbnailUrl,
+          position,
+          now,
+        ]
+      );
+    }
+
+    await db.runAsync(`UPDATE playlists SET updatedAt = ? WHERE id = ?;`, [
+      now,
+      playlistId,
+    ]);
+  };
+
+  await runSerializedTransaction(db, runBatch);
+
+  invalidatePlaylistCaches(playlistId);
+}
+
+/**
  * Remove uma faixa de uma playlist específica.
  */
 export async function removeTrackFromPlaylist(
@@ -1170,14 +1255,7 @@ export async function reorderPlaylistTracks(
     ]);
   };
 
-  const dbWithTx = db as SQLite.SQLiteDatabase & {
-    withTransactionAsync?: (task: () => Promise<void>) => Promise<void>;
-  };
-  if (typeof dbWithTx.withTransactionAsync === 'function') {
-    await dbWithTx.withTransactionAsync(executeReorder);
-  } else {
-    await executeReorder();
-  }
+  await runSerializedTransaction(db, executeReorder);
 
   invalidatePlaylistCaches(playlistId);
 }
@@ -1861,12 +1939,12 @@ export async function upsertPersistedDownloadQueueBatch(
   const db = await getDatabase();
   const now = Date.now();
 
-  const maxRow = await db.getFirstAsync<{ nextPos: number }>(
-    `SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM download_queue;`
-  );
-  let nextPos = maxRow ? maxRow.nextPos : 0;
-
   const writeBatch = async () => {
+    // Lido dentro da transação para que lotes enfileirados não repitam posições
+    const maxRow = await db.getFirstAsync<{ nextPos: number }>(
+      `SELECT COALESCE(MAX(position), -1) + 1 AS nextPos FROM download_queue;`
+    );
+    let nextPos = maxRow ? maxRow.nextPos : 0;
     for (const item of items) {
       await db.runAsync(
         `INSERT OR REPLACE INTO download_queue (
@@ -1892,14 +1970,7 @@ export async function upsertPersistedDownloadQueueBatch(
     }
   };
 
-  const dbWithTx = db as SQLite.SQLiteDatabase & {
-    withTransactionAsync?: (task: () => Promise<void>) => Promise<void>;
-  };
-  if (typeof dbWithTx.withTransactionAsync === 'function') {
-    await dbWithTx.withTransactionAsync(writeBatch);
-  } else {
-    await writeBatch();
-  }
+  await runSerializedTransaction(db, writeBatch);
 }
 
 export async function upsertPersistedDownloadQueueItem(
@@ -2398,14 +2469,7 @@ export async function importUserDatabaseSnapshot(
         : Math.max(0, mergedSearch.length - existingSearch.length);
   };
 
-  const dbWithTx = db as SQLite.SQLiteDatabase & {
-    withTransactionAsync?: (task: () => Promise<void>) => Promise<void>;
-  };
-  if (typeof dbWithTx.withTransactionAsync === 'function') {
-    await dbWithTx.withTransactionAsync(runImport);
-  } else {
-    await runImport();
-  }
+  await runSerializedTransaction(db, runImport);
 
   invalidateDatabaseCaches();
   return stats;
@@ -2574,14 +2638,7 @@ export async function syncLocalDeviceTracks(
     }
   };
 
-  const dbWithTx = db as SQLite.SQLiteDatabase & {
-    withTransactionAsync?: (task: () => Promise<void>) => Promise<void>;
-  };
-  if (typeof dbWithTx.withTransactionAsync === 'function') {
-    await dbWithTx.withTransactionAsync(runSync);
-  } else {
-    await runSync();
-  }
+  await runSerializedTransaction(db, runSync);
 
   invalidateDownloadedCaches();
   return getLocalDeviceTracks({ includeHidden: false, includeCorrupted: true });

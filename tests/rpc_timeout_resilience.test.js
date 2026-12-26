@@ -2,6 +2,7 @@
 // Testes de resiliência de timeout RPC da extensão, sonda de WebView congelada e proteção anti-429 na busca.
 const test = require('node:test');
 const assert = require('node:assert');
+const vm = require('vm');
 const React = require('react');
 const renderer = require('react-test-renderer');
 const { NativeEventEmitter, NativeModules } = require('react-native');
@@ -9,6 +10,7 @@ const AppModule = require('../App');
 const App = AppModule.default;
 const api = require('../services/api');
 const {
+  buildSandboxHtml,
   createWebViewProviderBridge,
   MediaProviderWebViewHost,
   RPC_ACTIVE_MAX_TIMEOUT_MS,
@@ -100,6 +102,7 @@ test('Bridge RPC estende timeout até rpcMaxTimeoutMs enquanto há fetch ativo (
     JSON.stringify({
       type: 'http_fetch',
       id: 'f_slow_1',
+      rpcId: rpcCall.id,
       url: 'https://media.example.com/search',
       init: { method: 'GET' },
     })
@@ -123,10 +126,12 @@ test('Bridge RPC estende timeout até rpcMaxTimeoutMs enquanto há fetch ativo (
 
   // 2. Fetch preso além do teto rígido (140ms) ainda estoura Timeout sem travar para sempre
   const stuckPromise = bridge.callMethod('searchTracksPage', ['stuck']);
+  const stuckCall = sent.filter((m) => m.type === 'rpc_call')[1];
   bridge.handleMessage(
     JSON.stringify({
       type: 'http_fetch',
       id: 'f_stuck_2',
+      rpcId: stuckCall.id,
       url: 'https://media.example.com/search',
       init: { method: 'GET' },
     })
@@ -395,4 +400,356 @@ test('App handleSearch: faz no máximo 1 retry em timeout transitório, bloqueia
   } finally {
     if (tree) await actAsync(async () => tree.unmount());
   }
+});
+
+test('Bridge RPC isola timeout por RPC paralelo e aborta fetches órfãos ao expirar', async () => {
+  const { manifest } = getTestExtensionFixture();
+  const fetchSignalsByUrl = new Map();
+  let releaseWorker2Fetch = null;
+
+  global.fetch = (url, init) => {
+    fetchSignalsByUrl.set(String(url), init?.signal);
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        reject(err);
+      };
+      init?.signal?.addEventListener?.('abort', onAbort, { once: true });
+      if (String(url).includes('worker2')) {
+        releaseWorker2Fetch = () => {
+          init?.signal?.removeEventListener?.('abort', onAbort);
+          resolve({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            url: String(url),
+            headers: { forEach: () => {} },
+            text: async () => '{"ok":true}',
+          });
+        };
+      }
+    });
+  };
+
+  const sent = [];
+  const { bridge } = createWebViewProviderBridge({
+    manifest,
+    sendToSandbox: (msg) => sent.push(msg),
+    rpcTimeoutMs: 45,
+    rpcMaxTimeoutMs: 180,
+  });
+  bridge.handleMessage(JSON.stringify({ type: 'ready', providerId: manifest.id }));
+
+  // 1. Worker 1 dispara r_1 (travado sem fetch próprio) enquanto Worker 2 dispara r_2 com fetch correlacionado ativo
+  const stuckRpc1 = bridge.callMethod('searchTracks', ['stuck worker 1']);
+  const activeRpc2 = bridge.callMethod('searchTracks', ['active worker 2']);
+  const rpcCalls = sent.filter((m) => m.type === 'rpc_call');
+  assert.strictEqual(rpcCalls.length, 2);
+  const [call1, call2] = rpcCalls;
+
+  bridge.handleMessage(
+    JSON.stringify({
+      type: 'http_fetch',
+      id: 'f_worker2',
+      rpcId: call2.id,
+      url: 'https://media.example.com/worker2',
+      init: { method: 'GET' },
+    })
+  );
+
+  // r_1 NÃO deve ser estendido até 180ms pelo fetch de r_2 — deve estourar no timeout base (45ms)
+  await assert.rejects(() => stuckRpc1, /Timeout \(45ms\)/);
+
+  // r_2 continua vivo além de 45ms porque o fetch correlacionado é dele, e conclui normalmente
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(fetchSignalsByUrl.get('https://media.example.com/worker2')?.aborted, false);
+  releaseWorker2Fetch();
+  await new Promise((r) => setTimeout(r, 10));
+  bridge.handleMessage(
+    JSON.stringify({
+      type: 'rpc_result',
+      id: call2.id,
+      result: [{ id: 'w2_ok', title: 'Worker 2 Track' }],
+    })
+  );
+  const res2 = await activeRpc2;
+  assert.strictEqual(res2[0].id, 'w2_ok');
+
+  // 2. Quando um RPC com fetch correlacionado atinge o teto de timeout, seu AbortController é abortado (sem fetch órfão)
+  const orphanRpc = bridge.callMethod('searchTracks', ['orphan fetch']);
+  const call3 = sent.filter((m) => m.type === 'rpc_call')[2];
+  bridge.handleMessage(
+    JSON.stringify({
+      type: 'http_fetch',
+      id: 'f_orphan',
+      rpcId: call3.id,
+      url: 'https://media.example.com/orphan',
+      init: { method: 'GET' },
+    })
+  );
+  await assert.rejects(() => orphanRpc, /Timeout \(180ms\)/);
+  assert.strictEqual(
+    fetchSignalsByUrl.get('https://media.example.com/orphan')?.aborted,
+    true,
+    'Fetch correlacionado a RPC expirado deve ser abortado no host'
+  );
+
+  bridge.dispose();
+
+  // 3. Verifica no bootstrapScript real (VM) que `sandboxFetch` propaga `rpcId` distinto sob 2 RPCs paralelos
+  const capturedHttpFetches = [];
+  const bundleCode = `
+    globalThis.__SONARY_REGISTER_PROVIDER__({
+      id: "vm-rpc-corr",
+      searchTracks: function(q) {
+        return fetch("https://media.example.com/q?s=" + encodeURIComponent(q)).then(function() { return []; });
+      }
+    });
+  `;
+  const html = buildSandboxHtml(bundleCode);
+  const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g)).map((m) => m[1]);
+  let vmWin = null;
+  const vmBridge = createWebViewProviderBridge({
+    manifest,
+    sendToSandbox: (msg) => vmWin.__SONARY_ON_HOST_MESSAGE__(msg),
+    rpcTimeoutMs: 500,
+  });
+  vmWin = {
+    ReactNativeWebView: {
+      postMessage: (raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.type === 'http_fetch') capturedHttpFetches.push(parsed);
+        vmBridge.bridge.handleMessage(String(raw));
+      },
+    },
+    addEventListener: () => {},
+  };
+  const ctx = vm.createContext({
+    window: vmWin,
+    globalThis: undefined,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Error,
+    encodeURIComponent,
+  });
+  ctx.globalThis = ctx;
+  vm.runInContext(scripts[0], ctx);
+  vm.runInContext(scripts[1], ctx);
+
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    url: String(url),
+    headers: { forEach: () => {} },
+    text: async () => '[]',
+  });
+  await Promise.all([
+    vmBridge.provider.searchTracks('first'),
+    vmBridge.provider.searchTracks('second'),
+  ]);
+  assert.strictEqual(capturedHttpFetches.length, 2);
+  assert.ok(capturedHttpFetches[0].rpcId && capturedHttpFetches[1].rpcId, 'sandboxFetch deve propagar rpcId');
+  assert.notStrictEqual(
+    capturedHttpFetches[0].rpcId,
+    capturedHttpFetches[1].rpcId,
+    'RPCs paralelos devem correlacionar seus respectivos fetches a rpcIds distintos'
+  );
+  vmBridge.bridge.dispose();
+});
+
+/** Liga o bootstrap real da sandbox (Promise e async/await próprios do VM, como na WebView) à bridge. */
+function createVmSandbox(bundleCode, bridgeOptions) {
+  const { manifest } = getTestExtensionFixture();
+  const fromSandbox = [];
+  const sentRpcIdByArg = new Map();
+  let vmWin = null;
+  const { bridge, provider } = createWebViewProviderBridge({
+    manifest,
+    ...bridgeOptions,
+    sendToSandbox: (msg) => {
+      if (msg.type === 'rpc_call') sentRpcIdByArg.set(msg.args[0], msg.id);
+      vmWin.__SONARY_ON_HOST_MESSAGE__(msg);
+    },
+  });
+  vmWin = {
+    ReactNativeWebView: {
+      postMessage: (raw) => {
+        fromSandbox.push(JSON.parse(String(raw)));
+        bridge.handleMessage(String(raw));
+      },
+    },
+    addEventListener: () => {},
+  };
+  const ctx = vm.createContext({ window: vmWin });
+  const html = buildSandboxHtml(bundleCode);
+  for (const match of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    vm.runInContext(match[1], ctx);
+  }
+  return { bridge, provider, fromSandbox, sentRpcIdByArg };
+}
+
+/** Rede falsa: responde após `delayFor(path)` ms (null = nunca) e respeita o abort. */
+function installFakeNetwork(delayFor) {
+  const requests = new Map();
+  global.fetch = (url, init) =>
+    new Promise((resolve, reject) => {
+      const path = String(url).replace('https://media.example.com/', '');
+      requests.set(path, init?.signal);
+      init?.signal?.addEventListener?.(
+        'abort',
+        () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+        { once: true }
+      );
+      const delay = delayFor(path);
+      if (delay === null) return;
+      setTimeout(
+        () =>
+          resolve({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            url: String(url),
+            headers: { forEach: () => {} },
+            text: async () => '[]',
+          }),
+        delay
+      );
+    });
+  return requests;
+}
+
+const ASYNC_BUNDLE = `
+  var base = "https://media.example.com/";
+  async function step(value) { await null; return value; }
+  __SONARY_REGISTER_PROVIDER__({
+    id: "vm-async",
+    searchTracks: async function(q) {
+      await Promise.resolve();
+      if (q === "stuck") await new Promise(function() {});
+      if (q === "zombie") {
+        await fetch(base + "zombie/1");
+        try {
+          await fetch(base + "zombie/2");
+        } catch (e) {
+          await step();
+          try {
+            await fetch(base + "zombie/3");
+          } catch (e2) {
+            await fetch(base + "zombie/4");
+          }
+        }
+        return [];
+      }
+      await fetch(base + q + "/1");
+      await step(1);
+      await 2;
+      await fetch(base + q + "/2");
+      await new Promise(function(r) { setTimeout(r, 1); });
+      await Promise.all([fetch(base + q + "/3"), step().then(function() { return fetch(base + q + "/4"); })]);
+      return [{ id: q }];
+    }
+  });
+`;
+
+test('Sandbox: 3 RPCs concorrentes com async/await nativo mantêm o rpcId em todos os fetches pós-await', async () => {
+  const requests = installFakeNetwork(() => 45);
+  const { bridge, provider, fromSandbox, sentRpcIdByArg } = createVmSandbox(ASYNC_BUNDLE, {
+    rpcTimeoutMs: 80,
+    rpcMaxTimeoutMs: 1500,
+  });
+
+  const stuck = provider.searchTracks('stuck');
+  const workerA = provider.searchTracks('a');
+  const workerB = provider.searchTracks('b');
+
+  // O travado não é estendido pelos fetches pós-await dos outros dois
+  await assert.rejects(() => stuck, /Timeout \(80ms\)/);
+  // Os ativos passam do timeout base porque os fetches pós-await são reconhecidos como deles
+  assert.deepStrictEqual(await workerA, [{ id: 'a' }]);
+  assert.deepStrictEqual(await workerB, [{ id: 'b' }]);
+
+  const fetches = fromSandbox.filter((m) => m.type === 'http_fetch');
+  assert.strictEqual(fetches.length, 8);
+  assert.strictEqual(requests.size, 8);
+  for (const msg of fetches) {
+    const owner = msg.url.replace('https://media.example.com/', '').split('/')[0];
+    assert.strictEqual(msg.rpcId, sentRpcIdByArg.get(owner), `${msg.url} atribuído ao RPC errado`);
+  }
+  bridge.dispose();
+});
+
+test('Sandbox: RPC expirado tem o fetch pós-await abortado e sua cascata não toca na rede nem contamina outro RPC', async () => {
+  const requests = installFakeNetwork((path) => (path === 'zombie/1' ? 5 : null));
+  const { bridge, provider, fromSandbox, sentRpcIdByArg } = createVmSandbox(ASYNC_BUNDLE, {
+    rpcTimeoutMs: 80,
+    rpcMaxTimeoutMs: 160,
+  });
+
+  const zombie = provider.searchTracks('zombie');
+  await new Promise((r) => setTimeout(r, 120));
+  // Único RPC restante quando o zumbi expira: não pode herdar os fetches dele
+  const innocent = provider.searchTracks('stuck');
+  const innocentResult = assert.rejects(() => innocent, /Timeout \(80ms\)/);
+
+  await assert.rejects(() => zombie, /Timeout \(160ms\)/);
+  assert.strictEqual(requests.get('zombie/2')?.aborted, true);
+  await innocentResult;
+
+  const zombieId = sentRpcIdByArg.get('zombie');
+  const cascade = fromSandbox.filter((m) => m.type === 'http_fetch' && /zombie\/[34]$/.test(m.url));
+  assert.strictEqual(cascade.length, 2, 'o catch da extensão tentou os dois fallbacks');
+  assert.ok(cascade.every((m) => m.rpcId === zombieId));
+  assert.deepStrictEqual(Array.from(requests.keys()), ['zombie/1', 'zombie/2']);
+  bridge.dispose();
+});
+
+test('Bridge: último RPC travado não herda a atividade dos que acabaram de responder; timer próprio conta', async () => {
+  installFakeNetwork(() => 35);
+  const { bridge, provider } = createVmSandbox(
+    `__SONARY_REGISTER_PROVIDER__({
+      id: "vm-last",
+      searchTracks: async function(q) {
+        if (q === "stuck") await new Promise(function() {});
+        if (q === "timers") {
+          for (var i = 0; i < 6; i++) await new Promise(function(r) { setTimeout(r, 25); });
+          return [{ id: q }];
+        }
+        await fetch("https://media.example.com/" + q + "/1");
+        await fetch("https://media.example.com/" + q + "/2");
+        return [{ id: q }];
+      }
+    });`,
+    { rpcTimeoutMs: 100, rpcMaxTimeoutMs: 1500 }
+  );
+  const stuck = assert.rejects(() => provider.searchTracks('stuck'), /Timeout \(100ms\)/);
+  await Promise.all([provider.searchTracks('a'), provider.searchTracks('b')]);
+  await stuck;
+
+  // Atividade própria sem fetch (timers) continua estendendo o prazo
+  assert.deepStrictEqual(await provider.searchTracks('timers'), [{ id: 'timers' }]);
+  bridge.dispose();
+});
+
+test('Bridge: trabalho em segundo plano de um RPC já concluído continua com acesso à rede', async () => {
+  const requests = installFakeNetwork(() => 0);
+  const { bridge, provider } = createVmSandbox(
+    `__SONARY_REGISTER_PROVIDER__({
+      id: "vm-bg",
+      searchTracks: async function() {
+        setTimeout(function() { fetch("https://media.example.com/prefetch"); }, 5);
+        return [];
+      }
+    });`,
+    { rpcTimeoutMs: 80 }
+  );
+  await provider.searchTracks('x');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(requests.has('prefetch'), true);
+  bridge.dispose();
 });

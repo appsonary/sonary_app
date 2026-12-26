@@ -38,11 +38,19 @@ const NON_MUSIC_HASHTAG_REGEX =
 const NON_MUSIC_TITLE_PHRASE_REGEX =
   /^(?:coloque nos coment[aá]rios|duvido todos comentarem|vou ficar off|pov\s*:|quando voc[eê]\s)/i;
 
+/** Decoradores puros de edição/remasterização (sem alterar a versão musical da faixa). */
+export const EDITION_DECORATOR_REGEX =
+  /^(?:(?:\d{4}\s+)?(?:(?:digital|stereo|mono)\s+)?remaster(?:ed)?(?:\s+(?:\d{4}|version|edition|mix|audio)){0,2}|(?:radio|single|album|original|studio|explicit|clean|censored|uncensored|mono|stereo)\s+(?:edit|version|mix|edition|master|release)|(?:deluxe|standard|expanded|special|collector'?s|anniversary|\d+(?:st|nd|rd|th)\s+anniversary|super\s+deluxe|reissue)\s+(?:edition|version|deluxe|remaster(?:ed)?)(?:\s+\d{4})?|deluxe(?:\s+\d{4})?|bonus\s+track(?:\s+version)?|explicit|clean|mono|stereo)$/i;
+
 const VERSION_SUFFIX_ONLY_REGEX =
   /^(?:original mix|radio edit|extended mix|club mix|remix|ao vivo|live(?:\s+.*)?|acoustic|ac[uú]stico|instrumental|remaster(?:ed)?(?:\s+.*)?|version|demo|bonus track|(?:parts?|pts?\.?)\s+[ivxlcdm\d]+(?:\s*[-–—]\s*[ivxlcdm\d]+)?|intro|outro|interlude|reprise|prelude|epilogue|skit)$/i;
 
-function isVersionSuffixOnly(value: string): boolean {
-  return VERSION_SUFFIX_ONLY_REGEX.test(value) || isProviderVersionSuffix(value);
+export function isVersionSuffixOnly(value: string): boolean {
+  return (
+    VERSION_SUFFIX_ONLY_REGEX.test(value) ||
+    EDITION_DECORATOR_REGEX.test(value) ||
+    isProviderVersionSuffix(value)
+  );
 }
 
 const ARTIST_COLLAB_SPLIT_REGEX =

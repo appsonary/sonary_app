@@ -17,11 +17,13 @@ import {
 } from './api';
 import {
   addTrackToPlaylist,
+  addTracksToPlaylistBatch,
   createPlaylist,
   deleteAppSetting,
   FAVORITES_PLAYLIST_ID,
   getAppSetting,
   setAppSetting,
+  TrackInput,
 } from './database';
 import { isCurrentlyOffline, subscribeNetworkStatus } from './networkStatus';
 import { isMediaProviderBooting, subscribeMediaProviderState } from './mediaProvider';
@@ -38,6 +40,7 @@ export const PLAYLIST_IMPORT_EVENT_NAME = 'SonaryPlaylistImportEvent';
 const CHECKPOINT_EVERY_N_TRACKS = 3;
 const CHECKPOINT_MAX_INTERVAL_MS = 1500;
 const NOTIFICATION_THROTTLE_MS = 400;
+const SNAPSHOT_THROTTLE_MS = 180;
 
 export type ExternalImportJobStatus =
   | 'idle'
@@ -183,9 +186,13 @@ let activeAbortController: AbortController | null = null;
 let cancelRequested = false;
 let taskRemovedRequested = false;
 let pauseForOfflineRequested = false;
+/** A rede voltou enquanto o loop ainda encerrava a pausa: retoma uma vez assim que ele terminar. */
+let resumeAfterRunRequested = false;
 let isImportModalVisible = false;
 let lastNotificationSentAt = 0;
 let lastNotifiedPlaylistIdx = -1;
+let lastSnapshotEmittedAt = 0;
+let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 let persistChain: Promise<void> = Promise.resolve();
 let activeHooks: ExternalImportJobHooks = {};
 let attachedNativeModule: NativePlaylistImportServiceSpec | null = null;
@@ -412,7 +419,7 @@ function sanitizeTrackSummary(raw: TrackSummary): TrackSummary {
   };
 }
 
-function cloneReviewItem(item: ReviewTrackItem): ReviewTrackItem {
+function sanitizeReviewItem(item: ReviewTrackItem): ReviewTrackItem {
   return {
     key: item.key,
     ...(item.playlistExternalId ? { playlistExternalId: item.playlistExternalId } : {}),
@@ -420,12 +427,17 @@ function cloneReviewItem(item: ReviewTrackItem): ReviewTrackItem {
     targetPlaylistName: item.targetPlaylistName,
     source: sanitizeCandidate(item.source),
     status: item.status,
-    alternatives: Array.isArray(item.alternatives)
-      ? item.alternatives.map(sanitizeTrackSummary)
-      : [],
+    alternatives: Object.freeze(
+      Array.isArray(item.alternatives) ? item.alternatives.map(sanitizeTrackSummary) : []
+    ) as TrackSummary[],
     ...(item.resolvedTrackId ? { resolvedTrackId: item.resolvedTrackId } : {}),
     ...(item.searchFailed ? { searchFailed: true } : {}),
   };
+}
+
+function cloneReviewItem(item: ReviewTrackItem): ReviewTrackItem {
+  // `source` e `alternatives` já são sanitizados e congelados na criação/hidratação
+  return { ...item };
 }
 
 function sanitizeRetryAttempts(
@@ -444,8 +456,10 @@ function sanitizeRetryAttempts(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function clonePlaylistJob(pl: PersistedImportPlaylistJob): PersistedImportPlaylistJob {
-  const tracks = Array.isArray(pl.tracks) ? pl.tracks : [];
+function sanitizePlaylistJob(pl: PersistedImportPlaylistJob): PersistedImportPlaylistJob {
+  const tracks = Object.freeze(
+    (Array.isArray(pl.tracks) ? pl.tracks : []).map(sanitizeCandidate)
+  ) as ExternalTrackCandidate[];
   const retryAttempts = sanitizeRetryAttempts(pl.retryAttempts, tracks.length);
   return {
     ...(retryAttempts ? { retryAttempts } : {}),
@@ -457,11 +471,31 @@ function clonePlaylistJob(pl: PersistedImportPlaylistJob): PersistedImportPlayli
     likedSongsMode: pl.likedSongsMode === 'new_playlist' ? 'new_playlist' : 'favorites',
     targetPlaylistId: pl.targetPlaylistId ?? null,
     targetPlaylistName: pl.targetPlaylistName,
-    tracks: Array.isArray(pl.tracks) ? pl.tracks.map(sanitizeCandidate) : [],
+    tracks,
     resolvedIndices: Array.isArray(pl.resolvedIndices) ? [...pl.resolvedIndices] : [],
     matchedTrackIds: Array.isArray(pl.matchedTrackIds) ? [...pl.matchedTrackIds] : [],
     matchedCount: Math.max(0, Math.floor(Number(pl.matchedCount) || 0)),
     status: pl.status === 'matching' || pl.status === 'done' ? pl.status : 'pending',
+  };
+}
+
+function clonePlaylistJob(pl: PersistedImportPlaylistJob): PersistedImportPlaylistJob {
+  // `tracks` e `coverUrl` são sanitizados e congelados na criação/hidratação -> O(1) por snapshot
+  return {
+    ...(pl.retryAttempts ? { retryAttempts: { ...pl.retryAttempts } } : {}),
+    externalId: pl.externalId,
+    name: pl.name,
+    description: pl.description ?? null,
+    coverUrl: pl.coverUrl,
+    isLikedSongs: pl.isLikedSongs,
+    likedSongsMode: pl.likedSongsMode,
+    targetPlaylistId: pl.targetPlaylistId,
+    targetPlaylistName: pl.targetPlaylistName,
+    tracks: pl.tracks,
+    resolvedIndices: [...pl.resolvedIndices],
+    matchedTrackIds: pl.matchedTrackIds ? [...pl.matchedTrackIds] : [],
+    matchedCount: pl.matchedCount,
+    status: pl.status,
   };
 }
 
@@ -487,13 +521,48 @@ function cloneJobState(job: ExternalImportJobState | null): ExternalImportJobSta
   };
 }
 
-/** Grava o job sem o estado de espera (só faz sentido no processo atual). */
+/**
+ * Faixas já resolvidas em memória cuja gravação em `playlist_tracks` ainda não foi confirmada
+ * (índice em `tracks` -> ID da faixa), por playlist do job.
+ */
+const uncommittedTracks = new WeakMap<PersistedImportPlaylistJob, Map<number, string>>();
+
+/**
+ * Grava o job sem o estado de espera (só faz sentido no processo atual) e sem as faixas ainda não
+ * confirmadas em `playlist_tracks`: se o processo morrer, elas continuam pendentes e são refeitas.
+ */
 function serializeJobForPersistence(job: ExternalImportJobState): string {
   const { retryState: _retryState, ...persistable } = job;
-  return JSON.stringify(persistable);
+  let uncommittedTotal = 0;
+  const playlists = job.playlists.map((pl) => {
+    const uncommitted = uncommittedTracks.get(pl);
+    if (!uncommitted || uncommitted.size === 0) return pl;
+    uncommittedTotal += uncommitted.size;
+    const uncommittedIds = new Set(uncommitted.values());
+    return {
+      ...pl,
+      resolvedIndices: pl.resolvedIndices.filter((idx) => !uncommitted.has(idx)),
+      matchedTrackIds: (pl.matchedTrackIds || []).filter((id) => !uncommittedIds.has(id)),
+      matchedCount: Math.max(0, pl.matchedCount - uncommitted.size),
+    };
+  });
+  return JSON.stringify({
+    ...persistable,
+    playlists,
+    tracksImported: Math.max(0, job.tracksImported - uncommittedTotal),
+  });
+}
+
+function cancelPendingSnapshotTimer(): void {
+  if (pendingSnapshotTimer !== null) {
+    clearTimeout(pendingSnapshotTimer);
+    pendingSnapshotTimer = null;
+  }
 }
 
 function emitSnapshot(): void {
+  cancelPendingSnapshotTimer();
+  lastSnapshotEmittedAt = Date.now();
   const snap = cloneJobState(currentJob);
   for (const listener of Array.from(listeners)) {
     try {
@@ -504,8 +573,25 @@ function emitSnapshot(): void {
   }
 }
 
+/** Agrupa emissões intermediárias por faixa para evitar rajadas na JS thread durante lotes grandes. */
+function scheduleThrottledSnapshot(): void {
+  if (listeners.size === 0) return;
+  const elapsed = Date.now() - lastSnapshotEmittedAt;
+  if (elapsed >= SNAPSHOT_THROTTLE_MS) {
+    emitSnapshot();
+    return;
+  }
+  if (pendingSnapshotTimer !== null) return;
+  pendingSnapshotTimer = setTimeout(() => {
+    pendingSnapshotTimer = null;
+    emitSnapshot();
+  }, Math.max(1, SNAPSHOT_THROTTLE_MS - elapsed));
+  (pendingSnapshotTimer as { unref?: () => void }).unref?.();
+}
+
 function enqueuePersistJob(job: ExternalImportJobState | null): Promise<void> {
-  const payload = job ? serializeJobForPersistence(cloneJobState(job)!) : null;
+  // JSON.stringify captura o estado de forma síncrona sem precisar clonar todas as listas antes
+  const payload = job ? serializeJobForPersistence(job) : null;
   // Sem job, apaga a linha em vez de deixar um valor vazio para trás
   const write = () =>
     payload === null
@@ -545,7 +631,7 @@ function parsePersistedJob(raw: string | null): ExternalImportJobState | null {
 
     const playlists = parsed.playlists
       .filter((p): p is PersistedImportPlaylistJob => Boolean(p && typeof p === 'object' && p.externalId))
-      .map(clonePlaylistJob);
+      .map(sanitizePlaylistJob);
 
     return {
       jobId: parsed.jobId.trim(),
@@ -567,10 +653,10 @@ function parsePersistedJob(raw: string | null): ExternalImportJobState | null {
       playlistsImported: Math.max(0, Math.floor(Number(parsed.playlistsImported) || 0)),
       tracksImported: Math.max(0, Math.floor(Number(parsed.tracksImported) || 0)),
       lowConfidenceItems: Array.isArray(parsed.lowConfidenceItems)
-        ? parsed.lowConfidenceItems.map(cloneReviewItem)
+        ? parsed.lowConfidenceItems.map(sanitizeReviewItem)
         : [],
       notFoundItems: Array.isArray(parsed.notFoundItems)
-        ? parsed.notFoundItems.map(cloneReviewItem)
+        ? parsed.notFoundItems.map(sanitizeReviewItem)
         : [],
       warnings: Array.isArray(parsed.warnings)
         ? parsed.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
@@ -712,7 +798,10 @@ function pauseActiveRunForOffline(): void {
   currentJob.retryState = null;
   currentJob.updatedAt = Date.now();
   emitSnapshot();
-  void enqueuePersistJob(currentJob);
+  // Quando o loop ativo está rodando, ele faz flush das faixas pendentes antes de persistir o checkpoint
+  if (!activeRunPromise) {
+    void enqueuePersistJob(currentJob);
+  }
   void notifyNativeStop();
 }
 
@@ -729,6 +818,22 @@ async function handleNativeTaskRemoved(): Promise<void> {
   }
   await persistChain;
   await notifyNativeStop();
+}
+
+interface PendingDbTrack {
+  originalIdx: number;
+  /** Tentativas já gastas antes de resolver, restauradas se a gravação falhar */
+  previousAttempts: number;
+  track: TrackInput;
+}
+
+/** Falha de um assinante da UI não pode interromper a importação. */
+function notifyPlaylistsUpdated(): void {
+  try {
+    activeHooks.onPlaylistsUpdated?.();
+  } catch {
+    // ignore
+  }
 }
 
 async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState> {
@@ -791,7 +896,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
     lastCheckpointAt = Date.now();
     await enqueuePersistJob(job);
     if (pl.matchedCount > 0) {
-      activeHooks.onPlaylistsUpdated?.();
+      notifyPlaylistsUpdated();
     }
     emitSnapshot();
   };
@@ -812,12 +917,6 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       }
 
       const pl = job.playlists[nextIdx];
-      job.activePlaylistIndex = nextIdx;
-      pl.status = 'matching';
-      job.updatedAt = Date.now();
-      emitSnapshot();
-      notifyNativeProgress(job, true);
-
       const resolvedSet = new Set<number>(pl.resolvedIndices);
       const pendingOriginalIndices: number[] = [];
       const pendingTracks: ExternalTrackCandidate[] = [];
@@ -837,6 +936,13 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         continue;
       }
 
+      job.activePlaylistIndex = nextIdx;
+      pl.status = 'matching';
+      job.currentTrackTitle = pendingTracks[0]?.title || '';
+      job.updatedAt = Date.now();
+      emitSnapshot();
+      notifyNativeProgress(job, true);
+
       // Fonte recarregando a sandbox: as buscas falhariam na hora; espera o novo registro
       if (isMediaProviderBooting()) {
         if (!(await waitForProviderOutage(pendingTracks.length, providerReadyEpoch))) break;
@@ -846,6 +952,10 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       const matchedIdSet = new Set<string>(pl.matchedTrackIds || []);
       let playlistCreateLock: Promise<string> | null = null;
       let playlistNotifiedFirstSave = pl.matchedCount > 0;
+      const pendingDbTracks: PendingDbTrack[] = [];
+      const uncommitted = new Map<number, string>();
+      uncommittedTracks.set(pl, uncommitted);
+      let dbFlushChain: Promise<void> = Promise.resolve();
 
       const ensureTargetPlaylistId = async (): Promise<string> => {
         if (pl.targetPlaylistId) return pl.targetPlaylistId;
@@ -860,6 +970,8 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
               const created = await createPlaylist(pl.name, pl.description || undefined);
               pl.targetPlaylistId = created.id;
               pl.targetPlaylistName = created.name;
+              // Salva o vínculo antes da 1ª faixa: se o processo morrer aqui, a retomada reusa a playlist
+              if (!isStaleEpoch()) await enqueuePersistJob(job);
               return created.id;
             } catch (err) {
               playlistCreateLock = null;
@@ -887,6 +999,74 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         }
       };
 
+      /** Devolve à fila uma faixa que não pôde ser gravada: volta a ficar pendente na próxima rodada. */
+      const revertUnsavedTrack = (entry: PendingDbTrack) => {
+        uncommitted.delete(entry.originalIdx);
+        matchedIdSet.delete(entry.track.id);
+        resolvedSet.delete(entry.originalIdx);
+        pl.matchedTrackIds = Array.from(matchedIdSet);
+        pl.resolvedIndices = Array.from(resolvedSet).sort((a, b) => a - b);
+        pl.matchedCount = Math.max(0, pl.matchedCount - 1);
+        job.tracksImported = Math.max(0, job.tracksImported - 1);
+        if (entry.previousAttempts > 0) {
+          pl.retryAttempts = {
+            ...pl.retryAttempts,
+            [String(entry.originalIdx)]: entry.previousAttempts,
+          };
+        }
+      };
+
+      const writeDbBatch = async (entries: PendingDbTrack[]): Promise<void> => {
+        const targetId = await ensureTargetPlaylistId();
+        if (isStaleEpoch()) return;
+        await addTracksToPlaylistBatch(
+          targetId,
+          entries.map((entry) => entry.track)
+        );
+        for (const entry of entries) uncommitted.delete(entry.originalIdx);
+      };
+
+      /** Grava as faixas acumuladas. Nunca rejeita: o que não for gravado volta a ficar pendente. */
+      const flushPendingDbTracks = (): Promise<void> => {
+        const doFlush = async () => {
+          if (pendingDbTracks.length === 0 || isStaleEpoch()) return;
+          const batchToWrite = pendingDbTracks.splice(0, pendingDbTracks.length);
+          let savedAny = false;
+          try {
+            await writeDbBatch(batchToWrite);
+            savedAny = true;
+          } catch {
+            // Regrava uma a uma para que uma faixa inválida não descarte o lote inteiro
+            for (const entry of batchToWrite) {
+              if (isStaleEpoch()) return;
+              try {
+                if (batchToWrite.length === 1) throw new Error('Lote de uma faixa já falhou.');
+                await writeDbBatch([entry]);
+                savedAny = true;
+              } catch {
+                revertUnsavedTrack(entry);
+              }
+            }
+          }
+          if (isStaleEpoch() || !savedAny) return;
+          syncReviewTargets();
+          if (!playlistNotifiedFirstSave) {
+            playlistNotifiedFirstSave = true;
+            job.playlistsImported += 1;
+            notifyPlaylistsUpdated();
+          }
+        };
+        dbFlushChain = dbFlushChain.then(doFlush);
+        return dbFlushChain;
+      };
+
+      /** Espera toda faixa resolvida estar gravada, inclusive as que chegam durante a espera. */
+      const drainPendingDbTracks = async (): Promise<void> => {
+        while (uncommitted.size > 0 && !isStaleEpoch()) {
+          await flushPendingDbTracks();
+        }
+      };
+
       const pushNotFound = (originalIdx: number, source: ExternalTrackCandidate, searchFailed: boolean) => {
         const reviewKey = `${pl.externalId}:nf:${nextIdx}:${originalIdx}:${source.title}`;
         if (job.notFoundItems.some((i) => i.key === reviewKey)) return;
@@ -897,7 +1077,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
           targetPlaylistName: pl.targetPlaylistName,
           source: sanitizeCandidate(source),
           status: 'not_found',
-          alternatives: [],
+          alternatives: Object.freeze([] as TrackSummary[]) as TrackSummary[],
           ...(searchFailed ? { searchFailed: true } : {}),
         });
       };
@@ -920,6 +1100,17 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
           taskRemovedRequested ||
           pauseForOfflineRequested ||
           outageDetected,
+        onTrackStarted: (_localIdx: number, source: ExternalTrackCandidate) => {
+          if (isStaleEpoch() || cancelRequested || taskRemovedRequested || pauseForOfflineRequested) {
+            return;
+          }
+          const nextTitle = source.title || '';
+          if (nextTitle && job.currentTrackTitle !== nextTitle) {
+            job.currentTrackTitle = nextTitle;
+            job.updatedAt = Date.now();
+            scheduleThrottledSnapshot();
+          }
+        },
         onTrackResolved: async (localIdx: number, result: TrackMatchResult) => {
           if (isStaleEpoch() || cancelRequested || taskRemovedRequested || pauseForOfflineRequested) {
             return;
@@ -959,39 +1150,28 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
             return;
           }
 
+          let needsFirstSave = false;
           if (result.status === 'matched' && result.bestMatch?.id) {
             const track = result.bestMatch;
             if (!matchedIdSet.has(track.id)) {
               // Reserva síncrona antes de qualquer await para impedir duplicação sob concorrência
               matchedIdSet.add(track.id);
-              try {
-                const targetId = await ensureTargetPlaylistId();
-                if (isStaleEpoch()) {
-                  matchedIdSet.delete(track.id);
-                  return;
-                }
-                await addTrackToPlaylist(targetId, {
+              uncommitted.set(originalIdx, track.id);
+              pendingDbTracks.push({
+                originalIdx,
+                previousAttempts: pl.retryAttempts?.[String(originalIdx)] || 0,
+                track: {
                   id: track.id,
                   title: track.title,
                   artist: track.artist,
                   duration: track.duration,
                   thumbnailUrl: track.thumbnailUrl,
-                });
-                if (isStaleEpoch()) {
-                  return;
-                }
-                pl.matchedTrackIds = Array.from(matchedIdSet);
-                pl.matchedCount += 1;
-                job.tracksImported += 1;
-                if (!playlistNotifiedFirstSave) {
-                  playlistNotifiedFirstSave = true;
-                  job.playlistsImported += 1;
-                  activeHooks.onPlaylistsUpdated?.();
-                }
-              } catch (saveErr) {
-                matchedIdSet.delete(track.id);
-                throw saveErr;
-              }
+                },
+              });
+              pl.matchedTrackIds = Array.from(matchedIdSet);
+              pl.matchedCount += 1;
+              job.tracksImported += 1;
+              needsFirstSave = !playlistNotifiedFirstSave;
             }
           } else if (result.status === 'low_confidence') {
             const reviewKey = `${pl.externalId}:low:${nextIdx}:${originalIdx}:${result.source.title}`;
@@ -1003,29 +1183,36 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
                 targetPlaylistName: pl.targetPlaylistName,
                 source: sanitizeCandidate(result.source),
                 status: 'low_confidence',
-                alternatives: result.alternatives.map(sanitizeTrackSummary),
+                alternatives: Object.freeze(result.alternatives.map(sanitizeTrackSummary)) as TrackSummary[],
               });
             }
           } else {
             pushNotFound(originalIdx, result.source, false);
           }
 
-          if (isStaleEpoch()) {
-            return;
-          }
-
-          syncReviewTargets();
-
+          // Marcada antes de qualquer await: se a gravação falhar, `revertUnsavedTrack` desfaz
           resolvedSet.add(originalIdx);
           if (pl.retryAttempts) {
             delete pl.retryAttempts[String(originalIdx)];
           }
           pl.resolvedIndices = Array.from(resolvedSet).sort((a, b) => a - b);
-          job.currentTrackTitle = result.source.title || '';
+
+          if (needsFirstSave) {
+            await flushPendingDbTracks();
+            if (isStaleEpoch()) {
+              return;
+            }
+          }
+
+          syncReviewTargets();
+
+          if (!job.currentTrackTitle && result.source.title) {
+            job.currentTrackTitle = result.source.title;
+          }
           job.updatedAt = Date.now();
           tracksSinceCheckpoint += 1;
 
-          emitSnapshot();
+          scheduleThrottledSnapshot();
           notifyNativeProgress(job, false);
 
           const now = Date.now();
@@ -1035,6 +1222,10 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
           ) {
             tracksSinceCheckpoint = 0;
             lastCheckpointAt = now;
+            await drainPendingDbTracks();
+            if (isStaleEpoch()) {
+              return;
+            }
             await enqueuePersistJob(job);
           }
         },
@@ -1043,6 +1234,8 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       if (activeAbortController === controller) {
         activeAbortController = null;
       }
+
+      await drainPendingDbTracks();
 
       if (isStaleEpoch()) {
         break;
@@ -1149,7 +1342,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       await enqueuePersistJob(job);
       await notifyNativeStop();
       if (job.tracksImported > 0) {
-        activeHooks.onPlaylistsUpdated?.();
+        notifyPlaylistsUpdated();
       }
       return cloneJobState(job)!;
     }
@@ -1179,10 +1372,31 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
     job.updatedAt = Date.now();
     await enqueuePersistJob(job);
     if (job.tracksImported > 0) {
-      activeHooks.onPlaylistsUpdated?.();
+      notifyPlaylistsUpdated();
     }
     emitSnapshot();
     await notifyNativeFinish(job);
+    return cloneJobState(job)!;
+  } catch {
+    if (isStaleEpoch()) {
+      return cloneJobState(currentJob) || createIdlePlaceholder();
+    }
+    // Erro inesperado: nunca deixa o job 'running' sem um loop ativo. Fica pausado e retomável
+    // (ou cancelado, se a pessoa já tinha pedido), sem perder o que foi gravado.
+    if (job.status === 'running' || job.status === 'paused_offline') {
+      if (cancelRequested) {
+        job.status = 'cancelled';
+        delete job.pauseReason;
+      } else {
+        job.status = 'paused_offline';
+        job.pauseReason = getCurrentPauseReason();
+      }
+    }
+    job.retryState = null;
+    job.updatedAt = Date.now();
+    await enqueuePersistJob(job);
+    await notifyNativeStop();
+    emitSnapshot();
     return cloneJobState(job)!;
   } finally {
     if (startedEpoch === jobEpoch) {
@@ -1213,7 +1427,18 @@ function createIdlePlaceholder(): ExternalImportJobState {
 
 function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   if (!currentJob) return null;
-  if (activeRunPromise) return activeRunPromise;
+  if (activeRunPromise) {
+    if (
+      pauseForOfflineRequested &&
+      !cancelRequested &&
+      !taskRemovedRequested &&
+      !isOfflineNow() &&
+      isProviderReady()
+    ) {
+      resumeAfterRunRequested = true;
+    }
+    return activeRunPromise;
+  }
   if (currentJob.status !== 'running' && currentJob.status !== 'paused_offline') {
     return null;
   }
@@ -1233,6 +1458,7 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   cancelRequested = false;
   taskRemovedRequested = false;
   pauseForOfflineRequested = false;
+  resumeAfterRunRequested = false;
   currentJob.status = 'running';
   delete currentJob.pauseReason;
   currentJob.retryState = null;
@@ -1242,11 +1468,23 @@ function resumeCurrentJobIfEligible(): Promise<ExternalImportJobState> | null {
   emitSnapshot();
 
   const startedEpoch = jobEpoch;
-  const run = runJobLoop(startedEpoch).finally(() => {
-    if (activeRunPromise === run) {
-      activeRunPromise = null;
+  const runAndMaybeResume = async (): Promise<ExternalImportJobState> => {
+    let finalState: ExternalImportJobState;
+    try {
+      finalState = await runJobLoop(startedEpoch);
+    } finally {
+      if (activeRunPromise === run) {
+        activeRunPromise = null;
+      }
     }
-  });
+    if (startedEpoch !== jobEpoch || !resumeAfterRunRequested) return finalState;
+    resumeAfterRunRequested = false;
+    if (cancelRequested || taskRemovedRequested || currentJob?.status !== 'paused_offline') {
+      return finalState;
+    }
+    return resumeCurrentJobIfEligible() ?? finalState;
+  };
+  const run: Promise<ExternalImportJobState> = runAndMaybeResume();
   activeRunPromise = run;
   return run;
 }
@@ -1290,6 +1528,7 @@ export async function startExternalImportJob(
   cancelRequested = false;
   taskRemovedRequested = false;
   pauseForOfflineRequested = false;
+  resumeAfterRunRequested = false;
   activeRunPromise = null;
   lastNotificationSentAt = 0;
   lastNotifiedPlaylistIdx = -1;
@@ -1314,7 +1553,7 @@ export async function startExternalImportJob(
         likedSongsMode: pl.likedSongsMode === 'new_playlist' ? 'new_playlist' : 'favorites',
         targetPlaylistId: null,
         targetPlaylistName: isFavTarget ? 'Músicas Curtidas' : String(pl.name || 'Playlist').trim().slice(0, 120),
-        tracks: pl.tracks.map(sanitizeCandidate),
+        tracks: Object.freeze(pl.tracks.map(sanitizeCandidate)) as ExternalTrackCandidate[],
         resolvedIndices: [],
         matchedTrackIds: [],
         matchedCount: 0,
@@ -1413,7 +1652,8 @@ export async function hydrateExternalImportJob(
  * Aguarda o término do ciclo de processamento ativo (útil em testes e verificações determinísticas).
  */
 export async function waitForExternalImportJobIdle(): Promise<ExternalImportJobState | null> {
-  if (activeRunPromise) {
+  // Uma retomada pendente pode iniciar outro ciclo assim que o atual termina
+  while (activeRunPromise) {
     await activeRunPromise;
   }
   await persistChain;
@@ -1429,16 +1669,20 @@ export async function cancelExternalImportJob(): Promise<void> {
     return;
   }
 
-  if (currentJob.status === 'running') {
+  resumeAfterRunRequested = false;
+  // Em 'paused_offline' o loop ainda pode estar encerrando: sem o pedido, ele sobrescreveria 'cancelled'
+  if (currentJob.status === 'running' || currentJob.status === 'paused_offline') {
+    const job = currentJob;
     cancelRequested = true;
     activeAbortController?.abort();
     wakeRetryWait();
     if (activeRunPromise) {
       await activeRunPromise;
-      return;
+      if (currentJob !== job) return;
     }
   }
 
+  // Sem loop ativo, ou quando ele já tinha passado da checagem de cancelamento
   if (currentJob.status === 'running' || currentJob.status === 'paused_offline') {
     currentJob.status = 'cancelled';
     delete currentJob.pauseReason;
@@ -1448,7 +1692,7 @@ export async function cancelExternalImportJob(): Promise<void> {
     await enqueuePersistJob(currentJob);
     await notifyNativeStop();
     if (currentJob.tracksImported > 0) {
-      activeHooks.onPlaylistsUpdated?.();
+      notifyPlaylistsUpdated();
     }
   }
 }
@@ -1550,7 +1794,7 @@ export async function resolveExternalImportAlternative(
 
     currentJob.updatedAt = Date.now();
     await enqueuePersistJob(currentJob);
-    activeHooks.onPlaylistsUpdated?.();
+    notifyPlaylistsUpdated();
     emitSnapshot();
     return { ok: true, targetPlaylistName };
   } catch (err) {
@@ -1574,6 +1818,7 @@ export async function dismissExternalImportJob(): Promise<void> {
   cancelRequested = false;
   taskRemovedRequested = false;
   pauseForOfflineRequested = false;
+  resumeAfterRunRequested = false;
   await enqueuePersistJob(null);
   await notifyNativeStop();
   emitSnapshot();
@@ -1587,6 +1832,7 @@ export function resetExternalImportMemoryOnlyForTests(): void {
   cancelRequested = false;
   taskRemovedRequested = false;
   pauseForOfflineRequested = false;
+  resumeAfterRunRequested = false;
   activeAbortController?.abort();
   activeAbortController = null;
   activeRunPromise = null;
@@ -1594,6 +1840,8 @@ export function resetExternalImportMemoryOnlyForTests(): void {
   activeHooks = {};
   lastNotificationSentAt = 0;
   lastNotifiedPlaylistIdx = -1;
+  cancelPendingSnapshotTimer();
+  lastSnapshotEmittedAt = 0;
   isImportModalVisible = false;
   nativeEventSub?.remove?.();
   nativeEventSub = null;

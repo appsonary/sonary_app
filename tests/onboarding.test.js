@@ -30,6 +30,11 @@ const {
   prepareOnboarding,
   resolveOnboardingState,
 } = require('../services/onboarding');
+const {
+  dismissExternalImportJob,
+  resolveExternalImportAlternative,
+  startExternalImportJob,
+} = require('../services/externalImportQueue');
 const { getCachedRecommendations } = require('../services/searchDiscovery');
 const { NativeModules, PermissionsAndroid } = require('./mocks/reactNativeMock');
 const { actAsync, getAllText, resetAllMocks } = require('./helpers/testUtils');
@@ -795,5 +800,78 @@ test('App: aviso de atualização pronta espera o fim do onboarding', async () =
     await unmount(tree);
   } finally {
     delete NativeModules.SonaryAppUpdater;
+  }
+});
+
+test('App: progresso e pendências da importação chegam ao vivo ao onboarding', async () => {
+  const track = (n) => ({
+    id: `onb_${n}`,
+    title: `Faixa ${n}`,
+    artist: 'Banda',
+    duration: 200,
+    formattedDuration: '3:20',
+    thumbnailUrl: '',
+  });
+  const gates = new Map();
+  const tree = await mount(React.createElement(App));
+  try {
+    assert.ok(has(tree.root, 'onboarding-flow'));
+    const importJob = () => tree.root.findByType(OnboardingFlow).props.importJob;
+
+    let started;
+    await actAsync(async () => {
+      started = await startExternalImportJob(
+        {
+          sourceId: 'svc',
+          sourceName: 'Serviço X',
+          playlists: [
+            {
+              externalId: 'pl_onb',
+              name: 'Playlist Onboarding',
+              likedSongsMode: 'favorites',
+              tracks: [1, 2, 3].map((n) => ({ title: `Faixa ${n}`, artist: 'Banda', durationSec: 200 })),
+            },
+          ],
+        },
+        {
+          isOffline: false,
+          hasMediaProvider: true,
+          matchOptionsOverride: {
+            concurrency: 1,
+            requestDelayMs: 0,
+            retryBackoffMs: 0,
+            searchTracks: async (query) => {
+              const n = Number(query.match(/Faixa (\d)/)[1]);
+              await new Promise((r) => gates.set(n, r));
+              return n === 3 ? [] : [track(n)];
+            },
+          },
+        }
+      );
+    });
+    // Maior que o throttle de snapshots do serviço (180 ms)
+    const release = (n) =>
+      actAsync(async () => {
+        gates.get(n)();
+        await new Promise((r) => setTimeout(r, 220));
+      });
+    await release(1);
+    assert.strictEqual(importJob().playlists[0].resolvedIndices.length, 1);
+    await release(2);
+    assert.strictEqual(importJob().status, 'running');
+    assert.strictEqual(importJob().playlists[0].resolvedIndices.length, 2, 'não pode congelar durante running');
+
+    await release(3);
+    await actAsync(async () => started.completion);
+    assert.strictEqual(importJob().status, 'completed');
+    const [pending] = importJob().notFoundItems;
+    assert.ok(pending && !pending.resolvedTrackId);
+    await actAsync(async () => resolveExternalImportAlternative(pending.key, track(3)));
+    assert.strictEqual(importJob().notFoundItems[0].resolvedTrackId, 'onb_3');
+    assert.strictEqual(importJob().tracksImported, 3);
+  } finally {
+    for (const release of gates.values()) release();
+    await actAsync(async () => dismissExternalImportJob());
+    await unmount(tree);
   }
 });

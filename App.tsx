@@ -379,6 +379,7 @@ import {
 import {
   dismissExternalImportJob,
   ExternalImportJobState,
+  formatExternalImportPending,
   getExternalImportJobSnapshot,
   hydrateExternalImportJob,
   subscribeExternalImportJob,
@@ -818,6 +819,8 @@ export default function App() {
   const [playlists, setPlaylists] = useState<PlaylistSummary[]>([]);
   const [isBootHydrated, setIsBootHydrated] = useState(false);
   const [onboardingMode, setOnboardingMode] = useState<OnboardingMode | null>(null);
+  const onboardingModeRef = useRef<OnboardingMode | null>(onboardingMode);
+  onboardingModeRef.current = onboardingMode;
   const [onboardingTaste, setOnboardingTaste] = useState<OnboardingTasteProfile | null>(null);
   const [isExtensionHydrated, setIsExtensionHydrated] = useState<boolean>(
     () => getExtensionManagerSnapshot().hydrated || hasRegisteredMediaProvider()
@@ -851,6 +854,10 @@ export default function App() {
   const [externalImportJob, setExternalImportJob] = useState<ExternalImportJobState | null>(() =>
     getExternalImportJobSnapshot()
   );
+  // Ao abrir o onboarding no meio de uma importação, parte do estado atual e não do último filtrado
+  useEffect(() => {
+    if (onboardingMode !== null) setExternalImportJob(getExternalImportJobSnapshot());
+  }, [onboardingMode]);
   const refreshExternalImportPlaylistsRef = useRef<() => void>(() => {});
   const [extensionImportAuthHosts, setExtensionImportAuthHosts] = useState<string[]>(() => {
     const snap = getExtensionManagerSnapshot();
@@ -3259,9 +3266,27 @@ export default function App() {
     }, 1200);
 
     const unsubscribeExternalImport = subscribeExternalImportJob((snap) => {
-      if (isMounted) {
-        setExternalImportJob(snap);
-      }
+      if (!isMounted) return;
+      // O onboarding recebe o job por prop e mostra o progresso ao vivo; fora dele, a raiz não
+      // re-renderiza a cada faixa importada
+      setExternalImportJob((prev) => {
+        if (prev === snap) return prev;
+        if (!prev || !snap || onboardingModeRef.current !== null) return snap;
+        const isRunning = prev.status === 'running' && snap.status === 'running';
+        if (
+          prev.jobId === snap.jobId &&
+          prev.status === snap.status &&
+          prev.pauseReason === snap.pauseReason &&
+          prev.activePlaylistIndex === snap.activePlaylistIndex &&
+          prev.playlistsImported === snap.playlistsImported &&
+          (isRunning ||
+            (prev.tracksImported === snap.tracksImported &&
+              formatExternalImportPending(prev) === formatExternalImportPending(snap)))
+        ) {
+          return prev;
+        }
+        return snap;
+      });
     });
 
     const unsubscribeUpdateDownload = subscribeUpdateDownload((state) => {
@@ -6780,7 +6805,6 @@ export default function App() {
                         }}
                         isImportingPlaylist={isPickingPlaylistImport}
                         externalImportSources={externalImportSources}
-                        externalImportJob={externalImportJob}
                         onOpenExternalImportStatus={() => setIsExternalImportVisible(true)}
                         onDismissExternalImportBanner={() => void dismissExternalImportJob()}
                         onImportExternalService={handleOpenExternalImport}
@@ -7285,7 +7309,6 @@ export default function App() {
           importAuthHosts={extensionImportAuthHosts}
           hasMediaProvider={hasMediaProvider}
           isOffline={isNetworkOffline}
-          jobState={externalImportJob}
           onClose={() => setIsExternalImportVisible(false)}
           onPlaylistsUpdated={() => refreshExternalImportPlaylistsRef.current()}
           onShowToast={showToast}

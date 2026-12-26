@@ -27,7 +27,9 @@ import { ExternalImportSource } from '../services/api';
 import {
   ExternalImportJobState,
   formatExternalImportPending,
+  getExternalImportJobSnapshot,
   getExternalImportPendingCounts,
+  subscribeExternalImportJob,
 } from '../services/externalImportQueue';
 import {
   FAVORITES_PLAYLIST_ID,
@@ -59,6 +61,145 @@ export const FavoritesRubyBadge: React.FC<{
     <Heart color="#FFFFFF" fill="#FFFFFF" size={iconSize} />
   </LinearGradient>
 );
+
+const LibraryExternalImportBanner: React.FC<{
+  externalImportJob?: ExternalImportJobState | null;
+  onOpenExternalImportStatus?: () => void;
+  onDismissExternalImportBanner?: () => void;
+}> = ({
+  externalImportJob,
+  onOpenExternalImportStatus,
+  onDismissExternalImportBanner,
+}) => {
+  const [internalJob, setInternalJob] = useState<ExternalImportJobState | null>(() =>
+    externalImportJob !== undefined ? null : getExternalImportJobSnapshot()
+  );
+
+  useEffect(() => {
+    if (externalImportJob !== undefined) return;
+    setInternalJob(getExternalImportJobSnapshot());
+    return subscribeExternalImportJob(setInternalJob);
+  }, [externalImportJob !== undefined]);
+
+  const activeJob = externalImportJob !== undefined ? externalImportJob : internalJob;
+  if (!activeJob || activeJob.status === 'idle') return null;
+
+  const isRunning = activeJob.status === 'running';
+  const isPaused = activeJob.status === 'paused_offline';
+  const isCancelled = activeJob.status === 'cancelled';
+  const isFinished = activeJob.status === 'completed' || isCancelled;
+  const activePl =
+    activeJob.playlists[activeJob.activePlaylistIndex] ??
+    activeJob.playlists[0] ??
+    null;
+  const doneCount = activePl?.resolvedIndices.length ?? 0;
+  const totalCount = activePl?.tracks.length ?? 0;
+  const pct = totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0;
+  const pendingLabel = formatExternalImportPending(activeJob);
+  const hasNotFound = isFinished && getExternalImportPendingCounts(activeJob).notFound > 0;
+
+  const bannerTitle = isRunning
+    ? `Sincronizando ${activePl?.name || 'playlist'}`
+    : isPaused
+      ? 'Sincronização pausada'
+      : isCancelled
+        ? 'Importação cancelada'
+        : 'Importação concluída';
+
+  const trackCountLabel = `${doneCount} de ${totalCount} ${
+    totalCount === 1 ? 'música' : 'músicas'
+  }`;
+  const runningStatusSuffix =
+    activeJob.retryState?.kind === 'waiting_provider'
+      ? 'Aguardando fonte...'
+      : activeJob.retryState?.kind === 'retrying'
+        ? 'Tentando novamente...'
+        : 'Em segundo plano';
+
+  const bannerSubtitle = isRunning
+    ? `${trackCountLabel} • ${runningStatusSuffix}`
+    : isPaused
+      ? activeJob.pauseReason === 'provider_unresponsive'
+        ? 'Fonte sem resposta • Toque para ver'
+        : 'Retoma automaticamente ao reconectar'
+      : pendingLabel
+        ? `${pendingLabel} • Toque para ver`
+        : `${activeJob.playlistsImported} ${
+            activeJob.playlistsImported === 1
+              ? 'playlist importada'
+              : 'playlists importadas'
+          }`;
+
+  return (
+    <View style={styles.importBannerWrapper} testID="library-external-import-banner">
+      <View
+        style={[
+          styles.importBannerCard,
+          isPaused && styles.importBannerCardPaused,
+        ]}
+      >
+        <View style={styles.importBannerRow}>
+          <TouchableOpacity
+            style={styles.importBannerMainPress}
+            onPress={() => onOpenExternalImportStatus?.()}
+            activeOpacity={0.78}
+            accessibilityRole="button"
+            accessibilityLabel={`${bannerTitle}. ${bannerSubtitle}`}
+            testID="library-external-import-banner-press"
+          >
+            <View style={styles.importBannerIconWrap}>
+              {isRunning ? (
+                <ActivityIndicator size="small" color={theme.colors.brandPrimary} />
+              ) : isPaused || isCancelled || hasNotFound ? (
+                <AlertTriangle color={theme.colors.warning} size={18} />
+              ) : (
+                <CheckCircle2 color="#4ADE80" size={18} />
+              )}
+            </View>
+
+            <View style={styles.importBannerInfo}>
+              <Text style={styles.importBannerTitle} numberOfLines={1}>
+                {bannerTitle}
+              </Text>
+              <Text style={styles.importBannerSubtitle} numberOfLines={1}>
+                {bannerSubtitle}
+              </Text>
+            </View>
+
+            {!(isFinished && onDismissExternalImportBanner) && (
+              <ChevronRight color="#AAAAAA" size={18} />
+            )}
+          </TouchableOpacity>
+
+          {isFinished && onDismissExternalImportBanner && (
+            <TouchableOpacity
+              style={styles.importBannerDismissBtn}
+              onPress={() => onDismissExternalImportBanner()}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="Dispensar aviso de importação"
+              testID="library-external-import-banner-dismiss"
+            >
+              <X color="#AAAAAA" size={16} />
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {(isRunning || isPaused) && (
+          <View style={styles.importBannerProgressTrack}>
+            <View
+              style={[
+                styles.importBannerProgressFill,
+                isPaused && styles.importBannerProgressFillPaused,
+                { width: `${pct}%` },
+              ]}
+            />
+          </View>
+        )}
+      </View>
+    </View>
+  );
+};
 
 export interface LibrarySectionProps {
   playlists: PlaylistSummary[];
@@ -93,7 +234,7 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
   isImportingPlaylist = false,
   externalImportSources = [],
   onImportExternalService,
-  externalImportJob = null,
+  externalImportJob,
   onOpenExternalImportStatus,
   onDismissExternalImportBanner,
 }) => {
@@ -256,123 +397,11 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
       )}
 
       {/* Banner compacto de importação externa em segundo plano / conclusão */}
-      {externalImportJob && externalImportJob.status !== 'idle' && (() => {
-        const isRunning = externalImportJob.status === 'running';
-        const isPaused = externalImportJob.status === 'paused_offline';
-        const isCancelled = externalImportJob.status === 'cancelled';
-        const isFinished = externalImportJob.status === 'completed' || isCancelled;
-        const activePl =
-          externalImportJob.playlists[externalImportJob.activePlaylistIndex] ??
-          externalImportJob.playlists[0] ??
-          null;
-        const doneCount = activePl?.resolvedIndices.length ?? 0;
-        const totalCount = activePl?.tracks.length ?? 0;
-        const pct = totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0;
-        const pendingLabel = formatExternalImportPending(externalImportJob);
-        const hasNotFound = isFinished && getExternalImportPendingCounts(externalImportJob).notFound > 0;
-
-        const bannerTitle = isRunning
-          ? `Sincronizando ${activePl?.name || 'playlist'}`
-          : isPaused
-            ? 'Sincronização pausada'
-            : isCancelled
-              ? 'Importação cancelada'
-              : 'Importação concluída';
-
-        const trackCountLabel = `${doneCount} de ${totalCount} ${
-          totalCount === 1 ? 'música' : 'músicas'
-        }`;
-        const runningStatusSuffix =
-          externalImportJob.retryState?.kind === 'waiting_provider'
-            ? 'Aguardando fonte...'
-            : externalImportJob.retryState?.kind === 'retrying'
-              ? 'Tentando novamente...'
-              : 'Em segundo plano';
-
-        const bannerSubtitle = isRunning
-          ? `${trackCountLabel} • ${runningStatusSuffix}`
-          : isPaused
-            ? externalImportJob.pauseReason === 'provider_unresponsive'
-              ? 'Fonte sem resposta • Toque para ver'
-              : 'Retoma automaticamente ao reconectar'
-            : pendingLabel
-              ? `${pendingLabel} • Toque para ver`
-              : `${externalImportJob.playlistsImported} ${
-                  externalImportJob.playlistsImported === 1
-                    ? 'playlist importada'
-                    : 'playlists importadas'
-                }`;
-
-        return (
-          <View style={styles.importBannerWrapper} testID="library-external-import-banner">
-            <View
-              style={[
-                styles.importBannerCard,
-                isPaused && styles.importBannerCardPaused,
-              ]}
-            >
-              <View style={styles.importBannerRow}>
-                <TouchableOpacity
-                  style={styles.importBannerMainPress}
-                  onPress={() => onOpenExternalImportStatus?.()}
-                  activeOpacity={0.78}
-                  accessibilityRole="button"
-                  accessibilityLabel={`${bannerTitle}. ${bannerSubtitle}`}
-                  testID="library-external-import-banner-press"
-                >
-                  <View style={styles.importBannerIconWrap}>
-                    {isRunning ? (
-                      <ActivityIndicator size="small" color={theme.colors.brandPrimary} />
-                    ) : isPaused || isCancelled || hasNotFound ? (
-                      <AlertTriangle color={theme.colors.warning} size={18} />
-                    ) : (
-                      <CheckCircle2 color="#4ADE80" size={18} />
-                    )}
-                  </View>
-
-                  <View style={styles.importBannerInfo}>
-                    <Text style={styles.importBannerTitle} numberOfLines={1}>
-                      {bannerTitle}
-                    </Text>
-                    <Text style={styles.importBannerSubtitle} numberOfLines={1}>
-                      {bannerSubtitle}
-                    </Text>
-                  </View>
-
-                  {!(isFinished && onDismissExternalImportBanner) && (
-                    <ChevronRight color="#AAAAAA" size={18} />
-                  )}
-                </TouchableOpacity>
-
-                {isFinished && onDismissExternalImportBanner && (
-                  <TouchableOpacity
-                    style={styles.importBannerDismissBtn}
-                    onPress={() => onDismissExternalImportBanner()}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    accessibilityRole="button"
-                    accessibilityLabel="Dispensar aviso de importação"
-                    testID="library-external-import-banner-dismiss"
-                  >
-                    <X color="#AAAAAA" size={16} />
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {(isRunning || isPaused) && (
-                <View style={styles.importBannerProgressTrack}>
-                  <View
-                    style={[
-                      styles.importBannerProgressFill,
-                      isPaused && styles.importBannerProgressFillPaused,
-                      { width: `${pct}%` },
-                    ]}
-                  />
-                </View>
-              )}
-            </View>
-          </View>
-        );
-      })()}
+      <LibraryExternalImportBanner
+        externalImportJob={externalImportJob}
+        onOpenExternalImportStatus={onOpenExternalImportStatus}
+        onDismissExternalImportBanner={onDismissExternalImportBanner}
+      />
 
       {/* Barra de Pesquisa de Playlists */}
       {playlists.length > 0 && (
