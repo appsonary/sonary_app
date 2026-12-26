@@ -7,6 +7,7 @@
 import {
   ExternalTrackCandidate,
   searchTracks as defaultSearchTracks,
+  searchTracksPage,
   TrackSummary,
 } from './api';
 import { cancelBackgroundTimer, scheduleBackgroundTimer } from './backgroundTimer';
@@ -45,6 +46,11 @@ export interface TrackMatchResult {
 
 export interface MatchExternalTracksOptions {
   searchTracks?: (query: string) => Promise<TrackSummary[]>;
+  /**
+   * Busca completa (mais lenta), usada só quando a rápida não traz a faixa. Com `searchTracks`
+   * customizado e sem esta opção, a recuperação fica desligada.
+   */
+  searchTracksFull?: (query: string) => Promise<TrackSummary[]>;
   concurrency?: number;
   requestDelayMs?: number;
   retryBackoffMs?: number;
@@ -639,20 +645,32 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<Ab
   });
 }
 
+async function defaultSearchTracksFull(query: string): Promise<TrackSummary[]> {
+  return (await searchTracksPage(query)).tracks;
+}
+
+/** Desempate: a publicação do próprio artista vem antes de reenvios de terceiros com a mesma nota. */
+function isPublishedBySourceArtist(source: ExternalTrackCandidate, track: TrackSummary): boolean {
+  const publishers = [track.artist, ...(track.artists?.map((a) => a?.name) || [])];
+  return publishers.some((name) =>
+    Boolean(name && source.artist && artistCandidateMatchesTarget(name, source.artist))
+  );
+}
+
 function evaluateCandidates(
   source: ExternalTrackCandidate,
   candidatesById: Map<string, TrackSummary>,
   highThreshold: number,
   lowThreshold: number
 ): Omit<TrackMatchResult, 'source'> {
-  const scored: Array<{ track: TrackSummary; score: number }> = [];
+  const scored: Array<{ track: TrackSummary; score: number; byArtist: boolean }> = [];
   for (const track of candidatesById.values()) {
     const score = scoreTrackCandidate(source, track);
     if (score > 0) {
-      scored.push({ track, score });
+      scored.push({ track, score, byArtist: isPublishedBySourceArtist(source, track) });
     }
   }
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => b.score - a.score || Number(b.byArtist) - Number(a.byArtist));
 
   const best = scored[0] || null;
   const bestScore = best ? best.score : 0;
@@ -684,7 +702,8 @@ function evaluateCandidates(
 
 /**
  * Orquestra matching em lote com concorrência controlada, cache em memória,
- * 2ª busca limpa para baixa confiança, retry único e cancelamento cooperativo.
+ * 2ª busca limpa para baixa confiança, recuperação de faixas omitidas pela busca rápida,
+ * retry único e cancelamento cooperativo.
  */
 export async function matchExternalTracks(
   candidates: readonly ExternalTrackCandidate[],
@@ -696,6 +715,8 @@ export async function matchExternalTracks(
   }
 
   const searchFn = options.searchTracks ?? defaultSearchTracks;
+  const fullSearchFn =
+    options.searchTracksFull ?? (options.searchTracks ? undefined : defaultSearchTracksFull);
   const concurrency = Math.max(
     1,
     Math.min(5, Math.floor(options.concurrency ?? DEFAULT_MATCH_CONCURRENCY))
@@ -751,12 +772,14 @@ export async function matchExternalTracks(
     }
   };
 
-  const executeOneSearch = async (query: string): Promise<TrackSummary[]> => {
+  type SearchFn = (query: string) => Promise<TrackSummary[]>;
+
+  const executeOneSearch = async (query: string, search: SearchFn): Promise<TrackSummary[]> => {
     if (!(await acquireSlot())) {
       throw new Error('Aborted');
     }
     try {
-      const raced = await raceWithAbort(searchFn(query), options.signal);
+      const raced = await raceWithAbort(search(query), options.signal);
       if (raced.aborted) {
         throw new Error('Aborted');
       }
@@ -785,15 +808,18 @@ export async function matchExternalTracks(
     }
   };
 
-  const runSearchWithSingleRetry = async (query: string): Promise<TrackSummary[]> => {
+  const runSearchWithSingleRetry = async (
+    query: string,
+    search: SearchFn = searchFn
+  ): Promise<TrackSummary[]> => {
     try {
-      return await executeOneSearch(query);
+      return await executeOneSearch(query, search);
     } catch (firstErr) {
       if (isCancelled()) throw firstErr;
       const cooldownRemaining = Math.max(0, sharedCooldownUntil - Date.now());
       await delayMs(Math.max(retryBackoffMs, cooldownRemaining), options.signal);
       if (isCancelled()) throw firstErr;
-      return await executeOneSearch(query);
+      return await executeOneSearch(query, search);
     }
   };
 
@@ -813,15 +839,18 @@ export async function matchExternalTracks(
     }
 
     const candidatesById = new Map<string, TrackSummary>();
-    try {
-      const firstHits = await runSearchWithSingleRetry(primaryQuery);
-      for (const hit of firstHits) {
+    const searchAndEvaluate = async (query: string, search?: SearchFn) => {
+      const hits = await runSearchWithSingleRetry(query, search);
+      for (const hit of hits) {
         if (hit?.id && !candidatesById.has(hit.id)) {
           candidatesById.set(hit.id, hit);
         }
       }
+      return evaluateCandidates(source, candidatesById, highThreshold, lowThreshold);
+    };
 
-      let evaluated = evaluateCandidates(source, candidatesById, highThreshold, lowThreshold);
+    try {
+      let evaluated = await searchAndEvaluate(primaryQuery);
       if (evaluated.score < highThreshold && !isCancelled()) {
         const cleanTitle = buildFallbackCleanTitle(source.title || '');
         const fallbackQuery = `${source.artist || ''} ${cleanTitle}`.trim();
@@ -831,13 +860,23 @@ export async function matchExternalTracks(
         ) {
           await delayMs(requestDelayMs, options.signal);
           if (!isCancelled()) {
-            const secondHits = await runSearchWithSingleRetry(fallbackQuery);
-            for (const hit of secondHits) {
-              if (hit?.id && !candidatesById.has(hit.id)) {
-                candidatesById.set(hit.id, hit);
-              }
-            }
-            evaluated = evaluateCandidates(source, candidatesById, highThreshold, lowThreshold);
+            evaluated = await searchAndEvaluate(fallbackQuery);
+          }
+        }
+      }
+
+      // A busca rápida às vezes omite a gravação original: repete uma vez e, se ainda faltar, usa a completa
+      if (fullSearchFn) {
+        for (const search of [searchFn, fullSearchFn]) {
+          if (evaluated.score >= highThreshold || isCancelled()) break;
+          await delayMs(requestDelayMs, options.signal);
+          if (isCancelled()) break;
+          try {
+            evaluated = await searchAndEvaluate(primaryQuery, search);
+          } catch (err) {
+            // Sem sugestão para mostrar, a falha conta como busca não concluída e a fila tenta de novo
+            if (evaluated.status === 'not_found') throw err;
+            break;
           }
         }
       }

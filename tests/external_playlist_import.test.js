@@ -964,6 +964,10 @@ test('ExternalImportModal: trust-boundary sanitization, WebView navigation firew
       if (sourceId !== 'example-music') return null;
       return { sourceId, scriptCode: 'window.__exampleImportLoaded = true;' };
     },
+    // A importação também usa a busca completa quando a rápida não traz a faixa
+    async searchTracksPage(query) {
+      return { tracks: await this.searchTracks(query), artists: [], continuationToken: null };
+    },
     async searchTracks(query) {
       if (query.includes('Starlight Drive')) {
         return [
