@@ -91,6 +91,13 @@ import {
   markImportReadPlaylistSkipped,
   saveImportReadCheckpoint,
 } from '../services/importReadProgress';
+import {
+  ImportDiagnosticPlaylist,
+  MAX_IMPORT_DIAGNOSTIC_CHARS,
+  serializeImportDiagnostic,
+} from '../services/importDiagnostics';
+import { copyTextToClipboard } from '../services/clipboard';
+import { useDevMode } from '../services/devMode';
 import { AtmosphericGradient } from './AtmosphericGradient';
 import { ImportSourceIcon } from './ImportSourceIcon';
 import { ManualTrackSearch } from './ManualTrackSearch';
@@ -617,6 +624,11 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   const [readingTotal, setReadingTotal] = useState<number | undefined>(undefined);
 
   const [localSummary, setLocalSummary] = useState<ImportSummaryState | null>(null);
+  // Diagnóstico (Modo Desenvolvedor): lê as playlists marcadas e copia o JSON, sem importar
+  const isDevMode = useDevMode();
+  const isCopyingDiagnosticRef = useRef(false);
+  const [isCopyingDiagnostic, setIsCopyingDiagnostic] = useState(false);
+  const [diagnosticStatus, setDiagnosticStatus] = useState<string | null>(null);
   const summaryScrollRef = useRef<ScrollView>(null);
   const notFoundOffsetRef = useRef(0);
   const [addingAltKey, setAddingAltKey] = useState<string | null>(null);
@@ -863,6 +875,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     setIsFetchingPlaylists(false);
     setPlaylists([]);
     setSelectedPlaylistIds(new Set());
+    setDiagnosticStatus(null);
     setLikedSongsMode('favorites');
     setSyncPhase('reading');
     setSyncPlaylistName('');
@@ -1232,7 +1245,124 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     void requestPlaylistsFromWebView();
   };
 
+  /**
+   * Lê uma playlist para o diagnóstico, retomando da última página enquanto houver avanço.
+   * Não grava nada: `readingIndexRef` fica em -1, então os pontos de retomada não vão para o SQLite.
+   */
+  const readPlaylistForDiagnostic = async (
+    playlist: ExternalPlaylistSummary
+  ): Promise<ImportDiagnosticPlaylist & { stopAll: boolean }> => {
+    readCheckpointRef.current = createReadCheckpoint();
+    for (;;) {
+      const base: ReadCheckpoint = readCheckpointRef.current ?? createReadCheckpoint();
+      const resumeOffset = base.nextOffset;
+      try {
+        await waitForWebViewRecovery();
+        const result = await requestFromWebView<WebViewTracksResult>(
+          (requestId) => ({
+            type: 'fetch_playlist_tracks',
+            requestId,
+            playlistId: playlist.id,
+            ...(resumeOffset > 0 ? { resumeOffset, resumeLoaded: base.tracks.length } : {}),
+          }),
+          'import_tracks_result'
+        );
+        const tracks = mergeResumedTracks(
+          resumeOffset > 0 ? base : null,
+          result.tracks,
+          result.resumedFrom,
+          MAX_TRACKS_PER_IMPORT
+        );
+        if (tracks) return { playlist, tracks, stopAll: false };
+        throw new Error('A leitura retomada não continuou de onde parou.');
+      } catch (err) {
+        const staleReqId = activeReadingRequestIdRef.current;
+        if (staleReqId) {
+          sendHostMessage({ type: 'cancel_request', requestId: staleReqId });
+          activeReadingRequestIdRef.current = null;
+        }
+        const code = err instanceof ExternalImportRequestError ? err.code : undefined;
+        const stopAll =
+          cancelledRef.current ||
+          isWebViewDeadRef.current ||
+          code === 'AUTH_EXPIRED' ||
+          code === 'RATE_LIMITED';
+        const latest: ReadCheckpoint = readCheckpointRef.current ?? base;
+        if (!stopAll && latest.nextOffset > resumeOffset) {
+          await waitReadResumeDelay(readResumeDelayMs ?? READ_RESUME_DELAY_MS);
+          if (!cancelledRef.current) continue;
+        }
+        return {
+          playlist,
+          tracks: latest.tracks,
+          error: err instanceof Error ? err.message : 'erro inesperado',
+          stopAll,
+        };
+      }
+    }
+  };
+
+  const handleCopyDiagnostic = async () => {
+    if (isCopyingDiagnosticRef.current) return;
+    if (Date.now() < rateLimitedUntilRef.current) return;
+    if (isConnectionUnavailableNow() || isWebViewDeadRef.current) return;
+    const selectedList = playlists.filter((p) => selectedPlaylistIds.has(p.id));
+    if (selectedList.length === 0) return;
+
+    isCopyingDiagnosticRef.current = true;
+    cancelledRef.current = false;
+    setIsCopyingDiagnostic(true);
+    try {
+      const items: ImportDiagnosticPlaylist[] = [];
+      for (let i = 0; i < selectedList.length; i += 1) {
+        setDiagnosticStatus(`Lendo ${i + 1} de ${selectedList.length}: ${selectedList[i].name}`);
+        setReadingLoaded(0);
+        const { stopAll, ...item } = await readPlaylistForDiagnostic(selectedList[i]);
+        // Tela fechada no meio: não mexe na área de transferência
+        if (cancelledRef.current || !mountedRef.current) return;
+        items.push(item);
+        if (stopAll) break;
+      }
+
+      const trackCount = items.reduce((sum, item) => sum + item.tracks.length, 0);
+      const firstError = items.find((item) => item.error)?.error;
+      if (trackCount === 0) {
+        setDiagnosticStatus(`Nada copiado: ${firstError ?? 'nenhuma música foi lida.'}`);
+        return;
+      }
+      const json = serializeImportDiagnostic(selectedSource?.id || 'external', items);
+      if (json.length > MAX_IMPORT_DIAGNOSTIC_CHARS) {
+        setDiagnosticStatus(
+          `Nada copiado: ${trackCount} músicas não cabem na área de transferência. Marque menos playlists.`
+        );
+        return;
+      }
+      const copied = await copyTextToClipboard(json);
+      if (!mountedRef.current || cancelledRef.current) return;
+      const readFully = items.filter((item) => !item.error).length;
+      setDiagnosticStatus(
+        !copied
+          ? 'Não foi possível copiar o JSON.'
+          : readFully < selectedList.length
+            ? `JSON copiado incompleto: ${trackCount} músicas, ${readFully} de ${selectedList.length} playlists lidas até o fim.${
+                firstError ? ` ${firstError}` : ''
+              }`
+            : `JSON copiado: ${trackCount} músicas de ${items.length} ${
+                items.length === 1 ? 'playlist' : 'playlists'
+              }.`
+      );
+    } finally {
+      readCheckpointRef.current = null;
+      isCopyingDiagnosticRef.current = false;
+      if (mountedRef.current) {
+        setIsCopyingDiagnostic(false);
+      }
+    }
+  };
+
   const handleStartImport = async () => {
+    // A ponte com a página atende um pedido por vez
+    if (isCopyingDiagnosticRef.current) return;
     if (Date.now() < rateLimitedUntilRef.current) return;
     if (isConnectionUnavailableNow()) return;
     // Página morta pedindo playlists esperaria o prazo de cada uma até falhar
@@ -2353,7 +2483,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         </View>
                       </View>
                     )}
-                    {renderSavedReadNotice(true)}
+                    {!isCopyingDiagnostic && renderSavedReadNotice(true)}
 
                     {playlists.length > 0 && (
                       <View style={styles.selectToolbar}>
@@ -2560,10 +2690,53 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                     </ScrollView>
 
                     <View style={styles.footerBar}>
+                      {isDevMode && (
+                        <View style={styles.diagnosticBox}>
+                          <TouchableOpacity
+                            style={[
+                              styles.secondaryBtn,
+                              (selectedPlaylistIds.size === 0 ||
+                                cooldownSec > 0 ||
+                                isConnectionUnavailable ||
+                                isWebViewDead ||
+                                isCopyingDiagnostic) &&
+                                styles.btnDisabled,
+                            ]}
+                            onPress={() => void handleCopyDiagnostic()}
+                            disabled={
+                              selectedPlaylistIds.size === 0 ||
+                              cooldownSec > 0 ||
+                              isConnectionUnavailable ||
+                              isWebViewDead ||
+                              isCopyingDiagnostic
+                            }
+                            activeOpacity={0.8}
+                            accessibilityRole="button"
+                            accessibilityLabel="Copiar JSON das playlists selecionadas"
+                            testID="external-import-copy-json-btn"
+                          >
+                            <Text style={styles.secondaryBtnText}>
+                              {isCopyingDiagnostic
+                                ? `Lendo músicas (${readingLoaded})`
+                                : 'Copiar JSON (dev)'}
+                            </Text>
+                          </TouchableOpacity>
+                          {diagnosticStatus && (
+                            <Text
+                              style={styles.diagnosticStatus}
+                              accessibilityLiveRegion="polite"
+                              testID="external-import-copy-json-status"
+                            >
+                              {diagnosticStatus}
+                            </Text>
+                          )}
+                        </View>
+                      )}
                       <TouchableOpacity
                         style={[
                           styles.primaryBtn,
-                          (selectedPlaylistIds.size === 0 ||
+                          (isCopyingDiagnostic ||
+                            selectedPlaylistIds.size === 0 ||
                             cooldownSec > 0 ||
                             isConnectionUnavailable ||
                             isWebViewDead) &&
@@ -2571,6 +2744,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         ]}
                         onPress={() => void handleStartImport()}
                         disabled={
+                          isCopyingDiagnostic ||
                           selectedPlaylistIds.size === 0 ||
                           cooldownSec > 0 ||
                           isConnectionUnavailable ||
@@ -3437,6 +3611,16 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(10, 10, 12, 0.96)',
     borderTopWidth: 1,
     borderTopColor: 'rgba(255, 255, 255, 0.07)',
+  },
+  diagnosticBox: {
+    gap: 8,
+    marginBottom: 10,
+  },
+  diagnosticStatus: {
+    color: theme.colors.textSecondary,
+    fontSize: 12.5,
+    lineHeight: 18,
+    textAlign: 'center',
   },
   footerActionsRow: {
     flexDirection: 'row',
