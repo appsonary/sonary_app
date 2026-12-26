@@ -439,9 +439,7 @@ class SonaryUpdaterWorker(
       store.write(baseState)
       SonaryUpdaterEvents.emitState(baseState)
       val titleLabel = if (versionName.isNotBlank()) "Baixando Sonary v$versionName" else "Baixando atualização"
-      if (!silent) {
-        trySetForegroundSafely(buildProgressForegroundInfo(titleLabel, 0, true))
-      }
+      trySetForegroundSafely(buildProgressForegroundInfo(titleLabel, 0, true))
 
       val conn = openTrustedConnection(apkUrl)
       try {
@@ -488,7 +486,7 @@ class SonaryUpdaterWorker(
                 val progressState = baseState.copy(progress = ratio, updatedAt = now)
                 store.write(progressState)
                 SonaryUpdaterEvents.emitState(progressState)
-                if (!silent && pct != lastPct) {
+                if (pct != lastPct) {
                   lastPct = pct
                   try {
                     notificationManager.notify(
@@ -572,6 +570,11 @@ class SonaryUpdaterWorker(
       failDownload(baseState, err.message ?: "Falha ao baixar atualização.")
       return@withContext Result.failure()
     } finally {
+      try {
+        notificationManager.cancel(NOTIFICATION_ID)
+      } catch (_: Throwable) {
+        // ignore
+      }
       SonaryUpdaterEvents.isWorkerRunning = false
       System.setProperty("sonary.updater.running", "false")
     }

@@ -2205,3 +2205,32 @@ test('Updater Runtime Fix 5: trocar de 4G/5G para Wi-Fi inicia pré-download sil
     }
   }
 });
+
+test('Updater Silent Notification: download silencioso exibe notificação silenciosa de progresso e cancela ao encerrar', () => {
+  const pluginSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'plugins', 'withAppUpdater.js'),
+    'utf8'
+  );
+  const workerStart = pluginSrc.indexOf("'SonaryUpdaterWorker.kt':");
+  const workerEnd = pluginSrc.indexOf("'SonaryUpdaterInstaller.kt':");
+  assert.ok(workerStart > -1 && workerEnd > workerStart);
+  const workerSrc = pluginSrc.slice(workerStart, workerEnd);
+
+  // Inicia e atualiza notificação silenciosa de progresso mesmo quando silent=true
+  assert.ok(
+    workerSrc.includes('trySetForegroundSafely(buildProgressForegroundInfo(titleLabel, 0, true))')
+  );
+  assert.ok(!/if\s*\(!silent\)\s*\{\s*trySetForegroundSafely/.test(workerSrc));
+  assert.ok(!/if\s*\(!silent\s*&&\s*pct\s*!=\s*lastPct\)/.test(workerSrc));
+  assert.ok(workerSrc.includes('if (pct != lastPct)'));
+
+  // Notificação continua silenciosa (sem som/vibração/popup) e sempre limpa NOTIFICATION_ID no finally
+  assert.ok(workerSrc.includes('NotificationManager.IMPORTANCE_LOW'));
+  assert.ok(workerSrc.includes('.setSilent(true)'));
+  assert.ok(workerSrc.includes('.setOnlyAlertOnce(true)'));
+  assert.ok(
+    /finally\s*\{[\s\S]*notificationManager\.cancel\(NOTIFICATION_ID\)[\s\S]*SonaryUpdaterEvents\.isWorkerRunning = false/.test(
+      workerSrc
+    )
+  );
+});
