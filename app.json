@@ -2,7 +2,7 @@
   "expo": {
     "name": "Sonary",
     "slug": "sonary-pro",
-    "version": "1.0.42",
+    "version": "1.0.43",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -23,7 +23,7 @@
     },
     "android": {
       "package": "com.sonarypro.app",
-      "versionCode": 44,
+      "versionCode": 45,
       "allowBackup": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
