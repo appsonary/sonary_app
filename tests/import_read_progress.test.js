@@ -261,6 +261,9 @@ function setupModalEnv() {
     async searchTracks() {
       return [];
     },
+    async searchTracksPage() {
+      return { tracks: [], artists: [], nextCursor: null };
+    },
   });
 }
 
@@ -481,6 +484,7 @@ test('cancelar a leitura descarta o progresso salvo', async (t) => {
   await loggedIn(tree);
   const { importPromise } = await readUntilMiddleOfB(tree);
   await press(tree, 'external-import-cancel-btn');
+  await press(tree, 'external-import-cancel-confirm-btn');
   await actAsync(async () => {
     await importPromise;
     await flushPromises();

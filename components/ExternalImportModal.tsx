@@ -633,6 +633,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   const notFoundOffsetRef = useRef(0);
   const [addingAltKey, setAddingAltKey] = useState<string | null>(null);
   // O toast do app fica atrás deste Modal; a falha precisa aparecer na própria linha
+  const [isConfirmingCancel, setIsConfirmingCancel] = useState(false);
   const [failedAltKey, setFailedAltKey] = useState<string | null>(null);
   const [openSearchKey, setOpenSearchKey] = useState<string | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
@@ -1220,7 +1221,10 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     }
   };
 
+  const handleAskCancelSync = () => setIsConfirmingCancel(true);
+
   const handleCancelSync = () => {
+    setIsConfirmingCancel(false);
     if (syncPhase === 'matching') {
       void cancelExternalImportJob();
       return;
@@ -1887,8 +1891,12 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
   };
 
   const handleRequestClose = () => {
+    if (isConfirmingCancel) {
+      setIsConfirmingCancel(false);
+      return;
+    }
     if (step === 'syncing' && syncPhase === 'reading') {
-      handleCancelSync();
+      handleAskCancelSync();
       return;
     }
     // Na Fase 2 (matching global), fechar/Voltar apenas minimiza mantendo a sincronização em segundo plano
@@ -1992,6 +2000,11 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
     if (!shouldKeepWebViewMounted) return;
     return beginImportWebSession();
   }, [shouldKeepWebViewMounted]);
+
+  // A importação pode terminar com a confirmação aberta: ela não pode reaparecer na próxima
+  useEffect(() => {
+    if (!visible || step !== 'syncing') setIsConfirmingCancel(false);
+  }, [visible, step]);
 
   // Leitura interrompida salva no SQLite: oferecida na escolha do serviço e, já logado, na lista de playlists
   const savedReadSourceId = step === 'playlist_select' ? selectedSource?.id : undefined;
@@ -2842,8 +2855,9 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                     {isPhase2Matching ? (
                       <View style={styles.syncBackgroundActions}>
                         <Text style={styles.syncBackgroundHint} testID="external-import-bg-hint">
-                          Você pode minimizar ou sair do app — a sincronização continua em segundo
-                          plano.
+                          {activeRetryState?.kind === 'waiting_provider'
+                            ? 'A fonte de músicas parou de responder por enquanto. Isso pode acontecer em playlists grandes. A importação continua sozinha em alguns instantes.'
+                            : 'Playlists grandes podem levar alguns minutos. Você pode minimizar ou sair do app — a sincronização continua em segundo plano.'}
                         </Text>
                         <TouchableOpacity
                           style={styles.minimizeSyncBtn}
@@ -2859,7 +2873,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                         </TouchableOpacity>
                         <TouchableOpacity
                           style={styles.cancelSyncBtn}
-                          onPress={handleCancelSync}
+                          onPress={handleAskCancelSync}
                           activeOpacity={0.75}
                           accessibilityRole="button"
                           accessibilityLabel="Cancelar importação"
@@ -2871,7 +2885,7 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
                     ) : (
                       <TouchableOpacity
                         style={styles.cancelSyncBtn}
-                        onPress={handleCancelSync}
+                        onPress={handleAskCancelSync}
                         activeOpacity={0.75}
                         accessibilityRole="button"
                         accessibilityLabel="Cancelar importação"
@@ -3161,6 +3175,47 @@ export const ExternalImportModal: React.FC<ExternalImportModalProps> = ({
               </View>
             )}
           </>
+        )}
+
+        {isConfirmingCancel && step === 'syncing' && (
+          <View
+            style={styles.cancelConfirmOverlay}
+            accessibilityViewIsModal
+            testID="external-import-cancel-confirm"
+          >
+            <View style={styles.cancelConfirmCard}>
+              <Text style={styles.cancelConfirmTitle}>Cancelar a importação?</Text>
+              <Text style={styles.cancelConfirmText}>
+                A sincronização pode demorar alguns minutos, principalmente em playlists grandes, e
+                isso é normal.
+              </Text>
+              <Text style={styles.cancelConfirmText}>
+                {isPhase2Matching
+                  ? 'Se cancelar, as músicas que faltam não serão importadas. As que já entraram continuam na sua playlist.'
+                  : 'Se cancelar agora, o que falta ler das playlists não será importado.'}
+              </Text>
+              <TouchableOpacity
+                style={styles.primaryBtn}
+                onPress={() => setIsConfirmingCancel(false)}
+                activeOpacity={0.8}
+                accessibilityRole="button"
+                accessibilityLabel="Continuar importando"
+                testID="external-import-cancel-dismiss-btn"
+              >
+                <Text style={styles.primaryBtnText}>Continuar importando</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.secondaryBtn}
+                onPress={handleCancelSync}
+                activeOpacity={0.75}
+                accessibilityRole="button"
+                accessibilityLabel="Confirmar cancelamento da importação"
+                testID="external-import-cancel-confirm-btn"
+              >
+                <Text style={styles.secondaryBtnText}>Cancelar importação</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
         )}
       </View>
     </Modal>
@@ -3769,6 +3824,35 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(255, 255, 255, 0.14)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  cancelConfirmOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 20,
+    elevation: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    backgroundColor: 'rgba(0, 0, 0, 0.75)',
+  },
+  cancelConfirmCard: {
+    width: '100%',
+    maxWidth: 420,
+    padding: 20,
+    gap: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
+    backgroundColor: '#1E1E1E',
+  },
+  cancelConfirmTitle: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  cancelConfirmText: {
+    color: '#CCCCCC',
+    fontSize: 14,
+    lineHeight: 20,
   },
   cancelSyncBtnText: {
     color: '#FFFFFF',

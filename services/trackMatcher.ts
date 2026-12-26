@@ -26,7 +26,12 @@ import {
 export const DEFAULT_HIGH_CONFIDENCE_SCORE = 65;
 export const DEFAULT_LOW_CONFIDENCE_SCORE = 40;
 export const DEFAULT_MATCH_CONCURRENCY = 3;
-export const DEFAULT_REQUEST_DELAY_MS = 50;
+/** Ritmo medido com 267 músicas sem bloqueio da fonte; mais rápido que isso ela para de responder. */
+export const DEFAULT_REQUEST_DELAY_MS = 1000;
+/** A busca completa consulta músicas, vídeos e artistas: ocupa o espaço de três buscas rápidas. */
+const FULL_SEARCH_COST = 3;
+/** A partir daqui alguma consulta da busca esgotou o tempo, mesmo que ela tenha devolvido algo. */
+export const STALLED_SEARCH_MS = 6000;
 export const DEFAULT_RETRY_BACKOFF_MS = 350;
 export const MAX_MATCH_ALTERNATIVES = 3;
 
@@ -52,7 +57,10 @@ export interface MatchExternalTracksOptions {
    */
   searchTracksFull?: (query: string) => Promise<TrackSummary[]>;
   concurrency?: number;
+  /** Intervalo mínimo entre inícios de busca, somando todas as buscas simultâneas (0 desliga). */
   requestDelayMs?: number;
+  /** `false`: busca travada (tempo esgotado ou limite da fonte) falha na hora, sem repetir. */
+  retryStalledSearch?: boolean;
   retryBackoffMs?: number;
   highConfidenceThreshold?: number;
   lowConfidenceThreshold?: number;
@@ -734,9 +742,10 @@ export async function matchExternalTracks(
   let inFlightRequests = 0;
   let consecutiveCleanSuccesses = 0;
   let sharedCooldownUntil = 0;
+  let nextSearchAt = 0;
   const slotWaiters: Array<() => void> = [];
 
-  const acquireSlot = async (): Promise<boolean> => {
+  const acquireSlot = async (cost: number): Promise<boolean> => {
     while (true) {
       if (isCancelled()) return false;
       if (inFlightRequests >= activeConcurrencyLimit) {
@@ -755,11 +764,12 @@ export async function matchExternalTracks(
         });
         continue;
       }
-      const cooldownWait = sharedCooldownUntil - Date.now();
-      if (cooldownWait > 0) {
-        await delayMs(cooldownWait, options.signal);
+      const wait = Math.max(sharedCooldownUntil, nextSearchAt) - Date.now();
+      if (wait > 0) {
+        await delayMs(wait, options.signal);
         continue;
       }
+      nextSearchAt = Date.now() + requestDelayMs * cost;
       inFlightRequests += 1;
       return true;
     }
@@ -772,12 +782,19 @@ export async function matchExternalTracks(
     }
   };
 
+  // Erros de busca travada, para não insistir quando `retryStalledSearch` é `false`
+  const stalledErrors = new Set<unknown>();
+
   type SearchFn = (query: string) => Promise<TrackSummary[]>;
 
-  const executeOneSearch = async (query: string, search: SearchFn): Promise<TrackSummary[]> => {
-    if (!(await acquireSlot())) {
+  const executeOneSearch = async (
+    query: string,
+    search: SearchFn
+  ): Promise<{ hits: TrackSummary[]; stalled: boolean }> => {
+    if (!(await acquireSlot(search === fullSearchFn ? FULL_SEARCH_COST : 1))) {
       throw new Error('Aborted');
     }
+    const startedAt = Date.now();
     try {
       const raced = await raceWithAbort(search(query), options.signal);
       if (raced.aborted) {
@@ -788,14 +805,18 @@ export async function matchExternalTracks(
         activeConcurrencyLimit += 1;
         consecutiveCleanSuccesses = 0;
       }
-      return Array.isArray(raced.value) ? raced.value : [];
+      return {
+        hits: Array.isArray(raced.value) ? raced.value : [],
+        stalled: Date.now() - startedAt >= STALLED_SEARCH_MS,
+      };
     } catch (err) {
       if (!isCancelled()) {
         consecutiveCleanSuccesses = 0;
         const msg = err instanceof Error ? err.message : String(err || '');
         const isRateLimit = RATE_LIMIT_ERROR_REGEX.test(msg);
         const isTimeout = TIMEOUT_ERROR_REGEX.test(msg);
-        if (isRateLimit || isTimeout) {
+        if (isRateLimit || isTimeout || Date.now() - startedAt >= STALLED_SEARCH_MS) {
+          stalledErrors.add(err);
           activeConcurrencyLimit = Math.max(1, activeConcurrencyLimit - 1);
         }
         if (isRateLimit && rateLimitCooldownMs > 0) {
@@ -811,11 +832,12 @@ export async function matchExternalTracks(
   const runSearchWithSingleRetry = async (
     query: string,
     search: SearchFn = searchFn
-  ): Promise<TrackSummary[]> => {
+  ): Promise<{ hits: TrackSummary[]; stalled: boolean }> => {
     try {
       return await executeOneSearch(query, search);
     } catch (firstErr) {
       if (isCancelled()) throw firstErr;
+      if (options.retryStalledSearch === false && stalledErrors.has(firstErr)) throw firstErr;
       const cooldownRemaining = Math.max(0, sharedCooldownUntil - Date.now());
       await delayMs(Math.max(retryBackoffMs, cooldownRemaining), options.signal);
       if (isCancelled()) throw firstErr;
@@ -840,13 +862,18 @@ export async function matchExternalTracks(
 
     const candidatesById = new Map<string, TrackSummary>();
     const searchAndEvaluate = async (query: string, search?: SearchFn) => {
-      const hits = await runSearchWithSingleRetry(query, search);
+      const { hits, stalled } = await runSearchWithSingleRetry(query, search);
       for (const hit of hits) {
         if (hit?.id && !candidatesById.has(hit.id)) {
           candidatesById.set(hit.id, hit);
         }
       }
-      return evaluateCandidates(source, candidatesById, highThreshold, lowThreshold);
+      const evaluated = evaluateCandidates(source, candidatesById, highThreshold, lowThreshold);
+      // Resultado incompleto de fonte travada não prova que a música não existe
+      if (stalled && evaluated.status === 'not_found') {
+        throw new Error('Tempo esgotado na busca (timeout).');
+      }
+      return evaluated;
     };
 
     try {
@@ -858,10 +885,7 @@ export async function matchExternalTracks(
           fallbackQuery &&
           fallbackQuery.toLowerCase() !== primaryQuery.toLowerCase()
         ) {
-          await delayMs(requestDelayMs, options.signal);
-          if (!isCancelled()) {
-            evaluated = await searchAndEvaluate(fallbackQuery);
-          }
+          evaluated = await searchAndEvaluate(fallbackQuery);
         }
       }
 
@@ -869,8 +893,6 @@ export async function matchExternalTracks(
       if (fullSearchFn) {
         for (const search of [searchFn, fullSearchFn]) {
           if (evaluated.score >= highThreshold || isCancelled()) break;
-          await delayMs(requestDelayMs, options.signal);
-          if (isCancelled()) break;
           try {
             evaluated = await searchAndEvaluate(primaryQuery, search);
           } catch (err) {
@@ -893,7 +915,6 @@ export async function matchExternalTracks(
   };
 
   const runWorker = async () => {
-    let handledByWorker = 0;
     while (true) {
       if (isCancelled()) {
         cancelled = true;
@@ -913,16 +934,8 @@ export async function matchExternalTracks(
       } else {
         let cachedPromise = batchCache.get(cacheKey);
         if (!cachedPromise) {
-          if (handledByWorker > 0 && requestDelayMs > 0) {
-            await delayMs(requestDelayMs, options.signal);
-            if (isCancelled()) {
-              cancelled = true;
-              return;
-            }
-          }
           cachedPromise = resolveSingle(source);
           batchCache.set(cacheKey, cachedPromise);
-          handledByWorker += 1;
         }
 
         const raced = await raceWithAbort(cachedPromise, options.signal);

@@ -266,6 +266,9 @@ test.beforeEach(async () => {
     async searchTracks() {
       return [];
     },
+    async searchTracksPage() {
+      return { tracks: [], artists: [], nextCursor: null };
+    },
   });
 });
 

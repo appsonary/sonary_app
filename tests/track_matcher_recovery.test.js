@@ -99,3 +99,40 @@ test('desempate: com a mesma nota, vence a publicação do próprio artista', as
   assert.strictEqual(alone.score, both.score, 'o cenário precisa ser um empate');
   assert.strictEqual(both.bestMatch.id, 'official');
 });
+
+test('ritmo: as buscas simultâneas respeitam o intervalo e a completa ocupa três espaços', async () => {
+  const starts = [];
+  const mark = (kind, hits) => async () => {
+    starts.push([kind, Date.now()]);
+    return hits;
+  };
+  await matchExternalTracks(
+    [SOURCE, { ...SOURCE, title: 'Outra' }, { ...SOURCE, title: 'Mais Uma' }],
+    { requestDelayMs: 40, retryBackoffMs: 0, concurrency: 3, searchTracks: mark('rapida', []), searchTracksFull: mark('completa', []) }
+  );
+  assert.strictEqual(starts.length, 9);
+  for (let i = 1; i < starts.length; i += 1) {
+    const min = starts[i - 1][0] === 'completa' ? 120 : 40;
+    const gap = starts[i][1] - starts[i - 1][1];
+    assert.ok(gap >= min - 3, `intervalo ${i}: ${gap}ms (mínimo ${min}ms)`);
+  }
+});
+
+test('fonte travada: resposta vazia após esgotar o tempo é falha de busca, não "não encontrada"', async (t) => {
+  const realNow = Date.now;
+  let skew = 0;
+  t.after(() => (Date.now = realNow));
+  Date.now = () => realNow() + skew;
+  const slowEmpty = async () => {
+    skew += 6000;
+    return [];
+  };
+  const slow = await matchOne(slowEmpty, sequence([]));
+  assert.match(slow.error, /timeout/i);
+
+  const slowButFound = await matchOne(async () => {
+    skew += 6000;
+    return [OFFICIAL];
+  }, sequence([]));
+  assert.strictEqual(slowButFound.status, 'matched');
+});

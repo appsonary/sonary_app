@@ -171,6 +171,9 @@ test.beforeEach(async () => {
     async searchTracks() {
       return [];
     },
+    async searchTracksPage() {
+      return { tracks: [], artists: [], nextCursor: null };
+    },
   });
 });
 
@@ -356,6 +359,16 @@ test('cancelar enquanto espera a página voltar encerra a leitura sem pedir mais
         (n) =>
           n.props &&
           n.props.testID === 'external-import-cancel-btn' &&
+          typeof n.props.onPress === 'function'
+      )[0]
+      .props.onPress();
+  });
+  await actAsync(async () => {
+    tree.root
+      .findAll(
+        (n) =>
+          n.props &&
+          n.props.testID === 'external-import-cancel-confirm-btn' &&
           typeof n.props.onPress === 'function'
       )[0]
       .props.onPress();

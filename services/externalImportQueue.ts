@@ -81,11 +81,12 @@ export interface ExternalImportRetryPolicy {
 }
 
 export const DEFAULT_EXTERNAL_IMPORT_RETRY_POLICY: ExternalImportRetryPolicy = {
-  maxSearchAttempts: 3,
-  retryRoundDelaysMs: [2000, 8000],
-  outageErrorThreshold: 4,
-  outageBackoffMs: [5000, 15000, 30000, 60000],
-  maxOutageStreak: 6,
+  maxSearchAttempts: 4,
+  retryRoundDelaysMs: [3000, 20_000, 60_000],
+  outageErrorThreshold: 2,
+  // O bloqueio por excesso de buscas pode durar cerca de 15 minutos: espera mais e insiste menos
+  outageBackoffMs: [10_000, 30_000, 60_000, 60_000, 120_000],
+  maxOutageStreak: 12,
 };
 
 export type ExternalImportPauseReason = 'offline' | 'provider_unresponsive';
@@ -927,6 +928,16 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
         }
       }
 
+      // Depois de uma queda, testa com uma única música antes de voltar ao ritmo normal. Alterna a
+      // música a cada teste para que uma faixa problemática não segure a playlist inteira.
+      const isProbe = activeOutageStreak > 0 && pendingTracks.length > 1;
+      const totalPending = pendingTracks.length;
+      if (isProbe) {
+        const probeAt = (activeOutageStreak - 1) % pendingTracks.length;
+        pendingOriginalIndices.splice(0, totalPending, pendingOriginalIndices[probeAt]);
+        pendingTracks.splice(0, totalPending, pendingTracks[probeAt]);
+      }
+
       if (pendingTracks.length === 0) {
         pl.status = 'done';
         delete pl.retryAttempts;
@@ -945,7 +956,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       // Fonte recarregando a sandbox: as buscas falhariam na hora; espera o novo registro
       if (isMediaProviderBooting()) {
-        if (!(await waitForProviderOutage(pendingTracks.length, providerReadyEpoch))) break;
+        if (!(await waitForProviderOutage(totalPending, providerReadyEpoch))) break;
         continue;
       }
 
@@ -1091,6 +1102,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
       let passHadSuccess = false;
 
       const batch = await matchExternalTracks(pendingTracks, {
+        retryStalledSearch: false,
         ...activeHooks.matchOptionsOverride,
         sharedCache: jobMatchCache,
         signal: controller.signal,
@@ -1136,7 +1148,7 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
               outageStartProviderEpoch = providerReadyEpoch;
             }
             consecutiveErrors += 1;
-            if (!outageDetected && consecutiveErrors >= policy.outageErrorThreshold) {
+            if (!outageDetected && consecutiveErrors >= (isProbe ? 1 : policy.outageErrorThreshold)) {
               outageDetected = true;
               controller.abort();
             }
@@ -1270,6 +1282,11 @@ async function runJobLoop(startedEpoch: number): Promise<ExternalImportJobState>
 
       if (batch.cancelled) {
         break;
+      }
+
+      // Teste bem-sucedido: segue com as demais sem contar tentativa nem esperar
+      if (isProbe && passHadSuccess) {
+        continue;
       }
 
       // Rodada completa com falhas isoladas: conta a tentativa de cada faixa ainda pendente.

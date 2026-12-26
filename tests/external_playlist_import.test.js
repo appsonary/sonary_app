@@ -1463,6 +1463,9 @@ test('ExternalImportModal: cancelling during Phase 1 sends cancel_request and ca
 
     await actAsync(async () => {
       tree.root.findByProps({ testID: 'external-import-cancel-btn' }).props.onPress();
+    });
+    await actAsync(async () => {
+      tree.root.findByProps({ testID: 'external-import-cancel-confirm-btn' }).props.onPress();
       await phase1Promise;
     });
 
@@ -1518,6 +1521,9 @@ test('ExternalImportModal: cancelling during Phase 1 sends cancel_request and ca
 
     await actAsync(async () => {
       phase2Tree.root.findByProps({ testID: 'external-import-cancel-btn' }).props.onPress();
+    });
+    await actAsync(async () => {
+      phase2Tree.root.findByProps({ testID: 'external-import-cancel-confirm-btn' }).props.onPress();
       releaseSecondPlaylistSearch?.();
       await completion;
     });

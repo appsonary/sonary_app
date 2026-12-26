@@ -172,8 +172,8 @@ test('ao esgotar as tentativas a faixa vai para a revisão marcada como "busca f
   const item = done.notFoundItems[0];
   assert.strictEqual(item.source.title, 'Sempre Falha');
   assert.strictEqual(item.searchFailed, true);
-  // 3 tentativas x (busca + 1 retry interno do matcher)
-  assert.strictEqual(calls.filter((q) => q.includes('Sempre Falha')).length, 6);
+  // Busca travada não é repetida na hora: uma busca por tentativa
+  assert.strictEqual(calls.filter((q) => q.includes('Sempre Falha')).length, 3);
 
   const persisted = JSON.parse(await getAppSetting(EXTERNAL_IMPORT_JOB_KEY));
   assert.strictEqual(persisted.notFoundItems[0].searchFailed, true, 'marca sobrevive a reinício');
@@ -182,7 +182,7 @@ test('ao esgotar as tentativas a faixa vai para a revisão marcada como "busca f
 
 test('queda da fonte (erros seguidos) interrompe a rodada sem gastar tentativas', async () => {
   // Com 1 tentativa por faixa, qualquer erro contado iria direto para a revisão
-  let outageCalls = 4; // 2 faixas x (busca + retry interno)
+  let outageCalls = 4; // 2 faixas da rodada + 2 testes de uma música só
   const { search, calls } = makeSearch(() => {
     if (outageCalls > 0) {
       outageCalls -= 1;
@@ -319,7 +319,7 @@ test('tentativas salvas sobrevivem a reinício e continuam contando', async () =
   });
   const done = await waitForExternalImportJobIdle();
   assert.strictEqual(done.status, 'completed');
-  assert.strictEqual(calls.length, 2, 'só a tentativa que faltava (busca + retry interno)');
+  assert.strictEqual(calls.length, 1, 'só a tentativa que faltava');
   assert.strictEqual(done.notFoundItems.length, 1);
   assert.strictEqual(done.notFoundItems[0].searchFailed, true);
 });
@@ -483,6 +483,9 @@ test('cancelar durante busca pendurada encerra na hora sem esperar timeout nem s
   const startedAt = Date.now();
   await actAsync(async () => {
     tree.root.findByProps({ testID: 'external-import-cancel-btn' }).props.onPress();
+  });
+  await actAsync(async () => {
+    tree.root.findByProps({ testID: 'external-import-cancel-confirm-btn' }).props.onPress();
     await job.completion;
   });
   const elapsedMs = Date.now() - startedAt;
@@ -1817,4 +1820,72 @@ test('pausa offline ainda encerrando: cancelar vence a pausa e a volta da rede r
   assert.strictEqual((await flappingJob.completion).status, 'paused_offline');
   await cancelExternalImportJob();
   assert.strictEqual(getExternalImportJobSnapshot().status, 'cancelled');
+});
+
+test('depois da queda testa uma música por vez, alternando, até a fonte voltar', async () => {
+  // A 1ª música falha sempre: os testes precisam passar para a seguinte
+  const { search, calls } = makeSearch((query, n) => query.includes('Um') || n <= 3);
+  const job = await startJob(tracksOf('Um', 'Dois', 'Três', 'Quatro'), {
+    searchTracks: search,
+    retryPolicyOverride: { maxSearchAttempts: 1, outageErrorThreshold: 2 },
+  });
+  const done = await job.completion;
+
+  assert.deepStrictEqual(
+    calls,
+    ['Banda Um', 'Banda Dois', 'Banda Um', 'Banda Dois', 'Banda Um', 'Banda Três', 'Banda Quatro'],
+    'queda (2), teste com falha, teste com sucesso e então as demais'
+  );
+  assert.strictEqual(done.status, 'completed');
+  assert.strictEqual(done.tracksImported, 3);
+  assert.deepStrictEqual(done.notFoundItems.map((i) => i.source.title), ['Um']);
+});
+
+test('cancelar pede confirmação: avisa que demora é normal e só cancela depois do segundo toque', async () => {
+  let release;
+  const job = await startJob(tracksOf('Pendurada'), {
+    searchTracks: () => new Promise((resolve) => (release = resolve)),
+  });
+  let closed = 0;
+  let tree;
+  await actAsync(async () => {
+    tree = renderer.create(
+      React.createElement(ExternalImportModal, {
+        visible: true,
+        sources: [],
+        importAuthHosts: [],
+        hasMediaProvider: true,
+        onClose: () => (closed += 1),
+        onPlaylistsUpdated: () => {},
+      })
+    );
+  });
+  const byId = (testID) => tree.root.findAllByProps({ testID });
+  const press = (testID) => actAsync(async () => byId(testID)[0].props.onPress());
+
+  await press('external-import-cancel-btn');
+  assert.ok(getAllText(byId('external-import-cancel-confirm')[0]).includes('isso é normal'));
+  assert.strictEqual(getExternalImportJobSnapshot().status, 'running');
+
+  await press('external-import-cancel-dismiss-btn');
+  assert.strictEqual(byId('external-import-cancel-confirm').length, 0);
+  assert.strictEqual(getExternalImportJobSnapshot().status, 'running');
+
+  // Voltar do Android fecha só a confirmação
+  await press('external-import-cancel-btn');
+  await actAsync(async () => tree.root.findAll((n) => n.props.onRequestClose)[0].props.onRequestClose());
+  assert.strictEqual(byId('external-import-cancel-confirm').length, 0);
+  assert.strictEqual(closed, 0);
+
+  await press('external-import-cancel-btn');
+  await actAsync(async () => {
+    byId('external-import-cancel-confirm-btn')[0].props.onPress();
+    await job.completion;
+  });
+  assert.strictEqual((await job.completion).status, 'cancelled');
+  assert.strictEqual(byId('external-import-cancel-confirm').length, 0);
+  release?.([]);
+  await actAsync(async () => {
+    tree.unmount();
+  });
 });
