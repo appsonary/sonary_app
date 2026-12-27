@@ -284,20 +284,23 @@ test('AmbientGlowBackground: Renders Skia Canvas with Fill #000000, Blur decal, 
   assert.strictEqual(wrapperStyle.overflow, 'hidden');
   assert.strictEqual(wrapperStyle.elevation, 12);
 
-  const lyricsCard = modalTree.root.findAllByType('View').find((v) => {
-    const s = flattenStyle(v.props.style);
-    return (
-      s.borderRadius === 24 &&
-      s.backgroundColor === 'rgba(255, 255, 255, 0.06)' &&
-      s.borderColor === 'rgba(255, 255, 255, 0.08)'
-    );
-  });
-  assert.ok(lyricsCard, 'Lyrics card should use discrete dark background and border');
+  const { DEFAULT_LYRICS_PALETTE } = require('../components/AmbientGlowBackground');
+  const lyricsCard = modalTree.root.findByProps({ testID: 'embedded-lyrics-card' });
+  assert.ok(lyricsCard, 'Lyrics card should render with dynamic artwork palette backdrop');
   const lyricsCardStyle = flattenStyle(lyricsCard.props.style);
+  assert.strictEqual(lyricsCardStyle.borderRadius, 24);
+  assert.strictEqual(lyricsCardStyle.overflow, 'hidden');
+  assert.strictEqual(lyricsCardStyle.backgroundColor, DEFAULT_LYRICS_PALETTE.topColor);
+  assert.strictEqual(lyricsCardStyle.borderColor, 'rgba(255, 255, 255, 0.08)');
+  const lyricsCardGradient = lyricsCard.findByType('LinearGradient');
+  assert.deepStrictEqual(lyricsCardGradient.props.colors, [
+    DEFAULT_LYRICS_PALETTE.topColor,
+    DEFAULT_LYRICS_PALETTE.bottomColor,
+  ]);
   assert.strictEqual(
     lyricsCardStyle.elevation,
     undefined,
-    'Translucent Lyrics card must not use Android elevation shadow that bleeds through alpha fill'
+    'Embedded Lyrics card must not use Android elevation shadow'
   );
   assert.strictEqual(lyricsCardStyle.shadowOpacity, undefined);
 

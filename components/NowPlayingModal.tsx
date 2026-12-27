@@ -136,7 +136,7 @@ const ARTWORK_BOX_SIZE = Math.min(Math.round(SCREEN_WIDTH * 0.76), 300);
 /** Trecho final em que o corpo do player some e revela a folga entre a barra recolhida e o menu. */
 const MORPH_SURFACE_FADE_DISTANCE = 12;
 const QUEUE_ROW_HEIGHT = 60;
-// Molas criticamente amortecidas (sem quique), inspiradas no ItemTouchHelper do YouTube Music
+// Molas criticamente amortecidas (sem quique), estilo ItemTouchHelper nativo do Android
 const QUEUE_NEIGHBOR_SPRING = { damping: 28, stiffness: 280, mass: 0.85, overshootClamping: true };
 const QUEUE_LIFT_SPRING = { damping: 24, stiffness: 360, mass: 0.7, overshootClamping: true };
 const QUEUE_SETTLE_SPRING = { damping: 28, stiffness: 320, mass: 0.75, overshootClamping: true };

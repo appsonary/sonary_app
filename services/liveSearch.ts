@@ -20,14 +20,14 @@ export const LIVE_SEARCH_CACHE_MAX_ENTRIES = 20;
 export const LIVE_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const URL_SCHEME_REGEX = /^https?:\/\//i;
-const DIRECT_VIDEO_HOST_REGEX = /(?:^|[\s/])(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be)(?:\/|\?|$)/i;
+const GENERIC_DOMAIN_URL_REGEX = /(?:^|\s)(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/|\?)/i;
 
 export function normalizeSearchCacheKey(query: string): string {
   return (query || '').trim().toLowerCase();
 }
 
 /**
- * Identifica URLs, links de vídeo ou IDs diretos suportados pelo provedor.
+ * Identifica URLs, links diretos ou IDs suportados pelo provedor ativo.
  * Evita disparar busca automática enquanto o usuário cola/edita um link.
  */
 export function isDirectLinkLikeQuery(raw: string): boolean {
@@ -35,7 +35,7 @@ export function isDirectLinkLikeQuery(raw: string): boolean {
   if (!trimmed) return false;
   if (extractDirectMediaId(trimmed)) return true;
   if (URL_SCHEME_REGEX.test(trimmed)) return true;
-  if (DIRECT_VIDEO_HOST_REGEX.test(trimmed)) return true;
+  if (GENERIC_DOMAIN_URL_REGEX.test(trimmed)) return true;
   return false;
 }
 
