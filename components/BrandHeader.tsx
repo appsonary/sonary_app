@@ -89,8 +89,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   brandLogoImage: {
-    height: 38,
-    width: 111,
+    height: 34,
+    width: Math.round(34 * (1222 / 420)),
     aspectRatio: 1222 / 420,
     maxWidth: '100%',
   },
