@@ -11,6 +11,7 @@ export const GITHUB_REPO = 'appsonary/sonary_app';
 export const FALLBACK_MANIFEST_URL = 'https://appsonary.com/releases/latest.json';
 export const UPDATE_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 export const AUTO_DOWNLOAD_RETRY_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+export const SILENT_INSTALL_GRACE_MS = 10 * 60 * 1000;
 export const UPDATER_DOWNLOAD_EVENT = 'SonaryUpdaterDownloadChanged';
 const UPDATER_LAST_CHECK_KEY = 'updater_last_check_at';
 const UPDATER_AVAILABLE_RELEASE_KEY = 'updater_available_release';
@@ -530,6 +531,9 @@ export async function getUpdateDownloadState(): Promise<UpdateDownloadState> {
   }
   try {
     const raw = await nativeMod.getDownloadState();
+    if (raw && (raw as Record<string, unknown>).cacheEvicted === true) {
+      await setAppSetting(UPDATER_AUTO_DOWNLOAD_ATTEMPT_KEY, '').catch(() => {});
+    }
     return normalizeDownloadState(raw);
   } catch {
     return { ...IDLE_UPDATE_DOWNLOAD_STATE };
@@ -653,9 +657,16 @@ export async function startBackgroundUpdateDownload(
 }
 
 export function isEligibleForSilentInstall(
-  release: Pick<RemoteReleaseInfo, 'versionName'> | null | undefined,
-  downloadState: Pick<UpdateDownloadState, 'silentInstallBlockedVersion'> | null | undefined,
-  canInstallPackages: boolean
+  release: (Pick<RemoteReleaseInfo, 'versionName'> & { sha256?: string | null }) | null | undefined,
+  downloadState:
+    | (Pick<UpdateDownloadState, 'silentInstallBlockedVersion'> & {
+        sha256?: string | null;
+        updatedAt?: number;
+      })
+    | null
+    | undefined,
+  canInstallPackages: boolean,
+  nowMs: number = Date.now()
 ): boolean {
   if (Platform.OS !== 'android') return false;
   const apiLevel = typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version);
@@ -663,8 +674,17 @@ export function isEligibleForSilentInstall(
   if (!canInstallPackages || !supportsBackgroundUpdateDownload()) return false;
   const targetVersion = normalizeVersionName(release?.versionName || '');
   if (!targetVersion) return false;
+  const rawSha =
+    (typeof release?.sha256 === 'string' && release.sha256.trim()) ||
+    (typeof downloadState?.sha256 === 'string' && downloadState.sha256.trim()) ||
+    '';
+  if (!rawSha) return false;
   const blocked = normalizeVersionName(downloadState?.silentInstallBlockedVersion || '');
   if (blocked && blocked === targetVersion) return false;
+  const updatedAt = Number(downloadState?.updatedAt);
+  if (Number.isFinite(updatedAt) && updatedAt > 0 && nowMs - updatedAt >= SILENT_INSTALL_GRACE_MS) {
+    return false;
+  }
   return true;
 }
 

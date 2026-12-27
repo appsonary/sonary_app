@@ -482,6 +482,7 @@ import {
   releaseFromDownloadState,
   RemoteReleaseInfo,
   scheduleSilentUpdateInstall,
+  SILENT_INSTALL_GRACE_MS,
   startBackgroundUpdateDownload,
   subscribeUpdateDownload,
   supportsBackgroundUpdateDownload,
@@ -498,6 +499,13 @@ type SelectedArtistTarget = {
 };
 type NavHistoryEntry = { tab: MainTab; playlistId: string | null; offlineOnly?: boolean };
 const EXIT_PROMPT_MS = 2000;
+const getUpdatePromptKey = (
+  release: Pick<RemoteReleaseInfo, 'versionName'> | null | undefined,
+  stage: 'available' | 'ready'
+): string | null => {
+  const clean = normalizeVersionName(release?.versionName || '');
+  return clean ? `${clean}:${stage}` : null;
+};
 const EXIT_PROMPT_MESSAGE = 'Pressione voltar novamente para sair';
 const OFFLINE_TOAST_MESSAGE = 'Você está offline';
 const NO_PROVIDER_TOAST_MESSAGE = 'Sem fonte de músicas • Toque para conectar';
@@ -977,11 +985,15 @@ export default function App() {
   const [updateDownloadState, setUpdateDownloadState] = useState<UpdateDownloadState | null>(null);
   const [installedAppVersion, setInstalledAppVersion] = useState<InstalledAppVersion | null>(null);
   const [isUpdateModalVisible, setIsUpdateModalVisible] = useState(false);
+  const isUpdateModalVisibleRef = useRef(false);
+  isUpdateModalVisibleRef.current = isUpdateModalVisible;
   const [pendingAutoUpdatePrompt, setPendingAutoUpdatePrompt] = useState(false);
   const [autoInstallUpdateOnOpen, setAutoInstallUpdateOnOpen] = useState(false);
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
-  const hasAutoPromptedUpdateRef = useRef(false);
+  const lastAutoPromptedKeyRef = useRef<string | null>(null);
+  const pendingAutoUpdatePromptKeyRef = useRef<string | null>(null);
+  const silentInstallGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updateDownloadStatusRef = useRef<UpdateDownloadState['status']>('idle');
   const updateDownloadStateRef = useRef<UpdateDownloadState | null>(null);
   const isPlaybackActiveForUpdaterRef = useRef(false);
@@ -1090,6 +1102,7 @@ export default function App() {
         setIsDevMenuVisible(false);
         // Na primeira execução continua pendente e reaparece após o próximo login
         setOnboardingMode((mode) => (mode === 'replay' ? null : mode));
+        pendingAutoUpdatePromptKeyRef.current = null;
         setPendingAutoUpdatePrompt(false);
         setOptimisticTrack(null);
         setRestoredSession(null);
@@ -2062,15 +2075,75 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toastMessage, toastVariant]);
 
-  const queueAutoUpdatePrompt = useCallback(() => {
-    if (hasAutoPromptedUpdateRef.current) return;
-    hasAutoPromptedUpdateRef.current = true;
-    if (hasOtherModalOpenRef.current) {
-      setPendingAutoUpdatePrompt(true);
-    } else {
-      setIsUpdateModalVisible(true);
+  const clearSilentGraceFallbackTimer = useCallback(() => {
+    if (silentInstallGraceTimerRef.current !== null) {
+      clearTimeout(silentInstallGraceTimerRef.current);
+      silentInstallGraceTimerRef.current = null;
     }
   }, []);
+
+  const scheduleSilentGraceFallbackTimer = useCallback(
+    (release: RemoteReleaseInfo, state: UpdateDownloadState, delayMs: number) => {
+      clearSilentGraceFallbackTimer();
+      const timer = setTimeout(() => {
+        silentInstallGraceTimerRef.current = null;
+        if (!isAppMountedRef.current) return;
+        const latestState = updateDownloadStateRef.current ?? state;
+        if (latestState.status !== 'ready') return;
+        const target =
+          releaseFromDownloadState(latestState) ?? availableUpdateRef.current ?? release;
+        void handleDetectedUpdateRef.current(target, latestState);
+      }, delayMs);
+      if (timer && typeof (timer as any).unref === 'function') {
+        (timer as any).unref();
+      }
+      silentInstallGraceTimerRef.current = timer;
+    },
+    [clearSilentGraceFallbackTimer]
+  );
+
+  const markUpdatePrompted = useCallback(
+    (release: RemoteReleaseInfo | null | undefined, state?: UpdateDownloadState | null) => {
+      const effectiveState = state ?? updateDownloadStateRef.current;
+      const stage =
+        effectiveState?.status === 'ready' &&
+        release &&
+        effectiveState.versionName &&
+        normalizeVersionName(effectiveState.versionName) ===
+          normalizeVersionName(release.versionName)
+          ? 'ready'
+          : 'available';
+      pendingAutoUpdatePromptKeyRef.current = null;
+      setPendingAutoUpdatePrompt(false);
+      const key = getUpdatePromptKey(release, stage);
+      if (key) {
+        lastAutoPromptedKeyRef.current = key;
+      }
+    },
+    []
+  );
+
+  const queueAutoUpdatePrompt = useCallback(
+    (release?: RemoteReleaseInfo | null, stage: 'available' | 'ready' = 'available') => {
+      const target = release ?? availableUpdateRef.current;
+      const key = getUpdatePromptKey(target, stage);
+      if (!key) return;
+      if (lastAutoPromptedKeyRef.current === key) return;
+      if (isUpdateModalVisibleRef.current) {
+        lastAutoPromptedKeyRef.current = key;
+        return;
+      }
+      if (hasOtherModalOpenRef.current) {
+        pendingAutoUpdatePromptKeyRef.current = key;
+        setPendingAutoUpdatePrompt(true);
+      } else {
+        pendingAutoUpdatePromptKeyRef.current = null;
+        lastAutoPromptedKeyRef.current = key;
+        setIsUpdateModalVisible(true);
+      }
+    },
+    []
+  );
 
   const handleDetectedUpdate = useCallback(
     async (
@@ -2092,14 +2165,21 @@ export default function App() {
       if (isSameVersion && currentState?.status === 'ready') {
         const allowed = await canRequestPackageInstalls().catch(() => false);
         if (!isAppMountedRef.current) return;
-        if (isEligibleForSilentInstall(release, currentState, allowed)) {
+        if (currentState.silentDownload && isEligibleForSilentInstall(release, currentState, allowed)) {
           if (AppState.currentState !== 'active' && !isPlaybackActiveForUpdaterRef.current) {
             void scheduleSilentUpdateInstall();
+          } else if (AppState.currentState === 'active' && currentState.updatedAt > 0) {
+            const remainingMs = Math.min(
+              SILENT_INSTALL_GRACE_MS,
+              Math.max(1, SILENT_INSTALL_GRACE_MS - (Date.now() - currentState.updatedAt))
+            );
+            scheduleSilentGraceFallbackTimer(release, currentState, remainingMs);
           }
           return;
         }
+        clearSilentGraceFallbackTimer();
         if (!options?.silentOnly) {
-          queueAutoUpdatePrompt();
+          queueAutoUpdatePrompt(release, 'ready');
         }
         return;
       }
@@ -2109,15 +2189,19 @@ export default function App() {
         (await canAutoDownloadOnCurrentNetwork(getConnectionType()))
       ) {
         if (!isAppMountedRef.current) return;
-        await startBackgroundUpdateDownload(release, { silent: true }).catch(() => false);
-        return;
+        const started = await startBackgroundUpdateDownload(release, { silent: true }).catch(
+          () => false
+        );
+        if (started === true) {
+          return;
+        }
       }
 
       if (!options?.silentOnly) {
-        queueAutoUpdatePrompt();
+        queueAutoUpdatePrompt(release, 'available');
       }
     },
-    [queueAutoUpdatePrompt]
+    [clearSilentGraceFallbackTimer, queueAutoUpdatePrompt, scheduleSilentGraceFallbackTimer]
   );
   handleDetectedUpdateRef.current = handleDetectedUpdate;
 
@@ -2982,6 +3066,17 @@ export default function App() {
     ];
 
     let installedSnapshot: InstalledAppVersion | null = null;
+    const mergeAvailableUpdate = (candidate: RemoteReleaseInfo) => {
+      setAvailableUpdate((prev) =>
+        !prev ||
+        isNewerRelease(
+          { versionName: prev.versionName, versionCode: prev.versionCode ?? 0 },
+          candidate
+        )
+          ? candidate
+          : prev
+      );
+    };
     const applyUpdateDownloadState = (
       state: UpdateDownloadState,
       installedOverride?: InstalledAppVersion | null
@@ -2991,6 +3086,7 @@ export default function App() {
       if (state.status === 'downloading' || state.status === 'ready') {
         const reconstructed = releaseFromDownloadState(state);
         if (reconstructed && installed && !isNewerRelease(installed, reconstructed)) {
+          clearSilentGraceFallbackTimer();
           updateDownloadStatusRef.current = 'idle';
           updateDownloadStateRef.current = IDLE_UPDATE_DOWNLOAD_STATE;
           batchUiUpdates(() => {
@@ -3002,17 +3098,21 @@ export default function App() {
           void clearUpdateDownloadState().catch(() => {});
           return;
         }
+        if (state.status !== 'ready') {
+          clearSilentGraceFallbackTimer();
+        }
         updateDownloadStatusRef.current = state.status;
         updateDownloadStateRef.current = state;
         batchUiUpdates(() => {
           setUpdateDownloadState(state);
           if (reconstructed) {
-            setAvailableUpdate((prev) => prev ?? reconstructed);
+            mergeAvailableUpdate(reconstructed);
           }
         });
         return;
       }
 
+      clearSilentGraceFallbackTimer();
       updateDownloadStatusRef.current = state.status;
       updateDownloadStateRef.current = state;
       batchUiUpdates(() => {
@@ -3325,6 +3425,7 @@ export default function App() {
       prevAppState = nextState;
       setGenjutsuAppActive(nextState === 'active');
       if (nextState === 'background') {
+        clearSilentGraceFallbackTimer();
         if (!isPlaybackActiveForUpdaterRef.current && updateDownloadStatusRef.current === 'ready') {
           void scheduleSilentUpdateInstall();
         }
@@ -3339,7 +3440,21 @@ export default function App() {
         }).catch(() => {});
         if (cameFromBackground) {
           void getUpdateDownloadState()
-            .then((state) => applyUpdateDownloadState(state))
+            .then((state) => {
+              if (!isMounted) return;
+              applyUpdateDownloadState(state);
+              if (state.status === 'ready' || state.status === 'error') {
+                const targetRelease =
+                  releaseFromDownloadState(state) ?? availableUpdateRef.current;
+                if (
+                  targetRelease &&
+                  (!installedSnapshot || isNewerRelease(installedSnapshot, targetRelease))
+                ) {
+                  mergeAvailableUpdate(targetRelease);
+                  void handleDetectedUpdateRef.current(targetRelease, state);
+                }
+              }
+            })
             .catch(() => {});
         }
         if (cameFromBackground && !isCurrentlyOffline()) {
@@ -3392,13 +3507,32 @@ export default function App() {
 
     const unsubscribeUpdateDownload = subscribeUpdateDownload((state) => {
       applyUpdateDownloadState(state);
-      if (state.status === 'ready' && (state.silentDownload || state.silentInstallBlockedVersion)) {
-        const reconstructed = releaseFromDownloadState(state);
+      if (state.status === 'ready') {
+        const reconstructed = releaseFromDownloadState(state) ?? availableUpdateRef.current;
         if (
           reconstructed &&
           (!installedSnapshot || isNewerRelease(installedSnapshot, reconstructed))
         ) {
-          void handleDetectedUpdateRef.current(reconstructed, state);
+          const isBlockedForThisVersion = Boolean(
+            state.silentInstallBlockedVersion &&
+              normalizeVersionName(state.silentInstallBlockedVersion) ===
+                normalizeVersionName(reconstructed.versionName)
+          );
+          if (state.silentDownload || isBlockedForThisVersion) {
+            void handleDetectedUpdateRef.current(reconstructed, state);
+          } else if (!isUpdateModalVisibleRef.current && AppState.currentState === 'active') {
+            mergeAvailableUpdate(reconstructed);
+            queueAutoUpdatePrompt(reconstructed, 'ready');
+          }
+        }
+      } else if (state.status === 'error' && state.silentDownload) {
+        const targetRelease = releaseFromDownloadState(state) ?? availableUpdateRef.current;
+        if (
+          targetRelease &&
+          (!installedSnapshot || isNewerRelease(installedSnapshot, targetRelease))
+        ) {
+          mergeAvailableUpdate(targetRelease);
+          queueAutoUpdatePrompt(targetRelease, 'available');
         }
       }
     });
@@ -3418,7 +3552,8 @@ export default function App() {
 
     const handleUpdateDeepLink = (url: string | null | undefined) => {
       if (!isMounted || !url || !url.startsWith('com.sonarypro.app://update')) return;
-      hasAutoPromptedUpdateRef.current = true;
+      pendingAutoUpdatePromptKeyRef.current = null;
+      setPendingAutoUpdatePrompt(false);
       void Promise.all([
         installedSnapshot ? Promise.resolve(installedSnapshot) : getInstalledAppVersion().catch(() => null),
         getUpdateDownloadState().catch(() => IDLE_UPDATE_DOWNLOAD_STATE),
@@ -3430,6 +3565,8 @@ export default function App() {
             setInstalledAppVersion(info);
           }
           applyUpdateDownloadState(state, info);
+          const target = releaseFromDownloadState(state) ?? availableUpdateRef.current;
+          markUpdatePrompted(target, state);
           setAutoInstallUpdateOnOpen(true);
           setIsUpdateModalVisible(true);
         })
@@ -3475,6 +3612,7 @@ export default function App() {
         clearTimeout(t);
       }
       clearPostPlayQueueTimer();
+      clearSilentGraceFallbackTimer();
       unsubscribeExternalImport();
       unsubscribeUpdateDownload();
       unsubProviderState();
@@ -3995,6 +4133,7 @@ export default function App() {
         return;
       }
       if (availableUpdate && openModal) {
+        markUpdatePrompted(availableUpdate);
         setUpdateCheckError(null);
         setIsUpdateModalVisible(true);
         return;
@@ -4009,7 +4148,7 @@ export default function App() {
         setInstalledAppVersion(res.installed);
         if (res.status === 'update_available') {
           needsUpdateCheckOnReconnectRef.current = false;
-          hasAutoPromptedUpdateRef.current = true;
+          markUpdatePrompted(res.release);
           setAvailableUpdate(res.release);
           setUpdateCheckError(null);
           setIsUpdateModalVisible(true);
@@ -4032,7 +4171,7 @@ export default function App() {
         setIsCheckingUpdates(false);
       }
     },
-    [availableUpdate, isCheckingUpdates, showToast]
+    [availableUpdate, isCheckingUpdates, markUpdatePrompted, showToast]
   );
 
   refreshExternalImportPlaylistsRef.current = () => {
@@ -4196,15 +4335,24 @@ export default function App() {
 
   useEffect(() => {
     if (!pendingAutoUpdatePrompt || hasOtherModalOpen) return;
+    const pendingKey = pendingAutoUpdatePromptKeyRef.current;
     if (
       !availableUpdate ||
       updateDownloadStatusRef.current === 'downloading' ||
       isUpdateModalVisible
     ) {
+      pendingAutoUpdatePromptKeyRef.current = null;
       setPendingAutoUpdatePrompt(false);
       return;
     }
+    pendingAutoUpdatePromptKeyRef.current = null;
     setPendingAutoUpdatePrompt(false);
+    if (pendingKey && lastAutoPromptedKeyRef.current === pendingKey) {
+      return;
+    }
+    if (pendingKey) {
+      lastAutoPromptedKeyRef.current = pendingKey;
+    }
     setIsUpdateModalVisible(true);
   }, [pendingAutoUpdatePrompt, hasOtherModalOpen, availableUpdate, isUpdateModalVisible]);
 

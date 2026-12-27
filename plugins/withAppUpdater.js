@@ -187,6 +187,13 @@ class SonaryUpdaterStateStore(context: Context) {
       .apply()
   }
 
+  fun clearAutoAttempt() {
+    prefs.edit()
+      .remove(KEY_LAST_AUTO_ATTEMPT_VERSION)
+      .remove(KEY_LAST_AUTO_ATTEMPT_AT)
+      .apply()
+  }
+
   fun getLastAutoAttemptVersion(): String? = prefs.getString(KEY_LAST_AUTO_ATTEMPT_VERSION, null)
 
   fun getLastAutoAttemptAt(): Long = prefs.getLong(KEY_LAST_AUTO_ATTEMPT_AT, 0L)
@@ -552,7 +559,7 @@ class SonaryUpdaterWorker(
       store.write(readyState)
       SonaryUpdaterEvents.emitState(readyState)
       notificationManager.cancel(NOTIFICATION_ID)
-      if (silent && SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, versionName, store)) {
+      if (silent && SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, readyState, store)) {
         SonaryUpdaterIdleInstallWorker.enqueue(applicationContext, 65L)
       } else if (!silent || !SonaryUpdaterEvents.isUiForeground) {
         SonaryUpdaterInstaller.postReadyNotification(applicationContext, versionName)
@@ -757,6 +764,7 @@ import java.security.MessageDigest
 
 object SonaryUpdaterInstaller {
   const val PLAYBACK_IDLE_GRACE_MS = 60_000L
+  const val SILENT_INSTALL_GRACE_MS = 10L * 60L * 1000L
   private const val MIN_VALID_APK_BYTES = 1024L * 1024L
   private const val INSTALL_RESULT_REQUEST_CODE = 4303
 
@@ -827,15 +835,18 @@ object SonaryUpdaterInstaller {
 
   fun isEligibleForSilentInstall(
     context: Context,
-    versionName: String?,
+    state: SonaryUpdaterState,
     store: SonaryUpdaterStateStore,
+    nowMs: Long = System.currentTimeMillis(),
   ): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
     if (!context.packageManager.canRequestPackageInstalls()) return false
-    val cleanVersion = SonaryUpdaterStateStore.normalizeVersion(versionName ?: "")
+    val cleanVersion = SonaryUpdaterStateStore.normalizeVersion(state.versionName ?: "")
     if (cleanVersion.isBlank()) return false
+    if (state.sha256.isNullOrBlank()) return false
     val blocked = store.getSilentInstallBlockedVersion()
     if (blocked != null && blocked.equals(cleanVersion, ignoreCase = true)) return false
+    if (state.updatedAt > 0L && (nowMs - state.updatedAt) >= SILENT_INSTALL_GRACE_MS) return false
     return true
   }
 
@@ -1027,12 +1038,21 @@ class SonaryUpdaterIdleInstallWorker(
       return@withContext Result.success()
     }
 
-    if (!SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, state.versionName, store)) {
+    val now = System.currentTimeMillis()
+    val cleanVersion = SonaryUpdaterStateStore.normalizeVersion(state.versionName ?: "")
+    val alreadyBlocked = !state.silentInstallBlockedVersion.isNullOrBlank() &&
+      state.silentInstallBlockedVersion.equals(cleanVersion, ignoreCase = true)
+
+    if (!SonaryUpdaterInstaller.isEligibleForSilentInstall(applicationContext, state, store, now)) {
+      if (cleanVersion.isNotBlank() && !alreadyBlocked) {
+        triggerUserFallback(state)
+      }
       return@withContext Result.success()
     }
 
-    if (!SonaryUpdaterInstaller.isDeviceIdleForSilentUpdate(applicationContext, store)) {
+    if (!SonaryUpdaterInstaller.isDeviceIdleForSilentUpdate(applicationContext, store, now)) {
       return@withContext if (runAttemptCount >= MAX_RETRY_ATTEMPTS) {
+        triggerUserFallback(state)
         Result.success()
       } else {
         Result.retry()
@@ -1041,25 +1061,31 @@ class SonaryUpdaterIdleInstallWorker(
 
     val committed = SonaryUpdaterInstaller.commitSilentInstall(applicationContext, state)
     if (!committed) {
-      store.setSilentInstallBlockedVersion(state.versionName)
-      val updated = store.read().copy(updatedAt = System.currentTimeMillis())
-      store.write(updated)
-      SonaryUpdaterEvents.emitState(updated)
-      SonaryUpdaterInstaller.postReadyNotification(applicationContext, state.versionName)
+      triggerUserFallback(state)
       return@withContext Result.failure()
     }
 
     return@withContext Result.success()
   }
 
+  private fun triggerUserFallback(state: SonaryUpdaterState) {
+    store.setSilentInstallBlockedVersion(state.versionName)
+    val updated = store.read().copy(updatedAt = System.currentTimeMillis())
+    if (updated.status == "ready") {
+      store.write(updated)
+      SonaryUpdaterEvents.emitState(updated)
+      SonaryUpdaterInstaller.postReadyNotification(applicationContext, state.versionName)
+    }
+  }
+
   companion object {
     const val UNIQUE_WORK_NAME = "sonary_app_update_idle_install"
-    private const val MAX_RETRY_ATTEMPTS = 16
+    private const val MAX_RETRY_ATTEMPTS = 3
 
     fun enqueue(context: Context, initialDelaySeconds: Long = 65L) {
       val request = OneTimeWorkRequestBuilder<SonaryUpdaterIdleInstallWorker>()
         .setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.MINUTES)
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 3L, TimeUnit.MINUTES)
         .build()
       WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
         UNIQUE_WORK_NAME,
@@ -1259,7 +1285,7 @@ class SonaryUpdaterModule(
         !current.localUri.isNullOrBlank() &&
         SonaryUpdaterInstaller.isEligibleForSilentInstall(
           reactApplicationContext,
-          current.versionName,
+          current,
           store,
         )
       ) {
@@ -1277,7 +1303,7 @@ class SonaryUpdaterModule(
         !current.localUri.isNullOrBlank() &&
         SonaryUpdaterInstaller.isEligibleForSilentInstall(
           reactApplicationContext,
-          current.versionName,
+          current,
           store,
         )
       ) {
@@ -1545,7 +1571,11 @@ class SonaryUpdaterModule(
           val exists = !uri.isNullOrBlank() && resolveLocalFile(uri).let { it.exists() && it.length() > 0L }
           if (!exists) {
             store.clear()
-            promise.resolve(SonaryUpdaterState(status = "idle").toWritableMap())
+            store.clearAutoAttempt()
+            val evictedMap = SonaryUpdaterState(status = "idle").toWritableMap().apply {
+              putBoolean("cacheEvicted", true)
+            }
+            promise.resolve(evictedMap)
             return@execute
           }
         } else if (current.status == "downloading" && !SonaryUpdaterEvents.isWorkerRunning) {
