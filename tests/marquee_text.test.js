@@ -91,6 +91,46 @@ test('MarqueeText: animates strictly when active and text overflows container, u
     );
   });
   assert.strictEqual(activeTree.root.findAllByType('Text').length, 1);
+
+  // 5. Transitioning active false -> true with containerStyle remounts container View (fresh onLayout on Android) and animates
+  let toggledTree;
+  await actAsync(async () => {
+    toggledTree = renderer.create(
+      React.createElement(
+        MarqueeText,
+        { active: false, containerStyle: { flexShrink: 1, minWidth: 0 } },
+        'VIBES DON’T LIE - A COLORS SHOW'
+      )
+    );
+  });
+  const inactiveContainer = toggledTree.root.findAllByType('View')[0];
+  assert.strictEqual(inactiveContainer.props.onLayout, undefined);
+
+  await actAsync(async () => {
+    toggledTree.update(
+      React.createElement(
+        MarqueeText,
+        { active: true, containerStyle: { flexShrink: 1, minWidth: 0 } },
+        'VIBES DON’T LIE - A COLORS SHOW'
+      )
+    );
+  });
+  const activeContainer = toggledTree.root.findAllByType('View')[0];
+  assert.notStrictEqual(
+    activeContainer,
+    inactiveContainer,
+    'Switching active false -> true must mount a fresh View so Android fires onLayout'
+  );
+  const toggledProbe = toggledTree.root.findAllByType('Text')[1];
+  await actAsync(async () => {
+    activeContainer.props.onLayout({ nativeEvent: { layout: { width: 220 } } });
+    toggledProbe.props.onLayout({ nativeEvent: { layout: { width: 390 } } });
+  });
+  assert.strictEqual(
+    toggledTree.root.findAllByType('Text').length,
+    4,
+    'Toggling active false -> true with containerStyle must animate overflowing title'
+  );
 });
 
 test('MarqueeText integration: active track title & artist wire MarqueeText across Player, MiniPlayer, TrackCard, QuickPicks and PlaylistDetailModal', async () => {
@@ -241,8 +281,10 @@ test('MarqueeText integration: active track title & artist wire MarqueeText acro
     );
   });
   const npMarquees = npTree.root.findAllByType(MarqueeText);
-  assert.ok(npMarquees.length >= 2);
-  assert.ok(npMarquees.every((m) => m.props.active === true));
+  const activeNpMarquees = npMarquees.filter((m) => m.props.active === true);
+  assert.strictEqual(activeNpMarquees.length, 2, 'Only Hero title & artist marquees stay active when expanded at top');
+  const heroTitleMarquee = npTree.root.findByProps({ testID: 'hero-title-cluster' }).findByType(MarqueeText);
+  assert.strictEqual(heroTitleMarquee.props.active, true);
 });
 
 test('TrackMetaRow & standardized rows: artist truncates/marquees on left while duration stays fixed on right', async () => {

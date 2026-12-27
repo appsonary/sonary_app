@@ -307,8 +307,87 @@ Module._load = function (request, parent, isMain) {
         return derivedRef.current;
       },
       useAnimatedReaction: () => {},
-      useAnimatedRef: () => ({ current: null }),
-      scrollTo: () => {},
+      useAnimatedRef: () => {
+        const ref = React.useRef(null);
+        if (!ref.current) {
+          const animatedRef = (node) => {
+            animatedRef.current = node;
+          };
+          animatedRef.current = null;
+          ref.current = animatedRef;
+        }
+        return ref.current;
+      },
+      scrollTo: (animatedRef, x, y, animated) => {
+        animatedRef?.current?.scrollTo?.({ x, y, animated });
+      },
+      useAnimatedScrollHandler: (handlers) => (event) => {
+        const payload = event?.nativeEvent ?? event;
+        if (typeof handlers === 'function') {
+          handlers(payload);
+        } else {
+          handlers?.onScroll?.(payload);
+        }
+      },
+      useFrameCallback: (callback, autostart = true) => {
+        const cbRef = React.useRef(callback);
+        cbRef.current = callback;
+        const intervalRef = React.useRef(null);
+        const firstTsRef = React.useRef(0);
+        const lastTsRef = React.useRef(0);
+        const controllerRef = React.useRef(null);
+
+        if (!controllerRef.current) {
+          const stop = () => {
+            if (intervalRef.current) {
+              clearInterval(intervalRef.current);
+              intervalRef.current = null;
+            }
+            firstTsRef.current = 0;
+            lastTsRef.current = 0;
+          };
+          controllerRef.current = {
+            callbackId: 1,
+            isActive: Boolean(autostart),
+            setActive: (active) => {
+              const next = Boolean(active);
+              controllerRef.current.isActive = next;
+              if (next) {
+                if (!intervalRef.current) {
+                  firstTsRef.current = Date.now();
+                  lastTsRef.current = firstTsRef.current;
+                  intervalRef.current = setInterval(() => {
+                    const now = Date.now();
+                    const dt = Math.max(16, now - lastTsRef.current);
+                    lastTsRef.current = now;
+                    cbRef.current({
+                      timestamp: now,
+                      timeSincePreviousFrame: dt,
+                      timeSinceFirstFrame: now - firstTsRef.current,
+                    });
+                  }, 16);
+                  if (typeof intervalRef.current.unref === 'function') {
+                    intervalRef.current.unref();
+                  }
+                }
+              } else {
+                stop();
+              }
+            },
+          };
+        }
+
+        React.useEffect(() => {
+          if (autostart) {
+            controllerRef.current.setActive(true);
+          }
+          return () => {
+            controllerRef.current.setActive(false);
+          };
+        }, [autostart]);
+
+        return controllerRef.current;
+      },
       cancelAnimation: () => {},
       runOnJS: (fn) => (...args) => fn(...args),
       runOnUI: (fn) => (...args) => fn(...args),

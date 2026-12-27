@@ -218,11 +218,13 @@ test('Animation UI-thread audit: zero useNativeDriver: false, isolated useProgre
     ) && nowPlayingSrc.includes('stableQueueKeysRef'),
     'Queue drop must commit basePositionsSV atomically on UI thread in onEnd and keep React DOM order fixed'
   );
+  const ambientGlowIdx = nowPlayingSrc.indexOf('<AmbientGlowBackground');
+  const ambientGlowWrapperStart = nowPlayingSrc.lastIndexOf('<Animated.View', ambientGlowIdx);
+  const ambientGlowSnippet = nowPlayingSrc.slice(ambientGlowWrapperStart, ambientGlowIdx + 40);
   assert.ok(
-    /renderToHardwareTextureAndroid=\{\s*!isQueueSheetVisible\s*&&\s*!showContextMenu(?:\s*&&\s*!isArtistPickerVisible)?\s*\}/.test(
-      nowPlayingSrc
-    ),
-    'NowPlayingModal must cache static AmbientGlowBackground layer in a hardware texture when sheets are closed'
+    /renderToHardwareTextureAndroid(?:=\{true\})?/.test(ambientGlowSnippet) &&
+      !ambientGlowSnippet.includes('!isQueueSheetVisible'),
+    'NowPlayingModal must keep static AmbientGlowBackground layer cached in a hardware texture even while sheets are open'
   );
   const modalContentSnippet = nowPlayingSrc.slice(
     nowPlayingSrc.indexOf('styles.modalContentWrapper') - 140,
@@ -563,20 +565,53 @@ test('Perf regression: player-scroll-reading-surface stays outside AmbientGlowBa
       'player-scroll-reading-surface must still render as sibling outside the HW layer'
     );
 
-    // Collapsed persistentMode: Skia Canvas remains pre-warmed (zero black flash) while Hero MarqueeText pauses
+    // Collapsed persistentMode: Skia Canvas remains pre-warmed, Hero & Sticky marquees pause, only visible compactMiniBar runs
     assert.strictEqual(
       root.findAllByType('SkiaCanvas').length,
       1,
       'Skia Canvas must stay pre-warmed in persistentMode to prevent black flash on open/drag'
     );
-    const collapsedMarquees = root.findAllByType(MarqueeText);
-    assert.ok(collapsedMarquees.length >= 2, 'Hero MarqueeText instances must exist');
+    const heroTitleCollapsed = root.findByProps({ testID: 'hero-title-cluster' }).findByType(MarqueeText);
+    const miniBarCollapsedMarquees = root
+      .findByProps({ testID: 'player-morph-mini-bar' })
+      .findAllByType(MarqueeText);
+    const stickyCollapsedMarquees = root
+      .findByProps({ testID: 'player-sticky-collapsed-header' })
+      .findAllByType(MarqueeText);
+    assert.strictEqual(heroTitleCollapsed.props.active, false, 'Hero MarqueeText must pause when collapsed');
     assert.ok(
-      collapsedMarquees.every((m) => m.props.active === false),
-      'Hero MarqueeText must disable loops when persistentMode player is collapsed'
+      miniBarCollapsedMarquees.length === 2 && miniBarCollapsedMarquees.every((m) => m.props.active === true),
+      'Visible compactMiniBar MarqueeText must run when collapsed and idle'
+    );
+    assert.ok(
+      stickyCollapsedMarquees.length === 2 && stickyCollapsedMarquees.every((m) => m.props.active === false),
+      'Hidden sticky header MarqueeText must pause when collapsed'
     );
 
-    // Open persistentMode player at top -> Skia Canvas remains mounted and Hero MarqueeText activates
+    // Dragging mini-player -> all marquees pause during gesture
+    await renderer.act(async () => {
+      tree.update(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          persistentMode: true,
+          isModalActive: false,
+          isMiniDragging: true,
+          onClose: () => {},
+          track: sampleTrack,
+          isPlaying: true,
+          isBuffering: false,
+          onTogglePlay: () => {},
+          onSkipNext: () => {},
+          onSkipPrevious: () => {},
+        })
+      );
+    });
+    assert.ok(
+      root.findAllByType(MarqueeText).every((m) => m.props.active === false),
+      'All MarqueeText loops must pause while dragging mini-player'
+    );
+
+    // Open persistentMode player at top -> Skia Canvas remains mounted, Hero activates, compactMiniBar & Sticky pause
     await renderer.act(async () => {
       tree.update(
         React.createElement(NowPlayingModal, {
@@ -599,10 +634,21 @@ test('Perf regression: player-scroll-reading-surface stays outside AmbientGlowBa
       1,
       'Skia Canvas must remain mounted when persistentMode player opens'
     );
-    const expandedMarquees = root.findAllByType(MarqueeText);
+    const heroTitleExpanded = root.findByProps({ testID: 'hero-title-cluster' }).findByType(MarqueeText);
+    const miniBarExpandedMarquees = root
+      .findByProps({ testID: 'player-morph-mini-bar' })
+      .findAllByType(MarqueeText);
+    const stickyExpandedMarquees = root
+      .findByProps({ testID: 'player-sticky-collapsed-header' })
+      .findAllByType(MarqueeText);
+    assert.strictEqual(heroTitleExpanded.props.active, true, 'Hero MarqueeText must be active when expanded at top');
     assert.ok(
-      expandedMarquees.every((m) => m.props.active === true),
-      'Hero MarqueeText must be active when persistentMode player is open at top'
+      miniBarExpandedMarquees.every((m) => m.props.active === false),
+      'Hidden compactMiniBar MarqueeText must pause when expanded'
+    );
+    assert.ok(
+      stickyExpandedMarquees.every((m) => m.props.active === false),
+      'Hidden sticky header MarqueeText must pause at top'
     );
   } finally {
     await renderer.act(async () => {
@@ -799,6 +845,56 @@ test('Perf regression: downloadProgress updates do not re-render non-downloading
       tree.unmount();
     });
   }
+});
+
+test('Queue drag auto-scroll runs on UI thread via useFrameCallback + reanimatedScrollTo + useAnimatedScrollHandler and culls off-screen neighbor springs', () => {
+  const rootDir = path.resolve(__dirname, '..');
+  const nowPlayingSrc = fs.readFileSync(
+    path.join(rootDir, 'components', 'NowPlayingModal.tsx'),
+    'utf8'
+  );
+
+  assert.ok(
+    nowPlayingSrc.includes('const AnimatedGHScrollView = Reanimated.createAnimatedComponent(GHScrollView);'),
+    'NowPlayingModal must define module-level AnimatedGHScrollView for UI-thread scrollTo and scroll handler'
+  );
+  assert.ok(
+    nowPlayingSrc.includes('useFrameCallback(') &&
+      nowPlayingSrc.includes('reanimatedScrollTo(queueScrollRef, 0, nextScrollY, false)') &&
+      nowPlayingSrc.includes('useAnimatedScrollHandler('),
+    'Queue auto-scroll must run via useFrameCallback + reanimatedScrollTo and track scroll via useAnimatedScrollHandler'
+  );
+  assert.strictEqual(
+    nowPlayingSrc.includes('queueAutoScrollRafRef'),
+    false,
+    'Legacy JS requestAnimationFrame queue auto-scroll ref must be removed'
+  );
+  assert.strictEqual(
+    nowPlayingSrc.includes('triggerQueueEdgeAutoScroll'),
+    false,
+    'Legacy JS triggerQueueEdgeAutoScroll handler must be removed'
+  );
+  assert.strictEqual(
+    nowPlayingSrc.includes('edgeActiveSV'),
+    false,
+    'Stuck-prone edgeActiveSV latch must be removed'
+  );
+
+  const animatedRowStart = nowPlayingSrc.indexOf('const animatedRowStyle = useAnimatedStyle(');
+  const animatedRowEnd = nowPlayingSrc.indexOf('const dragSurfaceAnimatedStyle =', animatedRowStart);
+  const animatedRowSnippet = nowPlayingSrc.slice(animatedRowStart, animatedRowEnd);
+  const animatedRowCode = animatedRowSnippet.replace(/\/\/[^\n]*/g, '');
+  assert.ok(
+    animatedRowCode.includes('reanimatedWithSpring(neighborTargetY.value, QUEUE_NEIGHBOR_SPRING)'),
+    'QueueTrackRow animatedRowStyle must isolate neighbor spring updates behind neighborTargetY'
+  );
+  assert.strictEqual(
+    animatedRowCode.includes('currentScrollYSV') ||
+      animatedRowCode.includes('scrollDeltaSV') ||
+      animatedRowCode.includes('scrollStartSV'),
+    false,
+    'QueueTrackRow animatedRowStyle must not subscribe to scroll SharedValues (prevents 120Hz worklet wakeups across all rows)'
+  );
 });
 
 

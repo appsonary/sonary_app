@@ -67,9 +67,17 @@ export const MarqueeText: React.FC<MarqueeTextProps> = ({
   const loopSpan = renderedTextWidth + gap;
 
   useEffect(() => {
+    if (!active) {
+      setContainerWidth(0);
+      setTextWidth(0);
+      translateX.setValue(0);
+    }
+  }, [active, translateX]);
+
+  useEffect(() => {
     setTextWidth(0);
     translateX.setValue(0);
-  }, [text, active, translateX]);
+  }, [text, translateX]);
 
   useEffect(() => {
     animRef.current?.stop();
@@ -127,7 +135,7 @@ export const MarqueeText: React.FC<MarqueeTextProps> = ({
   if (!active) {
     if (containerStyle) {
       return (
-        <View style={[styles.container, containerStyle]}>
+        <View key="marquee-inactive" style={[styles.container, containerStyle]}>
           <Text style={style} numberOfLines={1} ellipsizeMode="tail">
             {text}
           </Text>
@@ -142,7 +150,11 @@ export const MarqueeText: React.FC<MarqueeTextProps> = ({
   }
 
   return (
-    <View style={[styles.container, containerStyle]} onLayout={handleContainerLayout}>
+    <View
+      key="marquee-active"
+      style={[styles.container, containerStyle]}
+      onLayout={handleContainerLayout}
+    >
       <Text
         style={shouldAnimate ? [flatStyle, styles.hiddenPlaceholder] : style}
         numberOfLines={1}

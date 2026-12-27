@@ -29,10 +29,15 @@ import {
 import Reanimated, {
   cancelAnimation,
   runOnJS,
+  scrollTo as reanimatedScrollTo,
+  useAnimatedRef,
+  useAnimatedScrollHandler,
   useAnimatedStyle,
   useDerivedValue,
+  useFrameCallback,
   useSharedValue,
   withSpring as reanimatedWithSpring,
+  type FrameInfo,
   type SharedValue,
 } from 'react-native-reanimated';
 import { Track, useProgress } from 'react-native-track-player';
@@ -142,6 +147,7 @@ const QUEUE_NEIGHBOR_SPRING = { damping: 28, stiffness: 280, mass: 0.85, oversho
 const QUEUE_LIFT_SPRING = { damping: 24, stiffness: 360, mass: 0.7, overshootClamping: true };
 const QUEUE_SETTLE_SPRING = { damping: 28, stiffness: 320, mass: 0.75, overshootClamping: true };
 const QUEUE_SWAP_HYSTERESIS = 0.55;
+const AnimatedGHScrollView = Reanimated.createAnimatedComponent(GHScrollView);
 const STICKY_HEADER_BAR_HEIGHT = 64;
 const STICKY_THUMB_SIZE = 48;
 const SMOOTH_CURVE_SAMPLES = [0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 1];
@@ -667,13 +673,9 @@ interface QueueTrackRowProps {
   lastDropCommittedSV: SharedValue<boolean>;
   listLengthSV: SharedValue<number>;
   scrollDeltaSV: SharedValue<number>;
-  scrollViewportHeightSV: SharedValue<number>;
-  maxScrollYSV: SharedValue<number>;
   scrollStartSV: SharedValue<number>;
   currentScrollYSV: SharedValue<number>;
   onStartDrag: (idx: number, key: string) => void;
-  onEdgeAutoScroll: (translationY: number) => void;
-  onStopAutoScroll: () => void;
   onEndDrag: (commit: boolean, translationY: number, fromIdx?: number, toIdx?: number) => void;
   onSelectTrack: (track: Track, index: number) => void;
   onMoveTrack?: (fromIndex: number, toIndex: number) => void;
@@ -724,6 +726,42 @@ function computeReorderedPositions(
   return next;
 }
 
+function computeEdgeAutoScrollVelocity(
+  fromIdx: number,
+  startScrollY: number,
+  currentScrollY: number,
+  translationY: number,
+  viewportH: number,
+  maxScrollY: number
+): number {
+  'worklet';
+  if (fromIdx < 0 || maxScrollY <= 0 || viewportH <= 0) return 0;
+  const edgeZone = Math.min(QUEUE_ROW_HEIGHT * 1.1, viewportH * 0.28);
+  const rowTop = fromIdx * QUEUE_ROW_HEIGHT - startScrollY + translationY;
+  const rowBottom = rowTop + QUEUE_ROW_HEIGHT;
+
+  if (
+    rowTop < edgeZone &&
+    currentScrollY > 0 &&
+    (translationY < -4 || currentScrollY > startScrollY)
+  ) {
+    const intensity = Math.min(1, Math.max(0, (edgeZone - rowTop) / edgeZone));
+    return -(130 + 500 * intensity * intensity);
+  }
+  if (
+    rowBottom > viewportH - edgeZone &&
+    currentScrollY < maxScrollY &&
+    (translationY > 4 || currentScrollY < startScrollY)
+  ) {
+    const intensity = Math.min(
+      1,
+      Math.max(0, (rowBottom - (viewportH - edgeZone)) / edgeZone)
+    );
+    return 130 + 500 * intensity * intensity;
+  }
+  return 0;
+}
+
 const isQueueSwipe = (touch: { x: number; y: number; moved: boolean } | null, evt?: any) => {
   const { pageX, pageY } = evt?.nativeEvent ?? {};
   return Boolean(
@@ -759,13 +797,9 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     lastDropCommittedSV,
     listLengthSV,
     scrollDeltaSV,
-    scrollViewportHeightSV,
-    maxScrollYSV,
     scrollStartSV,
     currentScrollYSV,
     onStartDrag,
-    onEdgeAutoScroll,
-    onStopAutoScroll,
     onEndDrag,
     onSelectTrack,
     onMoveTrack,
@@ -780,7 +814,6 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         !/^https?:\/\//i.test(qTrack.url));
     const isQueueItemUnavailableOffline =
       isOnlinePlaybackUnavailable && !isLocalQueueTrack && !isDownloaded;
-    const edgeActiveSV = useSharedValue(false);
     const rowIdxSV = useSharedValue(qIdx);
     const rowEpochSV = useSharedValue(rowEpoch);
     const artworkSource = useMemo(
@@ -890,7 +923,8 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
             cancelAnimation(liftProgressSV);
             const base = basePositionsSV.value;
             const idx = base[rowKey] !== undefined ? base[rowKey] : rowIdxSV.value;
-            edgeActiveSV.value = false;
+            scrollStartSV.value = currentScrollYSV.value;
+            scrollDeltaSV.value = 0;
             settleKeySV.value = '';
             settleOffsetYSV.value = 0;
             lastDropCommittedSV.value = false;
@@ -925,34 +959,6 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
             if (nextTarget !== dragTargetIdxSV.value) {
               dragTargetIdxSV.value = nextTarget;
             }
-
-            const maxScrollY = maxScrollYSV.value;
-            if (maxScrollY > 0) {
-              const viewportH = scrollViewportHeightSV.value;
-              const edgeZone = Math.min(QUEUE_ROW_HEIGHT * 1.1, viewportH * 0.28);
-              const startScrollY = scrollStartSV.value;
-              const currentScrollY = currentScrollYSV.value;
-              const rowTop = fromIdx * QUEUE_ROW_HEIGHT - startScrollY + evt.translationY;
-              const rowBottom = rowTop + QUEUE_ROW_HEIGHT;
-              const atTopEdge =
-                rowTop < edgeZone &&
-                currentScrollY > 0 &&
-                (evt.translationY < -4 || currentScrollY > startScrollY);
-              const atBottomEdge =
-                rowBottom > viewportH - edgeZone &&
-                currentScrollY < maxScrollY &&
-                (evt.translationY > 4 || currentScrollY < startScrollY);
-
-              if (atTopEdge || atBottomEdge) {
-                if (!edgeActiveSV.value) {
-                  edgeActiveSV.value = true;
-                  runOnJS(onEdgeAutoScroll)(evt.translationY);
-                }
-              } else if (edgeActiveSV.value) {
-                edgeActiveSV.value = false;
-                runOnJS(onStopAutoScroll)();
-              }
-            }
           })
           .onEnd((evt) => {
             'worklet';
@@ -963,7 +969,6 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
               positionsSV.value = computeReorderedPositions(basePositionsSV.value, rowKey, fromIdx, toIdx);
               basePositionsSV.value = { ...positionsSV.value };
             }
-            edgeActiveSV.value = false;
             const targetOffsetY = didCommit ? (toIdx - fromIdx) * QUEUE_ROW_HEIGHT : 0;
             const residualY = dragOffsetYSV.value - targetOffsetY;
             lastDropCommittedSV.value = didCommit;
@@ -987,7 +992,6 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
           .onFinalize((_evt, success) => {
             'worklet';
             if (!success) {
-              edgeActiveSV.value = false;
               const residualY = dragOffsetYSV.value;
               lastDropCommittedSV.value = false;
               settleKeySV.value = rowKey;
@@ -1025,14 +1029,9 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         lastDropCommittedSV,
         listLengthSV,
         scrollDeltaSV,
-        scrollViewportHeightSV,
-        maxScrollYSV,
         scrollStartSV,
         currentScrollYSV,
-        edgeActiveSV,
         onStartDrag,
-        onEdgeAutoScroll,
-        onStopAutoScroll,
         onEndDrag,
       ]
     );
@@ -1201,8 +1200,6 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     prev.qTrack.artist === next.qTrack.artist &&
     prev.qTrack.artwork === next.qTrack.artwork &&
     prev.onStartDrag === next.onStartDrag &&
-    prev.onEdgeAutoScroll === next.onEdgeAutoScroll &&
-    prev.onStopAutoScroll === next.onStopAutoScroll &&
     prev.onEndDrag === next.onEndDrag &&
     prev.onSelectTrack === next.onSelectTrack &&
     prev.onMoveTrack === next.onMoveTrack &&
@@ -1656,15 +1653,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
   const lyricsScrubberPanRef = useRef<any>(null);
   const draggingQueueIdxRef = useRef<number | null>(null);
   const draggingQueueKeyRef = useRef<string>('');
-  const queueScrollRef = useRef<any>(null);
-  const queueScrollOffsetRef = useRef(0);
+  const queueScrollRef = useAnimatedRef<any>();
   const queueListHeightRef = useRef(0);
   const queueContentHeightRef = useRef(0);
-  const queueDragStartScrollYRef = useRef(0);
-  const queueDragTranslationYRef = useRef(0);
-  const queueAutoScrollRafRef = useRef<number | null>(null);
-  const queueAutoScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const queueAutoScrollLastTsRef = useRef<number>(0);
   const queueBasePositionsEpochSV = useSharedValue<number>(0);
   const queueBasePositionsSV = useSharedValue<Record<string, number>>({});
   const queuePositionsSV = useSharedValue<Record<string, number>>({});
@@ -1780,18 +1771,6 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     return stableQueueOrder.map((key) => keyedQueueMap.get(key)!);
   }, [isQueueSheetVisible, displayedQueue, optimisticQueueMove, queue]);
 
-  const stopQueueAutoScroll = useCallback(() => {
-    if (queueAutoScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(queueAutoScrollRafRef.current);
-      queueAutoScrollRafRef.current = null;
-    }
-    if (queueAutoScrollTimerRef.current) {
-      clearTimeout(queueAutoScrollTimerRef.current);
-      queueAutoScrollTimerRef.current = null;
-    }
-    queueAutoScrollLastTsRef.current = 0;
-  }, []);
-
   const getQueueScrollBounds = useCallback((listLen: number) => {
     const viewportH =
       queueListHeightRef.current > 0
@@ -1811,62 +1790,89 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     return { viewportH, maxScrollY };
   }, [queueMaxScrollYSV, queueViewportHeightSV]);
 
-  const readCachedQueueScrollBounds = useCallback((listLen: number) => {
-    const viewportH =
-      queueListHeightRef.current > 0
-        ? queueListHeightRef.current
-        : Math.min(SCREEN_HEIGHT * 0.42, listLen * QUEUE_ROW_HEIGHT);
-    const contentH =
-      queueContentHeightRef.current > 0
-        ? queueContentHeightRef.current
-        : listLen * QUEUE_ROW_HEIGHT + 12;
-    return { viewportH, maxScrollY: Math.max(0, contentH - viewportH) };
-  }, []);
-
-  const getQueueAutoScrollVelocity = useCallback(
-    (translationY: number, listLen: number) => {
-      const fromIdx = draggingQueueIdxRef.current;
-      if (fromIdx === null || listLen <= 1) return 0;
-      const { viewportH, maxScrollY } = readCachedQueueScrollBounds(listLen);
-      if (maxScrollY <= 0) return 0;
-      const startScrollY = queueDragStartScrollYRef.current;
-      const currentScrollY = queueScrollOffsetRef.current;
-      const edgeZone = Math.min(QUEUE_ROW_HEIGHT * 1.1, viewportH * 0.28);
-      const rowTopInViewport = fromIdx * QUEUE_ROW_HEIGHT - startScrollY + translationY;
-      const rowBottomInViewport = rowTopInViewport + QUEUE_ROW_HEIGHT;
-
-      if (
-        rowTopInViewport < edgeZone &&
-        currentScrollY > 0 &&
-        (translationY < -4 || currentScrollY > startScrollY)
-      ) {
-        const intensity = Math.min(1, Math.max(0, (edgeZone - rowTopInViewport) / edgeZone));
-        return -(130 + 500 * intensity * intensity);
+  const queueScrollHandler = useAnimatedScrollHandler({
+    onScroll: (event) => {
+      if (!activeQueueDragKeySV.value) {
+        queueCurrentScrollYSV.value = event.contentOffset.y;
       }
-      if (
-        rowBottomInViewport > viewportH - edgeZone &&
-        currentScrollY < maxScrollY &&
-        (translationY > 4 || currentScrollY < startScrollY)
-      ) {
-        const intensity = Math.min(
-          1,
-          Math.max(0, (rowBottomInViewport - (viewportH - edgeZone)) / edgeZone)
-        );
-        return 130 + 500 * intensity * intensity;
-      }
-      return 0;
     },
-    [readCachedQueueScrollBounds]
+  });
+
+  const queueAutoScrollStep = useCallback(
+    (frameInfo: FrameInfo) => {
+      'worklet';
+      const fromIdx = activeQueueDragIdxSV.value;
+      const listLen = queueListLengthSV.value;
+      if (!activeQueueDragKeySV.value || fromIdx < 0 || listLen <= 1) {
+        return;
+      }
+      const startScrollY = queueScrollStartSV.value;
+      const currentScrollY = queueCurrentScrollYSV.value;
+      const liveTranslationY = queueDragTranslationYSV.value;
+      const viewportH = queueViewportHeightSV.value;
+      const maxScrollY = queueMaxScrollYSV.value;
+      const velocityPxPerSec = computeEdgeAutoScrollVelocity(
+        fromIdx,
+        startScrollY,
+        currentScrollY,
+        liveTranslationY,
+        viewportH,
+        maxScrollY
+      );
+      if (velocityPxPerSec === 0) return;
+
+      const rawDt = frameInfo.timeSincePreviousFrame ?? 16.67;
+      const dtSec = Math.min(32, Math.max(4, rawDt)) / 1000;
+      const nextScrollY = Math.max(
+        0,
+        Math.min(maxScrollY, currentScrollY + velocityPxPerSec * dtSec)
+      );
+      if (Math.abs(nextScrollY - currentScrollY) < 0.01) return;
+
+      queueCurrentScrollYSV.value = nextScrollY;
+      const scrollDelta = nextScrollY - startScrollY;
+      queueScrollDeltaSV.value = scrollDelta;
+      reanimatedScrollTo(queueScrollRef, 0, nextScrollY, false);
+
+      const minY = -fromIdx * QUEUE_ROW_HEIGHT;
+      const maxY = (listLen - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
+      const clampedY = Math.max(minY, Math.min(maxY, liveTranslationY + scrollDelta));
+      queueDragOffsetYSV.value = clampedY;
+      const nextTarget = computeDragTargetIndex(
+        fromIdx,
+        queueDragTargetIdxSV.value,
+        clampedY,
+        listLen
+      );
+      if (nextTarget !== queueDragTargetIdxSV.value) {
+        queueDragTargetIdxSV.value = nextTarget;
+      }
+    },
+    [
+      activeQueueDragIdxSV,
+      activeQueueDragKeySV,
+      queueCurrentScrollYSV,
+      queueDragOffsetYSV,
+      queueDragTargetIdxSV,
+      queueDragTranslationYSV,
+      queueListLengthSV,
+      queueMaxScrollYSV,
+      queueScrollDeltaSV,
+      queueScrollRef,
+      queueScrollStartSV,
+      queueViewportHeightSV,
+    ]
   );
 
+  const queueAutoScrollFrameCallback = useFrameCallback(queueAutoScrollStep, false);
+
   const resetQueueDrag = useCallback(() => {
-    stopQueueAutoScroll();
+    queueAutoScrollFrameCallback.setActive(false);
     cancelAnimation(queueSettleOffsetYSV);
     cancelAnimation(queueLiftProgressSV);
     draggingQueueIdxRef.current = null;
     draggingQueueKeyRef.current = '';
     lastDragReorderedKeysRef.current = null;
-    queueDragTranslationYRef.current = 0;
     activeQueueDragKeySV.value = '';
     activeQueueDragIdxSV.value = -1;
     queueDragTargetIdxSV.value = -1;
@@ -1882,6 +1888,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
   }, [
     activeQueueDragKeySV,
     activeQueueDragIdxSV,
+    queueAutoScrollFrameCallback,
     queueBasePositionsSV,
     queueDragOffsetYSV,
     queueDragTargetIdxSV,
@@ -1890,120 +1897,21 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     queueLiftProgressSV,
     queuePositionsSV,
     queueScrollDeltaSV,
+    queueScrollRef,
     queueSettleKeySV,
     queueSettleOffsetYSV,
-    stopQueueAutoScroll,
   ]);
 
   const startQueueDrag = useCallback(
     (idx: number, key: string) => {
-      stopQueueAutoScroll();
       draggingQueueIdxRef.current = idx;
       draggingQueueKeyRef.current = key;
-      const startY = queueScrollOffsetRef.current;
-      queueDragStartScrollYRef.current = startY;
-      queueDragTranslationYRef.current = 0;
       queueListLengthSV.value = displayedQueueRef.current.length;
       getQueueScrollBounds(displayedQueueRef.current.length);
-      queueScrollStartSV.value = startY;
-      queueCurrentScrollYSV.value = startY;
-      queueScrollDeltaSV.value = 0;
       queueScrollRef.current?.setNativeProps?.({ scrollEnabled: false });
+      queueAutoScrollFrameCallback.setActive(true);
     },
-    [
-      getQueueScrollBounds,
-      queueCurrentScrollYSV,
-      queueListLengthSV,
-      queueScrollDeltaSV,
-      queueScrollStartSV,
-      stopQueueAutoScroll,
-    ]
-  );
-
-  const triggerQueueEdgeAutoScroll = useCallback(
-    (translationY: number) => {
-      queueDragTranslationYRef.current = translationY;
-      const listLen = displayedQueueRef.current.length;
-      if (getQueueAutoScrollVelocity(translationY, listLen) === 0) {
-        stopQueueAutoScroll();
-        return;
-      }
-      if (queueAutoScrollRafRef.current !== null || queueAutoScrollTimerRef.current !== null) {
-        return;
-      }
-      queueAutoScrollLastTsRef.current = Date.now();
-      const stepFrame = () => {
-        queueAutoScrollRafRef.current = null;
-        queueAutoScrollTimerRef.current = null;
-        const activeList = displayedQueueRef.current;
-        const fromIdx = draggingQueueIdxRef.current;
-        const dragKey = draggingQueueKeyRef.current;
-        if (fromIdx === null || !dragKey || activeList.length <= 1) {
-          stopQueueAutoScroll();
-          return;
-        }
-        const liveTranslationY = queueDragTranslationYSV.value;
-        queueDragTranslationYRef.current = liveTranslationY;
-        const velocityPxPerSec = getQueueAutoScrollVelocity(liveTranslationY, activeList.length);
-        if (velocityPxPerSec === 0) {
-          stopQueueAutoScroll();
-          return;
-        }
-        const now = Date.now();
-        const dtSec = Math.min(32, Math.max(8, now - (queueAutoScrollLastTsRef.current || now - 16))) / 1000;
-        queueAutoScrollLastTsRef.current = now;
-        const { maxScrollY } = readCachedQueueScrollBounds(activeList.length);
-        const nextScrollY = Math.max(
-          0,
-          Math.min(maxScrollY, queueScrollOffsetRef.current + velocityPxPerSec * dtSec)
-        );
-        if (Math.abs(nextScrollY - queueScrollOffsetRef.current) < 0.01) {
-          stopQueueAutoScroll();
-          return;
-        }
-        queueScrollOffsetRef.current = nextScrollY;
-        const scrollDelta = nextScrollY - queueDragStartScrollYRef.current;
-        queueCurrentScrollYSV.value = nextScrollY;
-        queueScrollDeltaSV.value = scrollDelta;
-        queueScrollRef.current?.scrollTo?.({ y: nextScrollY, animated: false });
-
-        const minY = -fromIdx * QUEUE_ROW_HEIGHT;
-        const maxY = (activeList.length - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
-        const clampedY = Math.max(minY, Math.min(maxY, liveTranslationY + scrollDelta));
-        queueDragOffsetYSV.value = clampedY;
-        const nextTarget = computeDragTargetIndex(
-          fromIdx,
-          queueDragTargetIdxSV.value,
-          clampedY,
-          activeList.length
-        );
-        if (nextTarget !== queueDragTargetIdxSV.value) {
-          queueDragTargetIdxSV.value = nextTarget;
-        }
-
-        if (typeof requestAnimationFrame === 'function') {
-          queueAutoScrollRafRef.current = requestAnimationFrame(stepFrame);
-        } else {
-          queueAutoScrollTimerRef.current = setTimeout(stepFrame, 16);
-        }
-      };
-
-      if (typeof requestAnimationFrame === 'function') {
-        queueAutoScrollRafRef.current = requestAnimationFrame(stepFrame);
-      } else {
-        queueAutoScrollTimerRef.current = setTimeout(stepFrame, 16);
-      }
-    },
-    [
-      getQueueAutoScrollVelocity,
-      readCachedQueueScrollBounds,
-      queueCurrentScrollYSV,
-      queueDragOffsetYSV,
-      queueDragTargetIdxSV,
-      queueDragTranslationYSV,
-      queueScrollDeltaSV,
-      stopQueueAutoScroll,
-    ]
+    [getQueueScrollBounds, queueAutoScrollFrameCallback, queueListLengthSV, queueScrollRef]
   );
 
   const endQueueDrag = useCallback(
@@ -2013,7 +1921,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
           ? explicitFromIdx
           : draggingQueueIdxRef.current;
       const activeList = displayedQueueRef.current;
-      const scrollDelta = queueScrollOffsetRef.current - queueDragStartScrollYRef.current;
+      const scrollDelta = queueCurrentScrollYSV.value - queueScrollStartSV.value;
       let toIdx =
         explicitToIdx !== undefined && explicitToIdx >= 0 ? explicitToIdx : fromIdx;
       if (
@@ -2029,10 +1937,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       const didMove = commit && fromIdx !== null && toIdx !== null && fromIdx !== toIdx;
       if (!didMove || fromIdx === null || toIdx === null) {
         // Não chamar resetQueueDrag aqui para preservar o settle spring já iniciado na UI thread
-        stopQueueAutoScroll();
+        queueAutoScrollFrameCallback.setActive(false);
         draggingQueueIdxRef.current = null;
         draggingQueueKeyRef.current = '';
-        queueDragTranslationYRef.current = 0;
         queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
         return;
       }
@@ -2044,10 +1951,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       }
       reordered.splice(toIdx, 0, moved);
       // Posições já foram comitadas atomicamente no onEnd worklet na UI thread (zero reset aqui)
-      stopQueueAutoScroll();
+      queueAutoScrollFrameCallback.setActive(false);
       draggingQueueIdxRef.current = null;
       draggingQueueKeyRef.current = '';
-      queueDragTranslationYRef.current = 0;
       queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
       lastDragReorderedKeysRef.current = reordered.map((t, i) =>
         getQueueRowKey(t, i, reordered)
@@ -2055,7 +1961,14 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       setOptimisticQueueMove({ sourceQueue: queueRef.current, reordered });
       onMoveQueueTrack?.(fromIdx, toIdx);
     },
-    [onMoveQueueTrack, resetQueueDrag, stopQueueAutoScroll]
+    [
+      onMoveQueueTrack,
+      queueAutoScrollFrameCallback,
+      queueCurrentScrollYSV,
+      queueScrollRef,
+      queueScrollStartSV,
+      resetQueueDrag,
+    ]
   );
 
   useLayoutEffect(() => {
@@ -2200,7 +2113,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     setActivePlayerTab('upnext');
     setIsEditingQueue(false);
     isDismissingQueueRef.current = false;
-    queueScrollOffsetRef.current = 0;
+    queueCurrentScrollYSV.value = 0;
+    queueScrollStartSV.value = 0;
+    queueScrollDeltaSV.value = 0;
     resetQueueDrag();
     queueSheetTranslateY.setValue(SCREEN_HEIGHT);
     queueBackdropOpacity.setValue(0);
@@ -2209,7 +2124,10 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
   };
 
   useEffect(() => {
-    if (!isQueueSheetVisible) return;
+    if (!isQueueSheetVisible) {
+      queueAutoScrollFrameCallback.setActive(false);
+      return;
+    }
     queueSheetTranslateY.setValue(SCREEN_HEIGHT);
     queueBackdropOpacity.setValue(0);
     let anim: Animated.CompositeAnimation | null = null;
@@ -2225,7 +2143,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       cancel();
       anim?.stop();
     };
-  }, [isQueueSheetVisible, queueSheetTranslateY, queueBackdropOpacity]);
+  }, [isQueueSheetVisible, queueAutoScrollFrameCallback, queueSheetTranslateY, queueBackdropOpacity]);
 
   const dismissQueueSheet = (gesture?: SheetGesture) => {
     if (isDismissingQueueRef.current) return;
@@ -2385,6 +2303,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
   const isDismissingMenuRef = useRef(false);
   const isDismissingQueueRef = useRef(false);
   const effectiveModalActive = isModalActive !== undefined ? isModalActive : !isMiniDragging;
+  const isHeroMarqueeActive = !persistentMode || (effectiveModalActive && !isStickyHeaderActive);
+  const isStickyMarqueeActive = Boolean(effectiveModalActive && isStickyHeaderActive);
+  const isMiniBarMarqueeActive = Boolean(persistentMode && !effectiveModalActive && !isMiniDragging);
   useBackModalLock(Boolean((persistentMode ? effectiveModalActive : visible) && track));
   const effectiveCollapseDistance = Math.max(
     200,
@@ -2664,12 +2585,12 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
 
   useEffect(
     () => () => {
-      stopQueueAutoScroll();
+      queueAutoScrollFrameCallback.setActive(false);
       clearSwipeFallbackTimer();
       clearProgrammaticScrollTimer();
       stopModalAnim();
     },
-    [clearProgrammaticScrollTimer, clearSwipeFallbackTimer, stopModalAnim]
+    [clearProgrammaticScrollTimer, clearSwipeFallbackTimer, queueAutoScrollFrameCallback, stopModalAnim]
   );
 
   const syncScrollThresholdStates = useCallback(
@@ -4330,9 +4251,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
               >
                 <Animated.View
                   pointerEvents="none"
-                  renderToHardwareTextureAndroid={
-                    !isQueueSheetVisible && !showContextMenu && !isArtistPickerVisible
-                  }
+                  renderToHardwareTextureAndroid={true}
                   style={[
                     StyleSheet.absoluteFillObject,
                     {
@@ -4798,9 +4717,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                                 },
                               ]}
                             >
-                              <View style={styles.titleWithChevron}>
+                              <View style={styles.titleWithChevron} testID="hero-title-cluster">
                                 <MarqueeText
-                                  active={!persistentMode || (effectiveModalActive && !isStickyHeaderActive)}
+                                  active={isHeroMarqueeActive}
                                   containerStyle={styles.titleMarqueeContainer}
                                   style={styles.trackTitle}
                                 >
@@ -4827,7 +4746,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                                 accessibilityLabel={`Ver perfil de ${track.artist || 'Artista'}`}
                               >
                                 <MarqueeText
-                                  active={!persistentMode || (effectiveModalActive && !isStickyHeaderActive)}
+                                  active={isHeroMarqueeActive}
                                   style={styles.trackArtist}
                                 >
                                   {track.artist || 'Artista desconhecido'}
@@ -5168,12 +5087,12 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                           },
                         ]}
                       >
-                        <Text style={styles.stickyCollapsedTitle} numberOfLines={1}>
+                        <MarqueeText active={isStickyMarqueeActive} style={styles.stickyCollapsedTitle}>
                           {track.title || 'Música'}
-                        </Text>
-                        <Text style={styles.stickyCollapsedArtist} numberOfLines={1}>
+                        </MarqueeText>
+                        <MarqueeText active={isStickyMarqueeActive} style={styles.stickyCollapsedArtist}>
                           {track.artist || 'Artista'}
-                        </Text>
+                        </MarqueeText>
                       </Animated.View>
                     </TouchableOpacity>
 
@@ -5349,12 +5268,12 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                         transform: [{ translateX: morphInterpolations.miniMetaTranslateX }],
                       }}
                     >
-                      <Text style={styles.compactMiniTitle} numberOfLines={1}>
+                      <MarqueeText active={isMiniBarMarqueeActive} style={styles.compactMiniTitle}>
                         {track.title || 'Música'}
-                      </Text>
-                      <Text style={styles.compactMiniArtist} numberOfLines={1}>
+                      </MarqueeText>
+                      <MarqueeText active={isMiniBarMarqueeActive} style={styles.compactMiniArtist}>
                         {track.artist || 'Artista'}
-                      </Text>
+                      </MarqueeText>
                     </Animated.View>
                   </View>
                   <View style={styles.compactMiniRightControls}>
@@ -5775,7 +5694,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                         )}
                       </View>
 
-                      <GHScrollView
+                      <AnimatedGHScrollView
                         ref={queueScrollRef}
                         style={styles.queueSheetList}
                         contentContainerStyle={styles.queueSheetListContent}
@@ -5783,21 +5702,15 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                         nestedScrollEnabled
                         scrollEnabled
                         scrollEventThrottle={16}
-                        onLayout={(e) => {
+                        onLayout={(e: any) => {
                           queueListHeightRef.current = e.nativeEvent.layout.height;
                           getQueueScrollBounds(displayedQueueRef.current.length);
                         }}
-                        onContentSizeChange={(_, h) => {
+                        onContentSizeChange={(_: number, h: number) => {
                           queueContentHeightRef.current = h;
                           getQueueScrollBounds(displayedQueueRef.current.length);
                         }}
-                        onScroll={(e) => {
-                          if (draggingQueueIdxRef.current === null) {
-                            const nextY = e.nativeEvent.contentOffset.y;
-                            queueScrollOffsetRef.current = nextY;
-                            queueCurrentScrollYSV.value = nextY;
-                          }
-                        }}
+                        onScroll={queueScrollHandler}
                       >
                         {displayedQueue.length > 0 ? (
                           <View
@@ -5833,13 +5746,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                                 lastDropCommittedSV={queueLastDropCommittedSV}
                                 listLengthSV={queueListLengthSV}
                                 scrollDeltaSV={queueScrollDeltaSV}
-                                scrollViewportHeightSV={queueViewportHeightSV}
-                                maxScrollYSV={queueMaxScrollYSV}
                                 scrollStartSV={queueScrollStartSV}
                                 currentScrollYSV={queueCurrentScrollYSV}
                                 onStartDrag={startQueueDrag}
-                                onEdgeAutoScroll={triggerQueueEdgeAutoScroll}
-                                onStopAutoScroll={stopQueueAutoScroll}
                                 onEndDrag={endQueueDrag}
                                 onSelectTrack={selectQueueTrackStable}
                                 onMoveTrack={onMoveQueueTrack ? moveQueueTrackStable : undefined}
@@ -5856,7 +5765,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                             </Text>
                           </View>
                         )}
-                      </GHScrollView>
+                      </AnimatedGHScrollView>
 
                       {/* Barra Inferior: Aleatório, Repetir e Fechar */}
                       <View style={styles.queueBottomBar}>
