@@ -30,6 +30,7 @@ export const ArtistResultsSection: React.FC<ArtistResultsSectionProps> = ({
 
       <ScrollView
         horizontal
+        keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
       >

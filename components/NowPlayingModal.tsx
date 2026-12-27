@@ -27,10 +27,12 @@ import {
   State as GestureState,
 } from 'react-native-gesture-handler';
 import Reanimated, {
+  cancelAnimation,
   runOnJS,
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
-  withTiming as reanimatedWithTiming,
+  withSpring as reanimatedWithSpring,
   type SharedValue,
 } from 'react-native-reanimated';
 import { Track, useProgress } from 'react-native-track-player';
@@ -134,6 +136,11 @@ const ARTWORK_BOX_SIZE = Math.min(Math.round(SCREEN_WIDTH * 0.76), 300);
 /** Trecho final em que o corpo do player some e revela a folga entre a barra recolhida e o menu. */
 const MORPH_SURFACE_FADE_DISTANCE = 12;
 const QUEUE_ROW_HEIGHT = 60;
+// Molas criticamente amortecidas (sem quique), inspiradas no ItemTouchHelper do YouTube Music
+const QUEUE_NEIGHBOR_SPRING = { damping: 28, stiffness: 280, mass: 0.85, overshootClamping: true };
+const QUEUE_LIFT_SPRING = { damping: 24, stiffness: 360, mass: 0.7, overshootClamping: true };
+const QUEUE_SETTLE_SPRING = { damping: 28, stiffness: 320, mass: 0.75, overshootClamping: true };
+const QUEUE_SWAP_HYSTERESIS = 0.55;
 const STICKY_HEADER_BAR_HEIGHT = 64;
 const STICKY_THUMB_SIZE = 48;
 const SMOOTH_CURVE_SAMPLES = [0, 0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 1];
@@ -600,6 +607,11 @@ interface QueueTrackRowProps {
   activeDragIdxSV: SharedValue<number>;
   dragTargetIdxSV: SharedValue<number>;
   dragOffsetYSV: SharedValue<number>;
+  dragTranslationYSV: SharedValue<number>;
+  settleKeySV: SharedValue<string>;
+  settleOffsetYSV: SharedValue<number>;
+  liftProgressSV: SharedValue<number>;
+  lastDropCommittedSV: SharedValue<boolean>;
   listLengthSV: SharedValue<number>;
   scrollDeltaSV: SharedValue<number>;
   scrollViewportHeightSV: SharedValue<number>;
@@ -613,6 +625,25 @@ interface QueueTrackRowProps {
   onSelectTrack: (track: Track, index: number) => void;
   onMoveTrack?: (fromIndex: number, toIndex: number) => void;
   onRemoveTrack?: (index: number) => void;
+}
+
+function computeDragTargetIndex(
+  fromIdx: number,
+  currentTargetIdx: number,
+  offsetY: number,
+  listLen: number
+): number {
+  'worklet';
+  if (listLen <= 1) return 0;
+  const rawIdx = fromIdx + offsetY / QUEUE_ROW_HEIGHT;
+  let target = currentTargetIdx >= 0 ? currentTargetIdx : fromIdx;
+  while (target < listLen - 1 && rawIdx >= target + QUEUE_SWAP_HYSTERESIS) {
+    target += 1;
+  }
+  while (target > 0 && rawIdx <= target - QUEUE_SWAP_HYSTERESIS) {
+    target -= 1;
+  }
+  return Math.max(0, Math.min(listLen - 1, target));
 }
 
 function computeReorderedPositions(
@@ -668,6 +699,11 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     activeDragIdxSV,
     dragTargetIdxSV,
     dragOffsetYSV,
+    dragTranslationYSV,
+    settleKeySV,
+    settleOffsetYSV,
+    liftProgressSV,
+    lastDropCommittedSV,
     listLengthSV,
     scrollDeltaSV,
     scrollViewportHeightSV,
@@ -711,48 +747,80 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
 
     // Zero-Reset na UI thread: basePositionsSV é comitado atomicamente no onEnd antes do React
     const slotAnimatedStyle = useAnimatedStyle(() => {
+      const epochMatches = basePositionsEpochSV.value === rowEpochSV.value;
+      const basePos = epochMatches ? basePositionsSV.value[rowKey] : undefined;
+      const slotIdx = basePos !== undefined ? basePos : rowIdxSV.value;
+      const isElevated =
+        epochMatches &&
+        (activeDragKeySV.value === rowKey || settleKeySV.value === rowKey);
+      return {
+        transform: [{ translateY: slotIdx * QUEUE_ROW_HEIGHT }],
+        zIndex: isElevated ? 20 : 0,
+      };
+    }, [rowKey]);
+
+    // Só notifica esta linha quando o deslocamento dela muda (evita reiniciar molas das outras linhas)
+    const neighborTargetY = useDerivedValue(() => {
+      const activeKey = activeDragKeySV.value;
+      if (!activeKey || activeKey === rowKey) return 0;
+      const fromIdx = activeDragIdxSV.value;
+      const toIdx = dragTargetIdxSV.value;
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return 0;
       const basePos =
         basePositionsEpochSV.value === rowEpochSV.value
           ? basePositionsSV.value[rowKey]
           : undefined;
-      const slotIdx = basePos !== undefined ? basePos : rowIdxSV.value;
-      const isDragged =
-        activeDragKeySV.value === rowKey &&
-        basePositionsEpochSV.value === rowEpochSV.value;
+      const pos = basePos !== undefined ? basePos : rowIdxSV.value;
+      if (fromIdx < toIdx && pos > fromIdx && pos <= toIdx) {
+        return -QUEUE_ROW_HEIGHT;
+      }
+      if (fromIdx > toIdx && pos >= toIdx && pos < fromIdx) {
+        return QUEUE_ROW_HEIGHT;
+      }
+      return 0;
+    }, [rowKey]);
+
+    // 100% composite-only (transform): sem elevation/backgroundColor por frame no Android RenderThread
+    const animatedRowStyle = useAnimatedStyle(() => {
+      const activeKey = activeDragKeySV.value;
+      const isDraggingThis = activeKey === rowKey;
+      const isSettlingThis = !activeKey && settleKeySV.value === rowKey;
+
+      if (isDraggingThis || isSettlingThis) {
+        const lift = liftProgressSV.value;
+        const translateY = isDraggingThis ? dragOffsetYSV.value : settleOffsetYSV.value;
+        return {
+          transform: [{ translateY }, { scale: 1 + 0.02 * lift }],
+        };
+      }
+
+      if (!activeKey) {
+        return {
+          transform: [
+            {
+              translateY: lastDropCommittedSV.value
+                ? 0
+                : reanimatedWithSpring(0, QUEUE_NEIGHBOR_SPRING),
+            },
+            { scale: 1 },
+          ],
+        };
+      }
+
       return {
-        transform: [{ translateY: slotIdx * QUEUE_ROW_HEIGHT }],
-        zIndex: isDragged ? 20 : 0,
+        transform: [
+          { translateY: reanimatedWithSpring(neighborTargetY.value, QUEUE_NEIGHBOR_SPRING) },
+          { scale: 1 },
+        ],
       };
     }, [rowKey]);
 
-    // Toda a animação relativa da linha arrastada e das vizinhas roda 100% na UI thread a 120Hz
-    const animatedRowStyle = useAnimatedStyle(() => {
+    const dragSurfaceAnimatedStyle = useAnimatedStyle(() => {
       const activeKey = activeDragKeySV.value;
-      if (!activeKey) {
-        return {
-          transform: [{ translateY: 0 }, { scale: 1 }],
-          backgroundColor: 'transparent',
-          borderRadius: 0,
-        };
-      }
-      if (activeKey === rowKey) {
-        return {
-          transform: [{ translateY: dragOffsetYSV.value }, { scale: 1.02 }],
-          backgroundColor: '#282828',
-          borderRadius: 10,
-        };
-      }
-      const basePos = basePositionsSV.value[rowKey];
-      const nextPos = positionsSV.value[rowKey];
-      const slotDelta =
-        basePos !== undefined && nextPos !== undefined ? nextPos - basePos : 0;
+      const isLifted =
+        activeKey === rowKey || (!activeKey && settleKeySV.value === rowKey);
       return {
-        transform: [
-          { translateY: reanimatedWithTiming(slotDelta * QUEUE_ROW_HEIGHT, { duration: 140 }) },
-          { scale: 1 },
-        ],
-        backgroundColor: 'transparent',
-        borderRadius: 0,
+        opacity: isLifted ? liftProgressSV.value : 0,
       };
     }, [rowKey]);
 
@@ -761,18 +829,24 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         Gesture.Pan()
           .enabled(canReorder)
           .minDistance(0)
-          .activeOffsetY([-3, 3])
+          .activeOffsetY([-2, 2])
           .failOffsetX([-35, 35])
           .onBegin(() => {
             'worklet';
+            cancelAnimation(settleOffsetYSV);
+            cancelAnimation(liftProgressSV);
             const base = basePositionsSV.value;
             const idx = base[rowKey] !== undefined ? base[rowKey] : rowIdxSV.value;
             edgeActiveSV.value = false;
+            settleKeySV.value = '';
+            settleOffsetYSV.value = 0;
+            lastDropCommittedSV.value = false;
             activeDragKeySV.value = rowKey;
             activeDragIdxSV.value = idx;
             dragTargetIdxSV.value = idx;
             dragOffsetYSV.value = 0;
-            positionsSV.value = { ...base };
+            dragTranslationYSV.value = 0;
+            liftProgressSV.value = reanimatedWithSpring(1, QUEUE_LIFT_SPRING);
             runOnJS(onStartDrag)(idx, rowKey);
           })
           .onUpdate((evt) => {
@@ -781,6 +855,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
             const listLen = listLengthSV.value;
             if (fromIdx < 0 || listLen <= 1) return;
 
+            dragTranslationYSV.value = evt.translationY;
             const minY = -fromIdx * QUEUE_ROW_HEIGHT;
             const maxY = (listLen - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
             const clampedY = Math.max(
@@ -788,18 +863,14 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
               Math.min(maxY, evt.translationY + scrollDeltaSV.value)
             );
             dragOffsetYSV.value = clampedY;
-            const nextTarget = Math.max(
-              0,
-              Math.min(listLen - 1, Math.round(fromIdx + clampedY / QUEUE_ROW_HEIGHT))
+            const nextTarget = computeDragTargetIndex(
+              fromIdx,
+              dragTargetIdxSV.value,
+              clampedY,
+              listLen
             );
             if (nextTarget !== dragTargetIdxSV.value) {
               dragTargetIdxSV.value = nextTarget;
-              positionsSV.value = computeReorderedPositions(
-                basePositionsSV.value,
-                rowKey,
-                fromIdx,
-                nextTarget
-              );
             }
 
             const maxScrollY = maxScrollYSV.value;
@@ -820,8 +891,10 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
                 (evt.translationY > 4 || currentScrollY < startScrollY);
 
               if (atTopEdge || atBottomEdge) {
-                edgeActiveSV.value = true;
-                runOnJS(onEdgeAutoScroll)(evt.translationY);
+                if (!edgeActiveSV.value) {
+                  edgeActiveSV.value = true;
+                  runOnJS(onEdgeAutoScroll)(evt.translationY);
+                }
               } else if (edgeActiveSV.value) {
                 edgeActiveSV.value = false;
                 runOnJS(onStopAutoScroll)();
@@ -830,16 +903,31 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
           })
           .onEnd((evt) => {
             'worklet';
-            edgeActiveSV.value = false;
             const fromIdx = activeDragIdxSV.value;
             const toIdx = dragTargetIdxSV.value;
-            if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+            const didCommit = fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx;
+            if (didCommit) {
+              positionsSV.value = computeReorderedPositions(basePositionsSV.value, rowKey, fromIdx, toIdx);
               basePositionsSV.value = { ...positionsSV.value };
             }
+            edgeActiveSV.value = false;
+            const targetOffsetY = didCommit ? (toIdx - fromIdx) * QUEUE_ROW_HEIGHT : 0;
+            const residualY = dragOffsetYSV.value - targetOffsetY;
+            lastDropCommittedSV.value = didCommit;
+            settleKeySV.value = rowKey;
+            settleOffsetYSV.value = residualY;
+            settleOffsetYSV.value = reanimatedWithSpring(0, QUEUE_SETTLE_SPRING);
+            liftProgressSV.value = reanimatedWithSpring(0, QUEUE_SETTLE_SPRING, (finished) => {
+              'worklet';
+              if (finished && settleKeySV.value === rowKey && !activeDragKeySV.value) {
+                settleKeySV.value = '';
+              }
+            });
             activeDragKeySV.value = '';
             activeDragIdxSV.value = -1;
             dragTargetIdxSV.value = -1;
             dragOffsetYSV.value = 0;
+            dragTranslationYSV.value = 0;
             scrollDeltaSV.value = 0;
             runOnJS(onEndDrag)(true, evt.translationY, fromIdx, toIdx);
           })
@@ -847,11 +935,22 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
             'worklet';
             if (!success) {
               edgeActiveSV.value = false;
-              positionsSV.value = { ...basePositionsSV.value };
+              const residualY = dragOffsetYSV.value;
+              lastDropCommittedSV.value = false;
+              settleKeySV.value = rowKey;
+              settleOffsetYSV.value = residualY;
+              settleOffsetYSV.value = reanimatedWithSpring(0, QUEUE_SETTLE_SPRING);
+              liftProgressSV.value = reanimatedWithSpring(0, QUEUE_SETTLE_SPRING, (finished) => {
+                'worklet';
+                if (finished && settleKeySV.value === rowKey && !activeDragKeySV.value) {
+                  settleKeySV.value = '';
+                }
+              });
               activeDragKeySV.value = '';
               activeDragIdxSV.value = -1;
               dragTargetIdxSV.value = -1;
               dragOffsetYSV.value = 0;
+              dragTranslationYSV.value = 0;
               scrollDeltaSV.value = 0;
               runOnJS(onEndDrag)(false, 0);
             }
@@ -866,6 +965,11 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         activeDragIdxSV,
         dragTargetIdxSV,
         dragOffsetYSV,
+        dragTranslationYSV,
+        settleKeySV,
+        settleOffsetYSV,
+        liftProgressSV,
+        lastDropCommittedSV,
         listLengthSV,
         scrollDeltaSV,
         scrollViewportHeightSV,
@@ -882,24 +986,29 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
 
     return (
       <Reanimated.View style={[styles.queueTrackSlot, slotAnimatedStyle]}>
-        <Reanimated.View
-          onTouchStart={(evt: any) => {
-            const { pageX, pageY } = evt?.nativeEvent ?? {};
-            touchRef.current =
-              pageX !== undefined && pageY !== undefined
-                ? { x: pageX, y: pageY, moved: false }
-                : null;
-          }}
-          onTouchMove={(evt: any) => {
-            if (isQueueSwipe(touchRef.current, evt)) {
-              touchRef.current!.moved = true;
-            }
-          }}
-          onTouchCancel={() => {
-            touchRef.current = null;
-          }}
-          style={[styles.queueTrackRow, animatedRowStyle]}
-        >
+        <Reanimated.View style={[styles.queueTrackRow, animatedRowStyle]}>
+          <Reanimated.View
+            pointerEvents="none"
+            style={[styles.queueRowDragSurface, dragSurfaceAnimatedStyle]}
+          />
+          <View
+            style={styles.queueTrackSelectWrap}
+            onTouchStart={(evt: any) => {
+              const { pageX, pageY } = evt?.nativeEvent ?? {};
+              touchRef.current =
+                pageX !== undefined && pageY !== undefined
+                  ? { x: pageX, y: pageY, moved: false }
+                  : null;
+            }}
+            onTouchMove={(evt: any) => {
+              if (isQueueSwipe(touchRef.current, evt)) {
+                touchRef.current!.moved = true;
+              }
+            }}
+            onTouchCancel={() => {
+              touchRef.current = null;
+            }}
+          >
           <TouchableOpacity
             style={styles.queueTrackSelectArea}
             onPressIn={(evt) => {
@@ -961,6 +1070,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
               </Text>
             </View>
           </TouchableOpacity>
+          </View>
 
           {isEditingQueue ? (
             <View style={styles.queueActionsRow}>
@@ -1181,7 +1291,9 @@ export default function NowPlayingModal({
   const queueContentHeightRef = useRef(0);
   const queueDragStartScrollYRef = useRef(0);
   const queueDragTranslationYRef = useRef(0);
-  const queueAutoScrollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const queueAutoScrollRafRef = useRef<number | null>(null);
+  const queueAutoScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueAutoScrollLastTsRef = useRef<number>(0);
   const queueBasePositionsEpochSV = useSharedValue<number>(0);
   const queueBasePositionsSV = useSharedValue<Record<string, number>>({});
   const queuePositionsSV = useSharedValue<Record<string, number>>({});
@@ -1192,6 +1304,11 @@ export default function NowPlayingModal({
   const activeQueueDragIdxSV = useSharedValue(-1);
   const queueDragTargetIdxSV = useSharedValue(-1);
   const queueDragOffsetYSV = useSharedValue(0);
+  const queueDragTranslationYSV = useSharedValue(0);
+  const queueSettleKeySV = useSharedValue<string>('');
+  const queueSettleOffsetYSV = useSharedValue(0);
+  const queueLiftProgressSV = useSharedValue(0);
+  const queueLastDropCommittedSV = useSharedValue(false);
   const queueListLengthSV = useSharedValue(0);
   const queueScrollDeltaSV = useSharedValue(0);
   const queueViewportHeightSV = useSharedValue(Math.min(SCREEN_HEIGHT * 0.42, 320));
@@ -1287,10 +1404,15 @@ export default function NowPlayingModal({
   const stableQueueEntries = stableQueueOrder.map((key) => keyedQueueMap.get(key)!);
 
   const stopQueueAutoScroll = useCallback(() => {
+    if (queueAutoScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(queueAutoScrollRafRef.current);
+      queueAutoScrollRafRef.current = null;
+    }
     if (queueAutoScrollTimerRef.current) {
-      clearInterval(queueAutoScrollTimerRef.current);
+      clearTimeout(queueAutoScrollTimerRef.current);
       queueAutoScrollTimerRef.current = null;
     }
+    queueAutoScrollLastTsRef.current = 0;
   }, []);
 
   const getQueueScrollBounds = useCallback((listLen: number) => {
@@ -1303,16 +1425,32 @@ export default function NowPlayingModal({
         ? queueContentHeightRef.current
         : listLen * QUEUE_ROW_HEIGHT + 12;
     const maxScrollY = Math.max(0, contentH - viewportH);
-    queueViewportHeightSV.value = viewportH;
-    queueMaxScrollYSV.value = maxScrollY;
+    if (queueViewportHeightSV.value !== viewportH) {
+      queueViewportHeightSV.value = viewportH;
+    }
+    if (queueMaxScrollYSV.value !== maxScrollY) {
+      queueMaxScrollYSV.value = maxScrollY;
+    }
     return { viewportH, maxScrollY };
   }, [queueMaxScrollYSV, queueViewportHeightSV]);
 
-  const getQueueAutoScrollStep = useCallback(
+  const readCachedQueueScrollBounds = useCallback((listLen: number) => {
+    const viewportH =
+      queueListHeightRef.current > 0
+        ? queueListHeightRef.current
+        : Math.min(SCREEN_HEIGHT * 0.42, listLen * QUEUE_ROW_HEIGHT);
+    const contentH =
+      queueContentHeightRef.current > 0
+        ? queueContentHeightRef.current
+        : listLen * QUEUE_ROW_HEIGHT + 12;
+    return { viewportH, maxScrollY: Math.max(0, contentH - viewportH) };
+  }, []);
+
+  const getQueueAutoScrollVelocity = useCallback(
     (translationY: number, listLen: number) => {
       const fromIdx = draggingQueueIdxRef.current;
       if (fromIdx === null || listLen <= 1) return 0;
-      const { viewportH, maxScrollY } = getQueueScrollBounds(listLen);
+      const { viewportH, maxScrollY } = readCachedQueueScrollBounds(listLen);
       if (maxScrollY <= 0) return 0;
       const startScrollY = queueDragStartScrollYRef.current;
       const currentScrollY = queueScrollOffsetRef.current;
@@ -1325,8 +1463,8 @@ export default function NowPlayingModal({
         currentScrollY > 0 &&
         (translationY < -4 || currentScrollY > startScrollY)
       ) {
-        const intensity = Math.min(1, Math.max(0.2, (edgeZone - rowTopInViewport) / edgeZone));
-        return -Math.round(4 + intensity * 10);
+        const intensity = Math.min(1, Math.max(0, (edgeZone - rowTopInViewport) / edgeZone));
+        return -(130 + 500 * intensity * intensity);
       }
       if (
         rowBottomInViewport > viewportH - edgeZone &&
@@ -1335,17 +1473,19 @@ export default function NowPlayingModal({
       ) {
         const intensity = Math.min(
           1,
-          Math.max(0.2, (rowBottomInViewport - (viewportH - edgeZone)) / edgeZone)
+          Math.max(0, (rowBottomInViewport - (viewportH - edgeZone)) / edgeZone)
         );
-        return Math.round(4 + intensity * 10);
+        return 130 + 500 * intensity * intensity;
       }
       return 0;
     },
-    [getQueueScrollBounds]
+    [readCachedQueueScrollBounds]
   );
 
   const resetQueueDrag = useCallback(() => {
     stopQueueAutoScroll();
+    cancelAnimation(queueSettleOffsetYSV);
+    cancelAnimation(queueLiftProgressSV);
     draggingQueueIdxRef.current = null;
     draggingQueueKeyRef.current = '';
     lastDragReorderedKeysRef.current = null;
@@ -1354,6 +1494,11 @@ export default function NowPlayingModal({
     activeQueueDragIdxSV.value = -1;
     queueDragTargetIdxSV.value = -1;
     queueDragOffsetYSV.value = 0;
+    queueDragTranslationYSV.value = 0;
+    queueSettleKeySV.value = '';
+    queueSettleOffsetYSV.value = 0;
+    queueLiftProgressSV.value = 0;
+    queueLastDropCommittedSV.value = false;
     queueScrollDeltaSV.value = 0;
     queuePositionsSV.value = { ...queueBasePositionsSV.value };
     queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
@@ -1363,8 +1508,13 @@ export default function NowPlayingModal({
     queueBasePositionsSV,
     queueDragOffsetYSV,
     queueDragTargetIdxSV,
+    queueDragTranslationYSV,
+    queueLastDropCommittedSV,
+    queueLiftProgressSV,
     queuePositionsSV,
     queueScrollDeltaSV,
+    queueSettleKeySV,
+    queueSettleOffsetYSV,
     stopQueueAutoScroll,
   ]);
 
@@ -1397,67 +1547,83 @@ export default function NowPlayingModal({
     (translationY: number) => {
       queueDragTranslationYRef.current = translationY;
       const listLen = displayedQueueRef.current.length;
-      if (getQueueAutoScrollStep(translationY, listLen) === 0) {
+      if (getQueueAutoScrollVelocity(translationY, listLen) === 0) {
         stopQueueAutoScroll();
         return;
       }
-      if (!queueAutoScrollTimerRef.current) {
-        queueAutoScrollTimerRef.current = setInterval(() => {
-          const activeList = displayedQueueRef.current;
-          const fromIdx = draggingQueueIdxRef.current;
-          const dragKey = draggingQueueKeyRef.current;
-          if (fromIdx === null || !dragKey || activeList.length <= 1) {
-            stopQueueAutoScroll();
-            return;
-          }
-          const delta = getQueueAutoScrollStep(queueDragTranslationYRef.current, activeList.length);
-          if (delta === 0) {
-            stopQueueAutoScroll();
-            return;
-          }
-          const { maxScrollY } = getQueueScrollBounds(activeList.length);
-          const nextScrollY = Math.max(0, Math.min(maxScrollY, queueScrollOffsetRef.current + delta));
-          if (nextScrollY === queueScrollOffsetRef.current) {
-            stopQueueAutoScroll();
-            return;
-          }
-          queueScrollOffsetRef.current = nextScrollY;
-          const scrollDelta = nextScrollY - queueDragStartScrollYRef.current;
-          queueCurrentScrollYSV.value = nextScrollY;
-          queueScrollDeltaSV.value = scrollDelta;
-          queueScrollRef.current?.scrollTo?.({ y: nextScrollY, animated: false });
+      if (queueAutoScrollRafRef.current !== null || queueAutoScrollTimerRef.current !== null) {
+        return;
+      }
+      queueAutoScrollLastTsRef.current = Date.now();
+      const stepFrame = () => {
+        queueAutoScrollRafRef.current = null;
+        queueAutoScrollTimerRef.current = null;
+        const activeList = displayedQueueRef.current;
+        const fromIdx = draggingQueueIdxRef.current;
+        const dragKey = draggingQueueKeyRef.current;
+        if (fromIdx === null || !dragKey || activeList.length <= 1) {
+          stopQueueAutoScroll();
+          return;
+        }
+        const liveTranslationY = queueDragTranslationYSV.value;
+        queueDragTranslationYRef.current = liveTranslationY;
+        const velocityPxPerSec = getQueueAutoScrollVelocity(liveTranslationY, activeList.length);
+        if (velocityPxPerSec === 0) {
+          stopQueueAutoScroll();
+          return;
+        }
+        const now = Date.now();
+        const dtSec = Math.min(32, Math.max(8, now - (queueAutoScrollLastTsRef.current || now - 16))) / 1000;
+        queueAutoScrollLastTsRef.current = now;
+        const { maxScrollY } = readCachedQueueScrollBounds(activeList.length);
+        const nextScrollY = Math.max(
+          0,
+          Math.min(maxScrollY, queueScrollOffsetRef.current + velocityPxPerSec * dtSec)
+        );
+        if (Math.abs(nextScrollY - queueScrollOffsetRef.current) < 0.01) {
+          stopQueueAutoScroll();
+          return;
+        }
+        queueScrollOffsetRef.current = nextScrollY;
+        const scrollDelta = nextScrollY - queueDragStartScrollYRef.current;
+        queueCurrentScrollYSV.value = nextScrollY;
+        queueScrollDeltaSV.value = scrollDelta;
+        queueScrollRef.current?.scrollTo?.({ y: nextScrollY, animated: false });
 
-          const minY = -fromIdx * QUEUE_ROW_HEIGHT;
-          const maxY = (activeList.length - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
-          const clampedY = Math.max(
-            minY,
-            Math.min(maxY, queueDragTranslationYRef.current + scrollDelta)
-          );
-          queueDragOffsetYSV.value = clampedY;
-          const nextTarget = Math.max(
-            0,
-            Math.min(activeList.length - 1, Math.round(fromIdx + clampedY / QUEUE_ROW_HEIGHT))
-          );
-          if (nextTarget !== queueDragTargetIdxSV.value) {
-            queueDragTargetIdxSV.value = nextTarget;
-            queuePositionsSV.value = computeReorderedPositions(
-              queueBasePositionsSV.value,
-              dragKey,
-              fromIdx,
-              nextTarget
-            );
-          }
-        }, 16);
+        const minY = -fromIdx * QUEUE_ROW_HEIGHT;
+        const maxY = (activeList.length - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
+        const clampedY = Math.max(minY, Math.min(maxY, liveTranslationY + scrollDelta));
+        queueDragOffsetYSV.value = clampedY;
+        const nextTarget = computeDragTargetIndex(
+          fromIdx,
+          queueDragTargetIdxSV.value,
+          clampedY,
+          activeList.length
+        );
+        if (nextTarget !== queueDragTargetIdxSV.value) {
+          queueDragTargetIdxSV.value = nextTarget;
+        }
+
+        if (typeof requestAnimationFrame === 'function') {
+          queueAutoScrollRafRef.current = requestAnimationFrame(stepFrame);
+        } else {
+          queueAutoScrollTimerRef.current = setTimeout(stepFrame, 16);
+        }
+      };
+
+      if (typeof requestAnimationFrame === 'function') {
+        queueAutoScrollRafRef.current = requestAnimationFrame(stepFrame);
+      } else {
+        queueAutoScrollTimerRef.current = setTimeout(stepFrame, 16);
       }
     },
     [
-      getQueueAutoScrollStep,
-      getQueueScrollBounds,
-      queueBasePositionsSV,
+      getQueueAutoScrollVelocity,
+      readCachedQueueScrollBounds,
       queueCurrentScrollYSV,
       queueDragOffsetYSV,
       queueDragTargetIdxSV,
-      queuePositionsSV,
+      queueDragTranslationYSV,
       queueScrollDeltaSV,
       stopQueueAutoScroll,
     ]
@@ -1481,14 +1647,16 @@ export default function NowPlayingModal({
         const minY = -fromIdx * QUEUE_ROW_HEIGHT;
         const maxY = (activeList.length - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
         const clampedY = Math.max(minY, Math.min(maxY, translationY + scrollDelta));
-        toIdx = Math.max(
-          0,
-          Math.min(activeList.length - 1, Math.round(fromIdx + clampedY / QUEUE_ROW_HEIGHT))
-        );
+        toIdx = computeDragTargetIndex(fromIdx, fromIdx, clampedY, activeList.length);
       }
       const didMove = commit && fromIdx !== null && toIdx !== null && fromIdx !== toIdx;
       if (!didMove || fromIdx === null || toIdx === null) {
-        resetQueueDrag();
+        // Não chamar resetQueueDrag aqui para preservar o settle spring já iniciado na UI thread
+        stopQueueAutoScroll();
+        draggingQueueIdxRef.current = null;
+        draggingQueueKeyRef.current = '';
+        queueDragTranslationYRef.current = 0;
+        queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
         return;
       }
       const reordered = [...activeList];
@@ -2653,12 +2821,6 @@ export default function NowPlayingModal({
       }),
       miniBarSurfaceOpacity: modalTranslateY.interpolate({
         inputRange: [D * 0.8, D * 0.9],
-        outputRange: [0, 1],
-        extrapolate: 'clamp',
-      }),
-      // O contorno só aparece quando a barra se separa do corpo
-      miniBarOutlineOpacity: modalTranslateY.interpolate({
-        inputRange: [D - MORPH_SURFACE_FADE_DISTANCE, D],
         outputRange: [0, 1],
         extrapolate: 'clamp',
       }),
@@ -4498,6 +4660,7 @@ export default function NowPlayingModal({
                             onHeaderPress={handleLyricsHeaderPress}
                             onRetry={handleLyricsRetry}
                             ambientColor={ambientColor}
+                            artworkUri={typeof track.artwork === 'string' ? track.artwork : null}
                             variant="card"
                             active={!persistentMode || effectiveModalActive}
                             pausedRef={isMorphBusyRef}
@@ -4998,19 +5161,7 @@ export default function NowPlayingModal({
                     opacity: morphInterpolations.miniBarSurfaceOpacity,
                   },
                 ]}
-              >
-                <Animated.View
-                  style={[
-                    StyleSheet.absoluteFillObject,
-                    {
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: 'rgba(255, 255, 255, 0.08)',
-                      opacity: morphInterpolations.miniBarOutlineOpacity,
-                    },
-                  ]}
-                />
-              </Animated.View>
+              />
               <Animated.View
                 pointerEvents="none"
                 accessible={false}
@@ -5505,6 +5656,11 @@ export default function NowPlayingModal({
                                 activeDragIdxSV={activeQueueDragIdxSV}
                                 dragTargetIdxSV={queueDragTargetIdxSV}
                                 dragOffsetYSV={queueDragOffsetYSV}
+                                dragTranslationYSV={queueDragTranslationYSV}
+                                settleKeySV={queueSettleKeySV}
+                                settleOffsetYSV={queueSettleOffsetYSV}
+                                liftProgressSV={queueLiftProgressSV}
+                                lastDropCommittedSV={queueLastDropCommittedSV}
                                 listLengthSV={queueListLengthSV}
                                 scrollDeltaSV={queueScrollDeltaSV}
                                 scrollViewportHeightSV={queueViewportHeightSV}
@@ -6018,7 +6174,7 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    height: 2.5,
+    height: 1.5,
     backgroundColor: 'rgba(255, 255, 255, 0.15)',
   },
   compactMiniProgressFill: {
@@ -6613,6 +6769,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     height: QUEUE_ROW_HEIGHT,
+    marginHorizontal: -8,
+    paddingHorizontal: 8,
+    borderRadius: 10,
+  },
+  queueRowDragSurface: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: '#2A2A2A',
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.10)',
+  },
+  queueTrackSelectWrap: {
+    flex: 1,
+    height: '100%',
   },
   queueTrackSelectArea: {
     flex: 1,
@@ -6622,7 +6792,7 @@ const styles = StyleSheet.create({
     height: '100%',
   },
   queueDragHandle: {
-    width: 40,
+    width: 44,
     height: QUEUE_ROW_HEIGHT,
     alignItems: 'center',
     justifyContent: 'center',

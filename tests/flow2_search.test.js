@@ -784,9 +784,9 @@ test('Flow 2: Search displays Artistas above QuickPicks, opens ArtistProfileModa
       1
     );
     assert.strictEqual(
-      root.findAll((n) => n.props.testID === 'genre-chips-carousel').length,
+      root.findAll((n) => n.props.testID === 'search-discovery-home').length,
       0,
-      'Must not render Discovery genre chips beneath artist-only search results'
+      'Must not render Discovery home beneath artist-only search results'
     );
   } finally {
     if (tree) {

@@ -430,6 +430,82 @@ test('LRA-008: extractLyricsPaletteFromPixels extracts real artwork hue, ignores
   );
 });
 
+test('LRA-009: Embedded LyricsViewer card uses the exact artwork palette extracted for fullscreen lyrics', async () => {
+  const { Skia } = require('@shopify/react-native-skia');
+  const {
+    extractLyricsPaletteFromPixels,
+    clearArtworkPaletteCacheForTest,
+  } = require('../components/AmbientGlowBackground');
+
+  const warmPixels = new Uint8Array(64 * 4);
+  for (let i = 0; i < 64; i++) {
+    warmPixels[i * 4] = 175;
+    warmPixels[i * 4 + 1] = 135;
+    warmPixels[i * 4 + 2] = 65;
+    warmPixels[i * 4 + 3] = 255;
+  }
+  const expected = extractLyricsPaletteFromPixels(warmPixels);
+  const coverUri = 'https://example.com/713_carters.jpg';
+
+  const prevData = Skia.Data;
+  const prevImage = Skia.Image;
+  const prevPaint = Skia.Paint;
+  const prevXYWHRect = Skia.XYWHRect;
+  const prevSurface = Skia.Surface;
+  clearArtworkPaletteCacheForTest();
+
+  Skia.Data = { fromURI: (uri) => Promise.resolve({ uri, dispose: () => {} }) };
+  Skia.Image = {
+    MakeImageFromEncoded: (data) => ({
+      uri: data.uri,
+      width: () => 300,
+      height: () => 300,
+      dispose: () => {},
+    }),
+  };
+  Skia.Paint = () => ({ dispose: () => {} });
+  Skia.XYWHRect = (x, y, width, height) => ({ x, y, width, height });
+  Skia.Surface = {
+    Make: () => ({
+      getCanvas: () => ({ drawImageRect: () => {} }),
+      makeImageSnapshot: () => ({ readPixels: () => warmPixels, dispose: () => {} }),
+      dispose: () => {},
+    }),
+  };
+
+  try {
+    let tree;
+    await actAsync(async () => {
+      tree = renderer.create(
+        React.createElement(LyricsViewer, {
+          track: { id: 't713', title: '713', artist: 'THE CARTERS', duration: 193 },
+          lyricsPayload: null,
+          isLoading: false,
+          currentPosition: 0,
+          isExpanded: false,
+          artworkUri: coverUri,
+          variant: 'card',
+          onToggleExpand: () => {},
+        })
+      );
+      await global.flushPromises();
+    });
+
+    const card = tree.root.findByProps({ testID: 'embedded-lyrics-card' });
+    const cardStyle = Object.assign({}, ...[].concat(card.props.style).filter(Boolean));
+    assert.strictEqual(cardStyle.backgroundColor, expected.topColor);
+    const gradient = card.findByType('LinearGradient');
+    assert.deepStrictEqual(gradient.props.colors, [expected.topColor, expected.bottomColor]);
+  } finally {
+    Skia.Data = prevData;
+    Skia.Image = prevImage;
+    Skia.Paint = prevPaint;
+    Skia.XYWHRect = prevXYWHRect;
+    Skia.Surface = prevSurface;
+    clearArtworkPaletteCacheForTest();
+  }
+});
+
 
 
 

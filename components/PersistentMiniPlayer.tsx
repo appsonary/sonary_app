@@ -553,8 +553,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     justifyContent: 'center',
     position: 'relative',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
     shadowColor: '#000000',
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.35,
@@ -661,12 +659,12 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    height: 2.5,
+    height: 1.5,
     zIndex: 10,
   },
   miniProgressBarTrack: {
     width: '100%',
-    height: 2.5,
+    height: 1.5,
     backgroundColor: 'rgba(255, 255, 255, 0.15)',
   },
   miniProgressBarFill: {

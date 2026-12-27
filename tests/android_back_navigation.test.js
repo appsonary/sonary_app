@@ -143,7 +143,7 @@ test('BackNavigation: Multi-tab + PlaylistDetailModal history walks back in orde
   await actAsync(async () => {
     assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
   });
-  assert.ok(getAllText(root).includes('O que você quer ouvir?'), 'Back from Playlists must return to Search root');
+  assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0, 'Back from Playlists must return to Search root');
 
   // First Back at root search -> consumes press and shows exit toast
   await actAsync(async () => {
@@ -512,7 +512,7 @@ test('BackNavigation: Opening Support via notification deep link returns to Sear
   await actAsync(async () => {
     assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
   });
-  assert.ok(getAllText(root).includes('O que você quer ouvir?'), 'Back from Support must return to Search root');
+  assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0, 'Back from Support must return to Search root');
 
   await actAsync(async () => {
     tree.unmount();
@@ -597,7 +597,7 @@ test('BackNavigation: Downloads tab clears internal filter before returning to p
   await actAsync(async () => {
     assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
   });
-  assert.ok(getAllText(root).includes('O que você quer ouvir?'));
+  assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0);
 
   await actAsync(async () => {
     tree.unmount();
@@ -690,7 +690,7 @@ test('BackNavigation: Deleting Playlist B after Playlist A -> B returns once to 
     await actAsync(async () => {
       assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
     });
-    assert.ok(getAllText(root).includes('O que você quer ouvir?'));
+    assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0);
   } finally {
     Dimensions.get = originalDimGet;
     if (tree) {
@@ -817,7 +817,7 @@ test('BackNavigation: Pressing Back during openPlaylistDetail fade-out cancels o
     await actAsync(async () => {
       assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
     });
-    assert.ok(getAllText(root).includes('O que você quer ouvir?'));
+    assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0);
   } finally {
     Animated.timing = originalTiming;
     if (tree) {
@@ -911,7 +911,7 @@ test('BackNavigation: Modal lock shields underlying BackHandlers and recovers if
   await actAsync(async () => {
     assert.strictEqual(BackHandler.__emitHardwareBackPress(), true);
   });
-  assert.ok(getAllText(root).includes('O que você quer ouvir?'));
+  assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0);
 
   await actAsync(async () => {
     tree.unmount();

@@ -161,7 +161,7 @@ test('Flow 1: Navigation between all tabs maintains stable state', async () => {
   });
   const searchScreenText = getAllText(root);
   assert.ok(searchScreenText.includes('Suas Playlists'));
-  assert.ok(searchScreenText.includes('O que você quer ouvir?'));
+  assert.ok(root.findAllByProps({ testID: 'search-discovery-home' }).length > 0);
 });
 
 test('Flow 1: Support tab renders the monthly plan, copies the site link, and keeps playback active', async () => {

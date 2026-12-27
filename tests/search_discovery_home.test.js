@@ -486,7 +486,6 @@ test('SearchDiscoveryHome UI: oculta seções vazias no cold start e renderiza t
     downloadingId: null,
     queuedDownloadIds: new Set(),
     downloadProgress: 0,
-    onSelectGenre: () => {},
     onSelectPlaylist: () => {},
     onPlayRecentTrack: () => {},
     onSelectFavoriteArtist: () => {},
@@ -498,13 +497,13 @@ test('SearchDiscoveryHome UI: oculta seções vazias no cold start e renderiza t
     onAddToQueue: () => {},
   };
 
-  // 1. Cold start: apenas Chips + Suas Playlists (em carrossel horizontal)
+  // 1. Cold start: sem Descoberta rápida; apenas Suas Playlists (em carrossel horizontal)
   let renderer;
   await TestRenderer.act(async () => {
     renderer = TestRenderer.create(React.createElement(SearchDiscoveryHome, baseProps));
   });
 
-  assert.ok(renderer.root.findByProps({ testID: 'genre-chips-carousel' }));
+  assert.strictEqual(renderer.root.findAllByProps({ testID: 'genre-chips-carousel' }).length, 0);
   const plCarousel = renderer.root.findByProps({ testID: 'search-playlists-carousel' });
   assert.strictEqual(plCarousel.props.horizontal, true);
   assert.strictEqual(renderer.root.findAllByProps({ testID: 'search-recent-tracks' }).length, 0);
@@ -558,10 +557,9 @@ test('SearchDiscoveryHome UI: oculta seções vazias no cold start e renderiza t
   });
 
   const expectedOrder = [
-    'genre-chips-carousel',
     'search-playlists-catalog',
-    'search-recent-tracks',
     'search-favorite-artists',
+    'search-recent-tracks',
     'search-recommendations',
   ];
   const orderedMatches = renderer.root

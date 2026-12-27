@@ -293,6 +293,19 @@ Module._load = function (request, parent, isMain) {
         }
         return styleRef.current;
       },
+      useDerivedValue: (fn) => {
+        const fnRef = React.useRef(fn);
+        fnRef.current = fn;
+        const derivedRef = React.useRef(null);
+        if (!derivedRef.current) {
+          derivedRef.current = {
+            get value() {
+              return fnRef.current();
+            },
+          };
+        }
+        return derivedRef.current;
+      },
       useAnimatedReaction: () => {},
       useAnimatedRef: () => ({ current: null }),
       scrollTo: () => {},
@@ -303,7 +316,10 @@ Module._load = function (request, parent, isMain) {
         if (typeof cb === 'function') cb(true);
         return val;
       },
-      withSpring: (val) => val,
+      withSpring: (val, _config, cb) => {
+        if (typeof cb === 'function') cb(true);
+        return val;
+      },
     };
   }
   if (request === 'react-native-webview') {

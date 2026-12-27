@@ -19,9 +19,13 @@ import {
   RefreshCw,
   Smartphone,
 } from 'lucide-react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { LyricLine, TrackLyricsPayload } from '../services/api';
 import { isLocalDeviceTrackId } from '../services/database';
-import { LyricsBackdropBackground } from './AmbientGlowBackground';
+import {
+  LyricsBackdropBackground,
+  useArtworkLyricsPalette,
+} from './AmbientGlowBackground';
 
 const ANDROID_STATUS_BAR_HEIGHT =
   Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0;
@@ -82,6 +86,7 @@ export const LyricsViewer = React.memo(function LyricsViewer({
   const userScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isFullscreen = variant === 'fullscreen';
+  const cardPalette = useArtworkLyricsPalette(isFullscreen ? null : artworkUri);
   const isLocalDeviceTrack = isLocalDeviceTrackId(track?.id);
 
   // Prioriza prop direta syncedLyrics (compatibilidade com suíte de testes) ou payload real da API
@@ -417,7 +422,8 @@ export const LyricsViewer = React.memo(function LyricsViewer({
 
   return (
     <View
-      style={[styles.embeddedLyricsCard, { backgroundColor: ambientColor }]}
+      testID="embedded-lyrics-card"
+      style={[styles.embeddedLyricsCard, { backgroundColor: cardPalette.topColor }]}
       onLayout={(e) => {
         const y = e?.nativeEvent?.layout?.y;
         if (typeof y === 'number') {
@@ -425,6 +431,13 @@ export const LyricsViewer = React.memo(function LyricsViewer({
         }
       }}
     >
+      <LinearGradient
+        pointerEvents="none"
+        colors={[cardPalette.topColor, cardPalette.bottomColor]}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 0, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
       {/* Header do Card Compacto de Letras */}
       <TouchableOpacity
         style={styles.embeddedCardHeader}
@@ -490,6 +503,7 @@ export const LyricsViewer = React.memo(function LyricsViewer({
 const styles = StyleSheet.create({
   embeddedLyricsCard: {
     borderRadius: 24,
+    overflow: 'hidden',
     paddingHorizontal: 16,
     paddingVertical: 14,
     marginTop: 6,

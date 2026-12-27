@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Keyboard,
   ScrollView,
   StyleProp,
@@ -11,9 +12,10 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
-import { ArrowUpLeft, History, Search, X } from 'lucide-react-native';
+import { ArrowUpLeft, Folder, History, Music2, Search, Smartphone, X } from 'lucide-react-native';
 import { MaterialTextInput } from './MaterialTextInput';
 import { BACK_PRIORITY, useBackHandler } from '../services/backNavigation';
+import type { OfflineSearchTrackItem } from '../services/liveSearch';
 
 export interface SearchPillInputProps {
   value: string;
@@ -108,6 +110,13 @@ export interface SearchBarSectionProps {
   onRemoveRecentQuery?: (item: string) => void;
   onClearHistory?: () => void;
   isActiveScreen?: boolean;
+  /** Oculta o overlay de histórico enquanto a busca instantânea exibe skeleton/resultados abaixo da barra. */
+  hideHistoryOverlay?: boolean;
+  /** Incrementado pelo pai para fechar foco/teclado ao tocar em um resultado ou rolar a lista. */
+  dismissFocusToken?: number;
+  /** Faixas baixadas/locais exibidas silenciosamente em modo offline ou cooldown 429. */
+  offlineTracks?: OfflineSearchTrackItem[];
+  onSelectOfflineTrack?: (item: OfflineSearchTrackItem) => void;
 }
 
 export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
@@ -122,17 +131,33 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
   onRemoveRecentQuery,
   onClearHistory,
   isActiveScreen = true,
+  hideHistoryOverlay = false,
+  dismissFocusToken = 0,
+  offlineTracks = [],
+  onSelectOfflineTrack,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const searchInputRef = useRef<TextInput | null>(null);
   const onFocusChangeRef = useRef(onFocusChange);
   onFocusChangeRef.current = onFocusChange;
+  const lastDismissFocusTokenRef = useRef(dismissFocusToken);
 
   const updateFocus = (nextFocused: boolean) => {
     setIsFocused(nextFocused);
     onFocusChangeRef.current?.(nextFocused);
   };
+
+  useEffect(() => {
+    if (dismissFocusToken !== lastDismissFocusTokenRef.current) {
+      lastDismissFocusTokenRef.current = dismissFocusToken;
+      if (isFocused) {
+        updateFocus(false);
+      }
+      searchInputRef.current?.blur?.();
+      Keyboard?.dismiss?.();
+    }
+  }, [dismissFocusToken, isFocused]);
 
   useEffect(() => {
     if (!isActiveScreen && isFocused) {
@@ -201,8 +226,20 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
     onSearch(item);
   };
 
+  const handleSelectOffline = (item: OfflineSearchTrackItem) => {
+    updateFocus(false);
+    searchInputRef.current?.blur?.();
+    Keyboard?.dismiss?.();
+    onSelectOfflineTrack?.(item);
+  };
+
+  const showHistoryOverlay = isFocused && !hideHistoryOverlay;
+  const showRecentHeader =
+    recentQueries.length > 0 &&
+    (filteredRecentQueries.length > 0 || offlineTracks.length === 0);
+
   return (
-    <View style={[styles.wrapper, isFocused && styles.wrapperFocused]}>
+    <View style={[styles.wrapper, showHistoryOverlay && styles.wrapperFocused]}>
       <View style={styles.searchContainer}>
         <SearchPillInput
           inputRef={searchInputRef}
@@ -214,9 +251,11 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
           onClear={
             hasResults && onClearSearch
               ? () => {
-                  updateFocus(false);
-                  searchInputRef.current?.blur?.();
-                  Keyboard?.dismiss?.();
+                  if (!isFocused) {
+                    updateFocus(false);
+                    searchInputRef.current?.blur?.();
+                    Keyboard?.dismiss?.();
+                  }
                   onClearSearch();
                 }
               : undefined
@@ -230,7 +269,7 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
         />
       </View>
 
-      {isFocused && (
+      {showHistoryOverlay && (
         <ScrollView
           style={styles.recentList}
           contentContainerStyle={[
@@ -241,7 +280,7 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
           showsVerticalScrollIndicator={true}
           testID="search-history-list"
         >
-          {recentQueries.length > 0 && (
+          {showRecentHeader && (
             <View style={styles.recentHeader}>
               <Text style={styles.recentHeaderTitle}>Buscas recentes</Text>
               {onClearHistory && (
@@ -300,13 +339,57 @@ export const SearchBarSection: React.FC<SearchBarSectionProps> = ({
                 )}
               </TouchableOpacity>
             ))
-          ) : (
+          ) : offlineTracks.length === 0 ? (
             <View style={styles.emptyHistoryBox} testID="search-history-empty">
               <Text style={styles.emptyHistoryText}>
                 {recentQueries.length === 0
                   ? 'Suas buscas recentes aparecerão aqui'
                   : 'Nenhuma busca recente correspondente'}
               </Text>
+            </View>
+          ) : null}
+
+          {offlineTracks.length > 0 && (
+            <View style={styles.offlineSection} testID="search-offline-tracks-section">
+              <View style={styles.recentHeader}>
+                <Text style={styles.recentHeaderTitle}>Baixadas e locais</Text>
+              </View>
+              {offlineTracks.map((item) => (
+                <TouchableOpacity
+                  key={item.id}
+                  style={styles.offlineTrackRow}
+                  onPress={() => handleSelectOffline(item)}
+                  activeOpacity={0.7}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Tocar offline ${item.title} de ${item.artist}`}
+                  testID={`search-offline-track-${item.id}`}
+                >
+                  {item.thumbnailUrl ? (
+                    <Image source={{ uri: item.thumbnailUrl }} style={styles.offlineThumb} />
+                  ) : (
+                    <View style={[styles.offlineThumb, styles.offlineThumbFallback]}>
+                      <Music2 color="#8E8E93" size={18} />
+                    </View>
+                  )}
+                  <View style={styles.offlineTrackMeta}>
+                    <Text style={styles.offlineTrackTitle} numberOfLines={1}>
+                      {item.title}
+                    </Text>
+                    <View style={styles.offlineTrackSubRow}>
+                      {item.isLocalDevice ? (
+                        <Smartphone color="#8E8E93" size={12} />
+                      ) : (
+                        <Folder color="#2BA640" size={12} />
+                      )}
+                      <Text style={styles.offlineTrackArtist} numberOfLines={1}>
+                        {item.formattedDuration
+                          ? `${item.artist} • ${item.formattedDuration}`
+                          : item.artist}
+                      </Text>
+                    </View>
+                  </View>
+                </TouchableOpacity>
+              ))}
             </View>
           )}
         </ScrollView>
@@ -399,6 +482,46 @@ const styles = StyleSheet.create({
   emptyHistoryText: {
     color: '#717171',
     fontSize: 14,
+  },
+  offlineSection: {
+    marginTop: 8,
+  },
+  offlineTrackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    gap: 12,
+  },
+  offlineThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: 6,
+  },
+  offlineThumbFallback: {
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  offlineTrackMeta: {
+    flex: 1,
+    minWidth: 0,
+  },
+  offlineTrackTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  offlineTrackSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 2,
+  },
+  offlineTrackArtist: {
+    flex: 1,
+    color: '#A1A1AA',
+    fontSize: 13,
   },
 });
 

@@ -208,6 +208,7 @@ export const QuickPicksSection: React.FC<QuickPicksSectionProps> = ({
 
       <ScrollView
         horizontal
+        keyboardShouldPersistTaps="handled"
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
       >

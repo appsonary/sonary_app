@@ -665,7 +665,6 @@ test('Cold-start fast boot: 2-phase extension hydration defers FileSystem/SHA-25
         hasMediaProvider: false,
         isHydratingHome: true,
         showProviderMissingCard: false,
-        onSelectGenre: () => {},
         onSelectPlaylist: () => {},
         onPlayRecentTrack: () => {},
         onSelectFavoriteArtist: () => {},

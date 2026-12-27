@@ -658,15 +658,31 @@ test('Now Playing Drawer: NowPlayingModal Up Next queue remove and reorder butto
     return typeof ty === 'number' ? ty : ty?._value ?? 0;
   };
 
-  // Cancelled drag animates neighbor shift during drag and resets back on cancel
+  // Cancelled drag animates neighbor shift with hysteresis (no oscillation at 50% boundary) and resets on cancel
   await actAsync(async () => {
     firstDragDetector.props.gesture._state.handlers.onBegin({});
-    firstDragDetector.props.gesture._state.handlers.onUpdate({ translationY: 60 });
+    firstDragDetector.props.gesture._state.handlers.onUpdate({ translationY: 31 });
+  });
+  assert.strictEqual(
+    findNeighborRowTranslateY('Save Your Tears'),
+    0,
+    'Neighbor row must wait for hysteresis threshold (~55%) before swapping'
+  );
+  await actAsync(async () => {
+    firstDragDetector.props.gesture._state.handlers.onUpdate({ translationY: 36 });
   });
   assert.strictEqual(
     findNeighborRowTranslateY('Save Your Tears'),
     -60,
-    'Neighbor row should animate up (-60px) while dragged row passes over it'
+    'Neighbor row should animate up (-60px) once dragged row crosses hysteresis threshold'
+  );
+  await actAsync(async () => {
+    firstDragDetector.props.gesture._state.handlers.onUpdate({ translationY: 30 });
+  });
+  assert.strictEqual(
+    findNeighborRowTranslateY('Save Your Tears'),
+    -60,
+    'Small boundary tremor around 50% must not oscillate neighbor back'
   );
   await actAsync(async () => {
     firstDragDetector.props.gesture._state.handlers.onFinalize({}, false);

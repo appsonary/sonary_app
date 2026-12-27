@@ -214,7 +214,7 @@ test('Search UI: Focused search mode renders dedicated Buscas recentes screen wi
   });
 
   const root = tree.root;
-  assert.ok(root.findByProps({ testID: 'genre-chips-carousel' }), 'Discovery chips visible before focus');
+  assert.ok(root.findByProps({ testID: 'search-discovery-home' }), 'Discovery home visible before focus');
 
   const input = findInputByPlaceholder(root, 'Buscar faixas, artistas ou álbuns...');
   await actAsync(async () => {
@@ -222,7 +222,7 @@ test('Search UI: Focused search mode renders dedicated Buscas recentes screen wi
   });
 
   // Discovery and Playlists are hidden while search is focused
-  assert.strictEqual(root.findAllByProps({ testID: 'genre-chips-carousel' }).length, 0);
+  assert.strictEqual(root.findAllByProps({ testID: 'search-discovery-home' }).length, 0);
   assert.strictEqual(root.findAllByProps({ testID: 'search-playlists-catalog' }).length, 0);
 
   const historyList = root.findByProps({ testID: 'search-history-list' });
@@ -250,56 +250,7 @@ test('Search UI: Focused search mode renders dedicated Buscas recentes screen wi
   await actAsync(async () => {
     Keyboard.__emit('keyboardDidHide');
   });
-  assert.ok(root.findByProps({ testID: 'genre-chips-carousel' }), 'Discovery chips return when focus closes');
-});
-
-test('Search UI: Initial state displays genre explore chips that trigger search on tap', async () => {
-  let searchedQuery = null;
-  api.searchTracks = async (q) => {
-    searchedQuery = q;
-    return [
-      {
-        id: 'track_lofi_1',
-        title: 'Chill Beats',
-        artist: 'Lofi Producer',
-        duration: 180,
-        formattedDuration: '3:00',
-        thumbnailUrl: 'https://example.com/lofi.jpg',
-      },
-    ];
-  };
-
-  let tree;
-  await actAsync(async () => {
-    tree = renderer.create(React.createElement(App));
-  });
-
-  const root = tree.root;
-
-  // Verify explore chips render inside horizontal carousel in initial discovery state
-  const carousel = root.findByProps({ testID: 'genre-chips-carousel' });
-  assert.strictEqual(carousel.props.horizontal, true, 'Explore chips must be a horizontal carousel');
-
-  const lofiChip = root.find(
-    (n) => n.props && n.props.accessibilityLabel === 'Explorar gênero Lo-Fi'
-  );
-  assert.ok(lofiChip, 'Lo-Fi explore chip must be present in discovery section');
-  const lofiIcon = lofiChip.find(
-    (n) => n.type === 'LucideIcon' && n.props.name === 'Coffee'
-  );
-  assert.ok(lofiIcon, 'Lo-Fi explore chip must render Lucide Coffee icon instead of emoji');
-
-  // Tap Lo-Fi chip
-  await actAsync(async () => {
-    lofiChip.props.onPress();
-  });
-
-  assert.strictEqual(searchedQuery, 'Lo-Fi', 'Tapping explore chip should immediately search for that genre');
-
-  // Verify results section header appears
-  const text = getAllText(root);
-  assert.ok(text.includes('Músicas e Resultados'), 'Section header must distinguish search list from quick picks');
-  assert.ok(text.includes('Chill Beats'), 'Result track title must be displayed');
+  assert.ok(root.findByProps({ testID: 'search-discovery-home' }), 'Discovery home returns when focus closes');
 });
 
 test('Search UI: Search list and TrackCard rows span full width without stacked horizontal padding/margins', async () => {

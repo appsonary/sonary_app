@@ -6,6 +6,7 @@ import {
   Easing,
   FlatList,
   Image,
+  Keyboard,
   Linking,
   PermissionsAndroid,
   Platform,
@@ -162,6 +163,16 @@ import {
   syncExtensionAfterAppUpdate,
   validateExternalImportSource,
 } from './services/mediaExtensionManager';
+import {
+  createLiveSearchCache,
+  filterOfflineLibraryTracks,
+  isDirectLinkLikeQuery,
+  LIVE_SEARCH_DEBOUNCE_MS,
+  LIVE_SEARCH_MIN_CHARS,
+  LIVE_SEARCH_TARGET_COUNT,
+  normalizeSearchCacheKey,
+  OfflineSearchTrackItem,
+} from './services/liveSearch';
 import {
   setupPlayer,
   buildUnthrottledPlaybackUrl,
@@ -566,6 +577,12 @@ export function setSearchRetryDelayForTest(ms: number | null): void {
   searchRetryDelayOverrideMs = ms;
 }
 
+let liveSearchDebounceOverrideMs: number | null = null;
+
+export function setLiveSearchDebounceForTest(ms: number | null): void {
+  liveSearchDebounceOverrideMs = ms;
+}
+
 function isRetryableSearchTimeoutError(err: unknown): boolean {
   if (err instanceof AllInstancesFailedError || err instanceof NoMediaProviderInstalledError) {
     return false;
@@ -826,9 +843,24 @@ export default function App() {
     () => getExtensionManagerSnapshot().hydrated || hasRegisteredMediaProvider()
   );
   const [isSearching, setIsSearching] = useState(false);
+  const [isLiveSearchPending, setIsLiveSearchPending] = useState(false);
+  const [isLiveSearchFetching, setIsLiveSearchFetching] = useState(false);
+  const [searchDismissToken, setSearchDismissToken] = useState(0);
+  const [, setLiveRateLimitTick] = useState(0);
   const searchSeqRef = useRef(0);
   const inFlightSearchQueryRef = useRef<string | null>(null);
+  const inFlightManualConfirmedRef = useRef(false);
+  const liveSearchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveSearchCacheRef = useRef(createLiveSearchCache());
+  const lastSearchedQueryRef = useRef('');
+  lastSearchedQueryRef.current = lastSearchedQuery;
+  const searchResultsRef = useRef<TrackSummary[]>([]);
+  searchResultsRef.current = searchResults;
+  const searchArtistsResultsRef = useRef<ArtistSearchResult[]>([]);
+  searchArtistsResultsRef.current = searchArtistsResults;
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const errorMessageRef = useRef<string | null>(null);
+  errorMessageRef.current = errorMessage;
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -4870,27 +4902,310 @@ export default function App() {
     }
   };
 
+  const clearLiveSearchDebounce = useCallback(() => {
+    if (liveSearchDebounceRef.current !== null) {
+      clearTimeout(liveSearchDebounceRef.current);
+      liveSearchDebounceRef.current = null;
+    }
+  }, []);
+
+  const dismissSearchKeyboard = useCallback(() => {
+    setIsSearchFocused(false);
+    setSearchDismissToken((prev) => prev + 1);
+    Keyboard?.dismiss?.();
+  }, []);
+
+  const confirmCurrentSearchHistory = useCallback(() => {
+    const term = (lastSearchedQueryRef.current || query).trim();
+    if (!term || isDirectLinkLikeQuery(term)) return;
+    recordSearchHistory(term)
+      .then(setRecentSearchQueries)
+      .catch(() => {});
+  }, [query]);
+
+  const hydrateSearchResultBadges = useCallback(async (tracks: TrackSummary[], seq: number) => {
+    // Consulta em lote no SQLite sem descartar IDs já carregados de playlists/aba Baixadas
+    const resultIds = tracks.map((t) => t.id);
+    const downloadedSet = await getDownloadedTrackIds(resultIds);
+    if (seq !== searchSeqRef.current) return;
+    setDownloadedIds((prev) => new Set([...prev, ...downloadedSet]));
+
+    const favoriteSet = await getFavoriteTrackIds(resultIds);
+    if (seq !== searchSeqRef.current) return;
+    setFavoriteTrackIds(favoriteSet);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearLiveSearchDebounce();
+      searchSeqRef.current += 1;
+      inFlightSearchQueryRef.current = null;
+      inFlightManualConfirmedRef.current = false;
+    };
+  }, [clearLiveSearchDebounce]);
+
+  useEffect(() => {
+    if (activeTab !== 'search') {
+      clearLiveSearchDebounce();
+      setIsLiveSearchPending(false);
+      return;
+    }
+
+    const trimmed = query.trim();
+    if (!trimmed) {
+      clearLiveSearchDebounce();
+      searchSeqRef.current += 1;
+      inFlightSearchQueryRef.current = null;
+      inFlightManualConfirmedRef.current = false;
+      setIsLiveSearchPending(false);
+      setIsLiveSearchFetching(false);
+      if (
+        lastSearchedQueryRef.current ||
+        searchResultsRef.current.length > 0 ||
+        searchArtistsResultsRef.current.length > 0
+      ) {
+        setSearchResults([]);
+        setSearchArtistsResults([]);
+        setSearchContinuationToken(null);
+        setLastSearchedQuery('');
+        setSearchPrewarmIds([]);
+      }
+      return;
+    }
+
+    if (!isSearchFocused) {
+      clearLiveSearchDebounce();
+      setIsLiveSearchPending(false);
+      if (!inFlightManualConfirmedRef.current) {
+        searchSeqRef.current += 1;
+        inFlightSearchQueryRef.current = null;
+        setIsLiveSearchFetching(false);
+      }
+      return;
+    }
+
+    // Não dispara busca automática para < 3 caracteres ou links/URLs diretos
+    if (trimmed.length < LIVE_SEARCH_MIN_CHARS || isDirectLinkLikeQuery(trimmed)) {
+      clearLiveSearchDebounce();
+      if (!inFlightManualConfirmedRef.current) {
+        searchSeqRef.current += 1;
+        inFlightSearchQueryRef.current = null;
+        setIsLiveSearchFetching(false);
+      }
+      setIsLiveSearchPending(false);
+      return;
+    }
+
+    // Offline, sem provedor ativo ou em cooldown de HTTP 429: 0 rede, sem skeleton e sem banner de erro
+    if (
+      isNetworkOffline ||
+      isCurrentlyOffline() ||
+      !hasMediaProvider ||
+      !isMediaProviderAvailable() ||
+      isExtensionRateLimitedRecently()
+    ) {
+      clearLiveSearchDebounce();
+      if (!inFlightManualConfirmedRef.current) {
+        searchSeqRef.current += 1;
+        inFlightSearchQueryRef.current = null;
+        setIsLiveSearchFetching(false);
+      }
+      setIsLiveSearchPending(false);
+      return;
+    }
+
+    const normalizedKey = normalizeSearchCacheKey(trimmed);
+
+    if (inFlightSearchQueryRef.current === normalizedKey) {
+      clearLiveSearchDebounce();
+      setIsLiveSearchPending(false);
+      return;
+    }
+
+    if (normalizeSearchCacheKey(lastSearchedQueryRef.current) === normalizedKey) {
+      clearLiveSearchDebounce();
+      setIsLiveSearchPending(false);
+      return;
+    }
+
+    const cached = liveSearchCacheRef.current.get(normalizedKey);
+    if (cached) {
+      clearLiveSearchDebounce();
+      const seq = ++searchSeqRef.current;
+      inFlightSearchQueryRef.current = null;
+      inFlightManualConfirmedRef.current = false;
+      setIsLiveSearchPending(false);
+      setIsLiveSearchFetching(false);
+      setSearchResults(cached.tracks);
+      setSearchArtistsResults(cached.artists);
+      setSearchContinuationToken(cached.continuationToken);
+      setLastSearchedQuery(trimmed);
+      setSearchPrewarmIds([]);
+      setErrorMessage(null);
+      void hydrateSearchResultBadges(cached.tracks, seq);
+      return;
+    }
+
+    // Skeleton imediato enquanto segura a chamada real por 800ms sem digitar
+    clearLiveSearchDebounce();
+    searchSeqRef.current += 1;
+    inFlightSearchQueryRef.current = null;
+    inFlightManualConfirmedRef.current = false;
+    setIsLiveSearchFetching(false);
+    setIsLiveSearchPending(true);
+    setErrorMessage(null);
+
+    const debounceMs = liveSearchDebounceOverrideMs ?? LIVE_SEARCH_DEBOUNCE_MS;
+    const scheduledSeq = searchSeqRef.current;
+    const timer = setTimeout(() => {
+      liveSearchDebounceRef.current = null;
+      if (scheduledSeq !== searchSeqRef.current) return;
+
+      if (
+        isCurrentlyOffline() ||
+        !isMediaProviderAvailable() ||
+        isExtensionRateLimitedRecently()
+      ) {
+        setIsLiveSearchPending(false);
+        setLiveRateLimitTick((t) => t + 1);
+        return;
+      }
+
+      const seq = ++searchSeqRef.current;
+      inFlightSearchQueryRef.current = normalizedKey;
+      inFlightManualConfirmedRef.current = false;
+      setIsLiveSearchPending(false);
+      setIsLiveSearchFetching(true);
+
+      void (async () => {
+        try {
+          const page = await searchTracksPage(trimmed, {
+            targetCount: LIVE_SEARCH_TARGET_COUNT,
+          });
+          const artists = page.artists ?? [];
+          liveSearchCacheRef.current.set(normalizedKey, {
+            tracks: page.tracks,
+            artists,
+            continuationToken: page.continuationToken,
+          });
+          if (seq !== searchSeqRef.current) return;
+
+          setSearchResults(page.tracks);
+          // Só pré-aquece /player se o usuário confirmou com Enter durante o voo
+          setSearchPrewarmIds(
+            inFlightManualConfirmedRef.current
+              ? page.tracks.slice(0, 3).map((t) => t.id)
+              : []
+          );
+          setSearchArtistsResults(artists);
+          setSearchContinuationToken(page.continuationToken);
+          setLastSearchedQuery(trimmed);
+
+          await hydrateSearchResultBadges(page.tracks, seq);
+        } catch (err: unknown) {
+          if (seq !== searchSeqRef.current) return;
+          setSearchResults([]);
+          setSearchArtistsResults([]);
+          setSearchContinuationToken(null);
+          setSearchPrewarmIds([]);
+          if (inFlightManualConfirmedRef.current) {
+            setLastSearchedQuery(trimmed);
+            setErrorMessage(formatSearchErrorMessage(err, 'search'));
+          } else {
+            // Busca live não faz retry automático nem exibe banner vermelho de erro
+            setLastSearchedQuery('');
+          }
+          setLiveRateLimitTick((t) => t + 1);
+        } finally {
+          if (seq === searchSeqRef.current) {
+            inFlightSearchQueryRef.current = null;
+            inFlightManualConfirmedRef.current = false;
+            setIsLiveSearchFetching(false);
+          }
+        }
+      })();
+    }, debounceMs);
+    (timer as { unref?: () => void }).unref?.();
+    liveSearchDebounceRef.current = timer;
+
+    return () => {
+      clearLiveSearchDebounce();
+    };
+  }, [
+    activeTab,
+    clearLiveSearchDebounce,
+    hasMediaProvider,
+    hydrateSearchResultBadges,
+    isNetworkOffline,
+    isSearchFocused,
+    query,
+  ]);
+
   const handleSearch = async (overrideQuery?: string) => {
     const targetQuery = typeof overrideQuery === 'string' ? overrideQuery : query;
     const trimmed = targetQuery.trim();
     if (!trimmed) return;
-    // Evita disparar buscas idênticas simultâneas (ex.: duplo Enter) que aumentam risco de 429
-    if (inFlightSearchQueryRef.current === trimmed) return;
+
+    const normalizedKey = normalizeSearchCacheKey(trimmed);
+    const isDirectLink = isDirectLinkLikeQuery(trimmed);
+
+    // Cancela qualquer espera de debounce pendente para evitar duplicidade
+    clearLiveSearchDebounce();
+    setIsLiveSearchPending(false);
     lastBackExitPressRef.current = 0;
 
     if (typeof overrideQuery === 'string') {
       setQuery(overrideQuery);
     }
 
-    if (!extractDirectMediaId(trimmed)) {
+    if (!isDirectLink) {
       recordSearchHistory(trimmed)
         .then(setRecentSearchQueries)
         .catch(() => { });
     }
 
+    // Reaproveita busca idêntica já em voo (live ou duplo Enter) sem disparar 2ª chamada
+    if (inFlightSearchQueryRef.current === normalizedKey) {
+      inFlightManualConfirmedRef.current = true;
+      return;
+    }
+
+    // Mesma query já carregada e visível: 0 chamadas extras, apenas fecha teclado e habilita prewarm
+    if (
+      !isDirectLink &&
+      normalizeSearchCacheKey(lastSearchedQueryRef.current) === normalizedKey &&
+      !errorMessageRef.current &&
+      (searchResultsRef.current.length > 0 || searchArtistsResultsRef.current.length > 0)
+    ) {
+      setSearchPrewarmIds(searchResultsRef.current.slice(0, 3).map((t) => t.id));
+      return;
+    }
+
+    if (!isDirectLink) {
+      const cached = liveSearchCacheRef.current.get(normalizedKey);
+      if (cached) {
+        const seq = ++searchSeqRef.current;
+        inFlightSearchQueryRef.current = null;
+        inFlightManualConfirmedRef.current = false;
+        setIsSearching(false);
+        setIsLiveSearchFetching(false);
+        setIsLoadingMoreSearch(false);
+        setSearchResults(cached.tracks);
+        setSearchPrewarmIds(cached.tracks.slice(0, 3).map((t) => t.id));
+        setSearchArtistsResults(cached.artists);
+        setSearchContinuationToken(cached.continuationToken);
+        setLastSearchedQuery(trimmed);
+        setErrorMessage(null);
+        await hydrateSearchResultBadges(cached.tracks, seq);
+        return;
+      }
+    }
+
     const seq = ++searchSeqRef.current;
-    inFlightSearchQueryRef.current = trimmed;
+    inFlightSearchQueryRef.current = normalizedKey;
+    inFlightManualConfirmedRef.current = true;
     setIsSearching(true);
+    setIsLiveSearchFetching(false);
     setIsLoadingMoreSearch(false);
     setSearchArtistsResults([]);
     setSearchContinuationToken(null);
@@ -4930,60 +5245,70 @@ export default function App() {
       }
       if (seq !== searchSeqRef.current) return;
 
+      const artists = page.artists ?? [];
+      if (!isDirectLink) {
+        liveSearchCacheRef.current.set(normalizedKey, {
+          tracks: page.tracks,
+          artists,
+          continuationToken: page.continuationToken,
+        });
+      }
+
       setSearchResults(page.tracks);
       setSearchPrewarmIds(page.tracks.slice(0, 3).map((t) => t.id));
-      setSearchArtistsResults(page.artists ?? []);
+      setSearchArtistsResults(artists);
       setSearchContinuationToken(page.continuationToken);
 
-      // Consulta em lote no SQLite sem descartar IDs já carregados de playlists/aba Baixadas
-      const resultIds = page.tracks.map((t) => t.id);
-      const downloadedSet = await getDownloadedTrackIds(resultIds);
-      if (seq !== searchSeqRef.current) return;
-      setDownloadedIds((prev) => new Set([...prev, ...downloadedSet]));
-
-      const favoriteSet = await getFavoriteTrackIds(resultIds);
-      if (seq !== searchSeqRef.current) return;
-      setFavoriteTrackIds(favoriteSet);
+      await hydrateSearchResultBadges(page.tracks, seq);
     } catch (err: unknown) {
       if (seq !== searchSeqRef.current) return;
       setErrorMessage(formatSearchErrorMessage(err, 'search'));
     } finally {
       if (seq === searchSeqRef.current) {
         inFlightSearchQueryRef.current = null;
+        inFlightManualConfirmedRef.current = false;
         setIsSearching(false);
       }
     }
   };
 
   const handleLoadMoreSearch = async () => {
-    if (isSearching || isLoadingMoreSearch || !searchContinuationToken || !lastSearchedQuery) {
+    if (
+      isSearching ||
+      isLiveSearchFetching ||
+      isLoadingMoreSearch ||
+      !searchContinuationToken ||
+      !lastSearchedQuery
+    ) {
       return;
     }
 
+    const seq = searchSeqRef.current;
+    const loadedQuery = lastSearchedQuery;
     setIsLoadingMoreSearch(true);
     setErrorMessage(null);
 
     try {
       const existingIds = new Set(searchResults.map((t) => t.id));
-      const page = await searchTracksPage(lastSearchedQuery, {
+      const page = await searchTracksPage(loadedQuery, {
         targetCount: 30,
         continuationToken: searchContinuationToken,
         excludeIds: existingIds,
       });
+      if (seq !== searchSeqRef.current) return;
 
       const uniqueNew = page.tracks.filter((t) => !existingIds.has(t.id));
+      let mergedResults = searchResults;
       if (uniqueNew.length > 0) {
-        setSearchResults((prev) => {
-          const prevIds = new Set(prev.map((t) => t.id));
-          const merged = [...prev];
-          for (const t of uniqueNew) {
-            if (!prevIds.has(t.id)) {
-              prevIds.add(t.id);
-              merged.push(t);
-            }
+        const prevIds = new Set(searchResults.map((t) => t.id));
+        mergedResults = [...searchResults];
+        for (const t of uniqueNew) {
+          if (!prevIds.has(t.id)) {
+            prevIds.add(t.id);
+            mergedResults.push(t);
           }
-          return merged;
-        });
+        }
+        setSearchResults(mergedResults);
         setSearchPrewarmIds(uniqueNew.slice(0, 3).map((t) => t.id));
 
         const newIds = uniqueNew.map((t) => t.id);
@@ -4991,12 +5316,21 @@ export default function App() {
           getDownloadedTrackIds(newIds),
           getFavoriteTrackIds(newIds),
         ]);
+        if (seq !== searchSeqRef.current) return;
         setDownloadedIds((prev) => new Set([...prev, ...newDownloaded]));
         setFavoriteTrackIds((prev) => new Set([...prev, ...newFavorites]));
       }
 
       setSearchContinuationToken(page.continuationToken);
+      if (!isDirectLinkLikeQuery(loadedQuery)) {
+        liveSearchCacheRef.current.set(loadedQuery, {
+          tracks: mergedResults,
+          artists: searchArtistsResultsRef.current,
+          continuationToken: page.continuationToken,
+        });
+      }
     } catch (err: unknown) {
+      if (seq !== searchSeqRef.current) return;
       setErrorMessage(formatSearchErrorMessage(err, 'load_more'));
     } finally {
       setIsLoadingMoreSearch(false);
@@ -5966,12 +6300,7 @@ export default function App() {
     updatePrewarmPriorityQueue({
       recentIds: recentHistoryTracks.slice(0, 10).map((t) => t.id),
       recommendedIds: recommendedTracks.slice(0, 10).map((t) => t.id),
-      topSearchIds:
-        searchResults.length > 0
-          ? searchPrewarmIds.length > 0
-            ? searchPrewarmIds
-            : searchResults.slice(0, 3).map((t) => t.id)
-          : [],
+      topSearchIds: searchResults.length > 0 ? searchPrewarmIds : [],
       downloadedIds,
     });
   }, [recentHistoryTracks, recommendedTracks, searchResults, searchPrewarmIds, downloadedIds]);
@@ -6226,6 +6555,74 @@ export default function App() {
     await loadOfflineTracks();
     void loadDiscoveryHome({ skipNetwork: true });
     showToast('Músicas locais ocultadas foram restauradas.', 'success');
+  };
+
+  const trimmedSearchQuery = query.trim();
+  const isSearchRateLimited = isExtensionRateLimitedRecently();
+  const isSearchOfflineFallback =
+    isNetworkOffline ||
+    isSearchRateLimited ||
+    !hasMediaProvider ||
+    !isMediaProviderAvailable();
+  const isSearchDirectLink = isDirectLinkLikeQuery(trimmedSearchQuery);
+  const shouldHideHistoryOverlay =
+    trimmedSearchQuery.length >= LIVE_SEARCH_MIN_CHARS &&
+    !isSearchDirectLink &&
+    !isSearchOfflineFallback;
+  const showSearchSkeleton =
+    isSearching || isLiveSearchPending || isLiveSearchFetching;
+
+  const offlineSearchSuggestions = React.useMemo(
+    () =>
+      isSearchFocused &&
+      isSearchOfflineFallback &&
+      trimmedSearchQuery.length > 0 &&
+      !isSearchDirectLink
+        ? filterOfflineLibraryTracks(
+            trimmedSearchQuery,
+            downloadedTracks,
+            localDeviceTracks,
+            excludedLocalFolders
+          )
+        : [],
+    [
+      isSearchFocused,
+      isSearchOfflineFallback,
+      trimmedSearchQuery,
+      isSearchDirectLink,
+      downloadedTracks,
+      localDeviceTracks,
+      excludedLocalFolders,
+    ]
+  );
+
+  const handleSelectOfflineSearchTrack = async (item: OfflineSearchTrackItem) => {
+    const playableQueue: PlayableTrack[] = offlineSearchSuggestions.map((t) => ({
+      id: t.id,
+      title: t.title,
+      artist: t.artist,
+      duration: t.duration,
+      thumbnailUrl: t.thumbnailUrl,
+      localUri: t.localUri,
+      downloadedAt: t.timestamp,
+    }));
+    const startIdx = playableQueue.findIndex((t) => t.id === item.id);
+    if (playableQueue.length > 0 && startIdx >= 0) {
+      await handlePlayPlaylist(playableQueue, startIdx);
+      return;
+    }
+    await handleSelectTrack(
+      {
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        duration: item.duration,
+        thumbnailUrl: item.thumbnailUrl,
+        localUri: item.localUri,
+        downloadedAt: item.timestamp,
+      },
+      0
+    );
   };
 
   const handlePlayOfflineTrack = async (
@@ -6524,6 +6921,10 @@ export default function App() {
                         recentQueries={recentSearchQueries}
                         hasResults={searchResults.length > 0 || searchArtistsResults.length > 0}
                         isActiveScreen={!selectedArtist && !isPlaylistDetailVisible}
+                        hideHistoryOverlay={shouldHideHistoryOverlay}
+                        dismissFocusToken={searchDismissToken}
+                        offlineTracks={offlineSearchSuggestions}
+                        onSelectOfflineTrack={handleSelectOfflineSearchTrack}
                         onFocusChange={setIsSearchFocused}
                         onRemoveRecentQuery={async (item) => {
                           try {
@@ -6538,9 +6939,17 @@ export default function App() {
                           } catch { }
                         }}
                         onClearSearch={() => {
+                          clearLiveSearchDebounce();
+                          searchSeqRef.current += 1;
+                          inFlightSearchQueryRef.current = null;
+                          inFlightManualConfirmedRef.current = false;
                           lastBackExitPressRef.current = 0;
                           setQuery('');
+                          setIsSearching(false);
+                          setIsLiveSearchPending(false);
+                          setIsLiveSearchFetching(false);
                           setSearchResults([]);
+                          setSearchPrewarmIds([]);
                           setSearchArtistsResults([]);
                           setSearchContinuationToken(null);
                           setLastSearchedQuery('');
@@ -6548,8 +6957,8 @@ export default function App() {
                         }}
                       />
 
-                      {/* Lista de Resultados Online / Descoberta (oculta durante o modo busca focado) */}
-                      {!isSearchFocused && (() => {
+                      {/* Lista de Resultados Online / Descoberta (oculta apenas quando o overlay de histórico está aberto) */}
+                      {!(isSearchFocused && !shouldHideHistoryOverlay) && (() => {
                         const directLinkVideoId = lastSearchedQuery
                           ? extractDirectMediaId(lastSearchedQuery)
                           : null;
@@ -6563,12 +6972,17 @@ export default function App() {
 
                         return (
                         <FlatList
-                          data={displayedSearchTracks}
+                          data={showSearchSkeleton ? [] : displayedSearchTracks}
                           keyExtractor={(item) => item.id}
                           keyboardShouldPersistTaps="handled"
+                          keyboardDismissMode="on-drag"
+                          onScrollBeginDrag={() => {
+                            if (isSearchFocused) dismissSearchKeyboard();
+                          }}
                           contentContainerStyle={styles.listContent}
                           ListHeaderComponent={
-                            searchResults.length > 0 || searchArtistsResults.length > 0 ? (
+                            !showSearchSkeleton &&
+                            (searchResults.length > 0 || searchArtistsResults.length > 0) ? (
                               <View style={styles.searchResultsHeaderContainer}>
                                 {directLinkTrack ? (
                                   <>
@@ -6580,7 +6994,10 @@ export default function App() {
                                       isDownloading={downloadingId === directLinkTrack.id}
                                       isQueued={queuedDownloadIds.has(directLinkTrack.id)}
                                       downloadProgress={downloadProgress}
-                                      onPlay={() => handleSelectTrack(directLinkTrack, 0)}
+                                      onPlay={() => {
+                                        dismissSearchKeyboard();
+                                        handleSelectTrack(directLinkTrack, 0);
+                                      }}
                                       onTogglePlay={handleTogglePlay}
                                       onPlayNext={() => handlePlayNext(directLinkTrack)}
                                       onAddToPlaylist={() => handleOpenAddToPlaylist(directLinkTrack)}
@@ -6593,14 +7010,16 @@ export default function App() {
                                 ) : null}
                                 <ArtistResultsSection
                                   artists={searchArtistsResults}
-                                  onSelectArtist={(artist) =>
+                                  onSelectArtist={(artist) => {
+                                    dismissSearchKeyboard();
+                                    confirmCurrentSearchHistory();
                                     openArtistProfile({
                                       name: artist.name,
                                       channelId: artist.id,
                                       avatarUrl: artist.thumbnailUrl,
                                       subtitle: artist.subtitle,
-                                    })
-                                  }
+                                    });
+                                  }}
                                 />
                                 {displayedSearchTracks.length > 0 && (
                                   <>
@@ -6621,7 +7040,11 @@ export default function App() {
                                       downloadProgress={downloadProgress}
                                       onSelectTrack={(track, index) => {
                                         const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) handleSelectTrack(found, index);
+                                        if (found) {
+                                          dismissSearchKeyboard();
+                                          confirmCurrentSearchHistory();
+                                          handleSelectTrack(found, index);
+                                        }
                                       }}
                                       onAddToPlaylist={(track) => {
                                         const found = displayedSearchTracks.find((r) => r.id === track.id);
@@ -6657,9 +7080,15 @@ export default function App() {
                             ) : null
                           }
                           ListEmptyComponent={
-                            isSearching ? (
+                            showSearchSkeleton ? (
                               <TrackRowSkeleton count={searchSkeletonRows} fadeBottom />
-                            ) : searchArtistsResults.length > 0 || directLinkTrack ? null : (
+                            ) : searchArtistsResults.length > 0 || directLinkTrack ? null : isSearchFocused && shouldHideHistoryOverlay ? (
+                              <View style={styles.liveSearchEmptyBox} testID="search-live-empty">
+                                <Text style={styles.liveSearchEmptyText}>
+                                  Nenhum resultado encontrado
+                                </Text>
+                              </View>
+                            ) : (
                               <SearchDiscoveryHome
                                 playlists={playlists}
                                 recentTracks={recentHistoryTracks}
@@ -6673,7 +7102,6 @@ export default function App() {
                                 downloadingId={downloadingId}
                                 queuedDownloadIds={queuedDownloadIds}
                                 downloadProgress={downloadProgress}
-                                onSelectGenre={(label) => handleSearch(label)}
                                 onSelectPlaylist={openPlaylistDetail}
                                 onPrefetchPlaylist={handlePrefetchPlaylist}
                                 onPlayRecentTrack={(track, idx) => {
@@ -6732,7 +7160,11 @@ export default function App() {
                               isDownloading={downloadingId === item.id}
                               isQueued={queuedDownloadIds.has(item.id)}
                               downloadProgress={downloadProgress}
-                              onPress={() => handleSelectTrack(item, index)}
+                              onPress={() => {
+                                dismissSearchKeyboard();
+                                confirmCurrentSearchHistory();
+                                handleSelectTrack(item, index);
+                              }}
                               onAddToPlaylist={() => handleOpenAddToPlaylist(item)}
                               onDownload={() => handleDownload(item)}
                               onPlayNext={() => handlePlayNext(item)}
@@ -6740,7 +7172,7 @@ export default function App() {
                             />
                           )}
                           ListFooterComponent={
-                            !isSearching && searchResults.length > 0 && searchContinuationToken ? (
+                            !showSearchSkeleton && searchResults.length > 0 && searchContinuationToken ? (
                               <View style={styles.loadMoreContainer}>
                                 <TouchableOpacity
                                   style={[
@@ -7953,5 +8385,14 @@ const styles = StyleSheet.create({
     color: '#AAAAAA',
     fontSize: 12,
     marginTop: 3,
+  },
+  liveSearchEmptyBox: {
+    paddingHorizontal: 18,
+    paddingVertical: 32,
+    alignItems: 'center',
+  },
+  liveSearchEmptyText: {
+    color: '#717171',
+    fontSize: 14,
   },
 });

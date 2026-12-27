@@ -10,17 +10,9 @@ import {
   View,
 } from 'react-native';
 import {
-  Coffee,
-  Disc3,
-  Dumbbell,
-  Guitar,
-  Headphones,
-  Moon,
   Plug,
   RefreshCw,
-  Sun,
   User,
-  Zap,
 } from 'lucide-react-native';
 import {
   FAVORITES_PLAYLIST_ID,
@@ -38,17 +30,6 @@ import { TrackCard } from './TrackCard';
 import { TrackRowSkeleton } from './TrackRowSkeleton';
 import { theme } from '../theme';
 
-const GENRE_CHIPS = [
-  { label: 'Lo-Fi', Icon: Coffee },
-  { label: 'Pop', Icon: Headphones },
-  { label: 'Rock', Icon: Guitar },
-  { label: 'Acústico', Icon: Moon },
-  { label: 'MPB', Icon: Sun },
-  { label: 'Eletrônica', Icon: Zap },
-  { label: 'Jazz', Icon: Disc3 },
-  { label: 'Treino', Icon: Dumbbell },
-] as const;
-
 export interface SearchDiscoveryHomeProps {
   playlists: PlaylistSummary[];
   recentTracks: RecentDiscoveryTrack[];
@@ -62,7 +43,6 @@ export interface SearchDiscoveryHomeProps {
   downloadingId: string | null;
   queuedDownloadIds: Set<string>;
   downloadProgress: number;
-  onSelectGenre: (genre: string) => void;
   onSelectPlaylist: (playlistId: string) => void;
   onPrefetchPlaylist?: (playlistId: string) => void;
   onPlayRecentTrack: (track: RecentDiscoveryTrack, index: number) => void;
@@ -92,7 +72,6 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
   downloadingId,
   queuedDownloadIds,
   downloadProgress,
-  onSelectGenre,
   onSelectPlaylist,
   onPrefetchPlaylist,
   onPlayRecentTrack,
@@ -154,34 +133,7 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
         </TouchableOpacity>
       ) : null}
 
-      {/* 1. Chips de gênero fixos (Descoberta Rápida) */}
-      <View style={styles.exploreSection}>
-        <Text style={styles.sectionEyebrow}>DESCOBERTA RÁPIDA</Text>
-        <Text style={styles.sectionTitle}>O que você quer ouvir?</Text>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.genreChipsScroll}
-          contentContainerStyle={styles.genreChipsRow}
-          testID="genre-chips-carousel"
-        >
-          {GENRE_CHIPS.map(({ label, Icon }) => (
-            <TouchableOpacity
-              key={label}
-              style={styles.genreChip}
-              onPress={() => onSelectGenre(label)}
-              activeOpacity={0.7}
-              accessibilityRole="button"
-              accessibilityLabel={`Explorar gênero ${label}`}
-            >
-              <Icon color="#D4D4D8" size={14} strokeWidth={2} />
-              <Text style={styles.genreChipText}>{label}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-      </View>
-
-      {/* 2. Suas Playlists — carrossel horizontal estilo 3 colunas */}
+      {/* 1. Suas Playlists — carrossel horizontal estilo 3 colunas */}
       <View style={styles.sectionBlock} testID="search-playlists-catalog">
         <View style={styles.sectionHeaderPad}>
           <Text style={styles.sectionEyebrow}>SUAS COLEÇÕES</Text>
@@ -279,43 +231,7 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
         )}
       </View>
 
-      {/* 3. Ouvidas recentemente — lista vertical curta (5 faixas) */}
-      {recentTracks.length > 0 && (
-        <View style={styles.sectionBlock} testID="search-recent-tracks">
-          <View style={styles.sectionHeaderPad}>
-            <Text style={styles.sectionEyebrow}>RETOMAR</Text>
-            <Text style={styles.sectionTitle}>Ouvidas recentemente</Text>
-          </View>
-          <View style={styles.trackListContainer}>
-            {recentTracks.slice(0, 5).map((track, index) => (
-              <TrackCard
-                key={track.id}
-                id={track.id}
-                title={track.title}
-                artist={track.artist}
-                durationText={track.formattedDuration}
-                thumbnailUrl={track.thumbnailUrl}
-                isActive={activeTrackId === track.id}
-                isPlaying={isPlaying}
-                isLocalDevice={track.isLocalDevice}
-                isDownloaded={!track.isLocalDevice && downloadedIds.has(track.id)}
-                isDownloading={!track.isLocalDevice && downloadingId === track.id}
-                isQueued={!track.isLocalDevice && queuedDownloadIds.has(track.id)}
-                downloadProgress={downloadProgress}
-                onPress={() => onPlayRecentTrack(track, index)}
-                onAddToPlaylist={() => onAddToPlaylist(track)}
-                onDownload={
-                  !track.isLocalDevice ? () => onDownloadTrack(track) : undefined
-                }
-                onPlayNext={() => onPlayNext(track)}
-                onAddToQueue={() => onAddToQueue(track)}
-              />
-            ))}
-          </View>
-        </View>
-      )}
-
-      {/* 4. Artistas favoritos — avatares circulares */}
+      {/* 2. Artistas favoritos — avatares circulares */}
       {favoriteArtists.length > 0 && (
         <View style={styles.sectionBlock} testID="search-favorite-artists">
           <View style={styles.sectionHeaderPad}>
@@ -358,7 +274,43 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
         </View>
       )}
 
-      {/* 5. Para você — lista vertical (10 faixas recomendadas) */}
+      {/* 3. Ouvidas recentemente — lista vertical curta (5 faixas) */}
+      {recentTracks.length > 0 && (
+        <View style={styles.sectionBlock} testID="search-recent-tracks">
+          <View style={styles.sectionHeaderPad}>
+            <Text style={styles.sectionEyebrow}>RETOMAR</Text>
+            <Text style={styles.sectionTitle}>Ouvidas recentemente</Text>
+          </View>
+          <View style={styles.trackListContainer}>
+            {recentTracks.slice(0, 5).map((track, index) => (
+              <TrackCard
+                key={track.id}
+                id={track.id}
+                title={track.title}
+                artist={track.artist}
+                durationText={track.formattedDuration}
+                thumbnailUrl={track.thumbnailUrl}
+                isActive={activeTrackId === track.id}
+                isPlaying={isPlaying}
+                isLocalDevice={track.isLocalDevice}
+                isDownloaded={!track.isLocalDevice && downloadedIds.has(track.id)}
+                isDownloading={!track.isLocalDevice && downloadingId === track.id}
+                isQueued={!track.isLocalDevice && queuedDownloadIds.has(track.id)}
+                downloadProgress={downloadProgress}
+                onPress={() => onPlayRecentTrack(track, index)}
+                onAddToPlaylist={() => onAddToPlaylist(track)}
+                onDownload={
+                  !track.isLocalDevice ? () => onDownloadTrack(track) : undefined
+                }
+                onPlayNext={() => onPlayNext(track)}
+                onAddToQueue={() => onAddToQueue(track)}
+              />
+            ))}
+          </View>
+        </View>
+      )}
+
+      {/* 4. Para você — lista vertical (10 faixas recomendadas) */}
       {showRecommendationsSection && (
         <View style={styles.sectionBlock} testID="search-recommendations">
           <View style={styles.sectionHeaderRow}>
@@ -464,10 +416,6 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '700',
   },
-  exploreSection: {
-    paddingHorizontal: 16,
-    marginBottom: 22,
-  },
   sectionBlock: {
     marginBottom: 24,
   },
@@ -498,32 +446,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#FFFFFF',
     letterSpacing: -0.3,
-  },
-  genreChipsScroll: {
-    marginTop: 12,
-    marginHorizontal: -16,
-  },
-  genreChipsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    gap: 8,
-  },
-  genreChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 20,
-    backgroundColor: 'rgba(255, 255, 255, 0.06)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-  },
-  genreChipText: {
-    fontSize: 13,
-    fontWeight: '500',
-    color: '#E5E5EA',
   },
   playlistCarouselContent: {
     paddingHorizontal: 16,
