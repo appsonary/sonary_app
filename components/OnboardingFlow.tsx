@@ -107,6 +107,7 @@ export interface OnboardingFlowProps extends Omit<OnboardingSetupProps, 'active'
   onFinish: (result: OnboardingFinishResult) => void;
   /** Voltar na primeira tela ou botão Fechar quando aberto pelo menu ("Personalizar experiência"). */
   onClose: (tasteChanged?: boolean) => void;
+  bottomInset?: number;
 }
 
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
@@ -115,6 +116,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   onEnableLocalMedia,
   onClose,
   onFinish,
+  bottomInset = 0,
   ...setupProps
 }) => {
   const { width, height } = useWindowDimensions();
@@ -338,7 +340,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   return (
     <Animated.View
-      style={[styles.root, { opacity }]}
+      style={[styles.root, bottomInset > 0 && { bottom: bottomInset }, { opacity }]}
       testID="onboarding-flow"
       accessibilityViewIsModal
     >

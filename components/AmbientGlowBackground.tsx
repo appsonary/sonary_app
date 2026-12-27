@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { LayoutChangeEvent, StyleSheet, useWindowDimensions, View } from 'react-native';
 import {
   Blur,
@@ -38,10 +38,10 @@ const VIGNETTE_COLORS = [
 ];
 const VIGNETTE_POSITIONS = [0, 0.16, 0.34, 0.52, 0.66, 0.77, 0.86];
 
-export function AmbientGlowBackground({
+const AmbientGlowBackgroundInner: React.FC<AmbientGlowBackgroundProps> = ({
   artworkUri,
   crossfadeDurationMs = CROSSFADE_DURATION_MS,
-}: AmbientGlowBackgroundProps) {
+}) => {
   const windowSize = useWindowDimensions();
   const [canvasSize, setCanvasSize] = useState({
     width: Math.max(1, windowSize.width || 390),
@@ -116,7 +116,15 @@ export function AmbientGlowBackground({
       setImages({ prev: null, curr: loadedImage });
       currOpacity.value = withTiming(GLOW_OPACITY, { duration: crossfadeDurationMs });
     }
-  }, [artworkUri, loadedImage, crossfadeDurationMs, prevOpacity, currOpacity, clearPrevImage, clearAllImages]);
+  }, [
+    artworkUri,
+    loadedImage,
+    crossfadeDurationMs,
+    prevOpacity,
+    currOpacity,
+    clearPrevImage,
+    clearAllImages,
+  ]);
 
   const handleLayout = useCallback((e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -199,6 +207,12 @@ export function AmbientGlowBackground({
       </Canvas>
     </View>
   );
+};
+
+const AmbientGlowBackgroundCanvas = memo(AmbientGlowBackgroundInner);
+
+export function AmbientGlowBackground(props: AmbientGlowBackgroundProps) {
+  return <AmbientGlowBackgroundCanvas {...props} />;
 }
 
 const styles = StyleSheet.create({
@@ -510,31 +524,30 @@ function loadArtworkPaletteAsync(artworkUri: string): Promise<LyricsBackdropPale
   return task;
 }
 
-export function useArtworkLyricsPalette(artworkUri?: string | null): LyricsBackdropPalette {
+function useArtworkPaletteCore(artworkUri?: string | null): LyricsBackdropPalette | null {
   const cached = artworkUri ? artworkLyricsPaletteCache.get(artworkUri) : undefined;
   const [resolved, setResolved] = useState<{
-    uri: string | null;
+    uri: string;
     palette: LyricsBackdropPalette;
-  }>({
-    uri: cached && artworkUri ? artworkUri : null,
-    palette: cached ?? DEFAULT_LYRICS_PALETTE,
-  });
+  } | null>(cached && artworkUri ? { uri: artworkUri, palette: cached } : null);
 
   useEffect(() => {
     if (!artworkUri) {
-      setResolved({ uri: null, palette: DEFAULT_LYRICS_PALETTE });
+      setResolved((prev) => (prev === null ? prev : null));
       return;
     }
-    const hit = artworkLyricsPaletteCache.get(artworkUri);
-    if (hit) {
-      setResolved({ uri: artworkUri, palette: hit });
+    if (artworkLyricsPaletteCache.has(artworkUri)) {
       return;
     }
 
     let cancelled = false;
     void loadArtworkPaletteAsync(artworkUri).then((extracted) => {
       if (!cancelled && extracted) {
-        setResolved({ uri: artworkUri, palette: extracted });
+        setResolved((prev) =>
+          prev && prev.uri === artworkUri && prev.palette === extracted
+            ? prev
+            : { uri: artworkUri, palette: extracted }
+        );
       }
     });
     return () => {
@@ -542,50 +555,25 @@ export function useArtworkLyricsPalette(artworkUri?: string | null): LyricsBackd
     };
   }, [artworkUri]);
 
-  if (!artworkUri) return DEFAULT_LYRICS_PALETTE;
+  if (!artworkUri) return null;
   if (cached) return cached;
-  return resolved.uri === artworkUri ? resolved.palette : DEFAULT_LYRICS_PALETTE;
+  return resolved && resolved.uri === artworkUri ? resolved.palette : null;
+}
+
+export function useArtworkLyricsPalette(artworkUri?: string | null): LyricsBackdropPalette {
+  return useArtworkPaletteCore(artworkUri) ?? DEFAULT_LYRICS_PALETTE;
 }
 
 /**
  * Retorna a cor de fundo real extraída da capa para o mini player recolhido,
- * compartilhando o mesmo cache LRU da tela de letras e usando fallback seguro
- * enquanto a imagem carrega ou em ambientes sem decodificador Skia nativo.
+ * compartilhando o mesmo cache LRU e hook interno da tela de letras com zero
+ * re-render redundante em cache hit.
  */
 export function useArtworkMiniPlayerColor(
   artworkUri?: string | null,
   fallbackColor: string = DEFAULT_LYRICS_PALETTE.miniColor
 ): string {
-  const cached = artworkUri ? artworkLyricsPaletteCache.get(artworkUri) : undefined;
-  const [resolved, setResolved] = useState<{ uri: string | null; color: string } | null>(
-    cached && artworkUri ? { uri: artworkUri, color: cached.miniColor } : null
-  );
-
-  useEffect(() => {
-    if (!artworkUri) {
-      setResolved(null);
-      return;
-    }
-    const hit = artworkLyricsPaletteCache.get(artworkUri);
-    if (hit) {
-      setResolved({ uri: artworkUri, color: hit.miniColor });
-      return;
-    }
-
-    let cancelled = false;
-    void loadArtworkPaletteAsync(artworkUri).then((extracted) => {
-      if (!cancelled && extracted) {
-        setResolved({ uri: artworkUri, color: extracted.miniColor });
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [artworkUri]);
-
-  if (!artworkUri) return fallbackColor;
-  if (cached) return cached.miniColor;
-  return resolved && resolved.uri === artworkUri ? resolved.color : fallbackColor;
+  return useArtworkPaletteCore(artworkUri)?.miniColor ?? fallbackColor;
 }
 
 /**

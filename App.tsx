@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -6,6 +6,7 @@ import {
   Easing,
   FlatList,
   Image,
+  InteractionManager,
   Keyboard,
   Linking,
   PermissionsAndroid,
@@ -22,6 +23,67 @@ import {
   View,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+
+interface SearchTrackRowProps {
+  item: TrackSummary;
+  index: number;
+  isActive: boolean;
+  isPlaying: boolean;
+  isDownloaded: boolean;
+  isDownloading: boolean;
+  isQueued: boolean;
+  downloadProgress: number;
+  onSelect: (item: TrackSummary, index: number) => void;
+  onAddToPlaylist: (item: TrackSummary) => void;
+  onDownload: (item: TrackSummary) => void;
+  onPlayNext: (item: TrackSummary) => void;
+  onAddToQueue: (item: TrackSummary) => void;
+}
+
+const SearchTrackRow = memo<SearchTrackRowProps>(
+  ({
+    item,
+    index,
+    isActive,
+    isPlaying,
+    isDownloaded,
+    isDownloading,
+    isQueued,
+    downloadProgress,
+    onSelect,
+    onAddToPlaylist,
+    onDownload,
+    onPlayNext,
+    onAddToQueue,
+  }) => {
+    const handlePress = useCallback(() => onSelect(item, index), [onSelect, item, index]);
+    const handleAdd = useCallback(() => onAddToPlaylist(item), [onAddToPlaylist, item]);
+    const handleDl = useCallback(() => onDownload(item), [onDownload, item]);
+    const handleNext = useCallback(() => onPlayNext(item), [onPlayNext, item]);
+    const handleQueue = useCallback(() => onAddToQueue(item), [onAddToQueue, item]);
+
+    return (
+      <TrackCard
+        id={item.id}
+        title={item.title}
+        artist={item.artist}
+        durationText={item.formattedDuration}
+        thumbnailUrl={item.thumbnailUrl}
+        isActive={isActive}
+        isPlaying={isPlaying}
+        isDownloaded={isDownloaded}
+        isDownloading={isDownloading}
+        isQueued={isQueued}
+        downloadProgress={isDownloading ? downloadProgress : 0}
+        onPress={handlePress}
+        onAddToPlaylist={handleAdd}
+        onDownload={handleDl}
+        onPlayNext={handleNext}
+        onAddToQueue={handleQueue}
+      />
+    );
+  }
+);
 
 /**
  * Agrupa vários setState em um único render. Necessário porque o app roda na arquitetura antiga
@@ -323,6 +385,7 @@ import {
   setLocalMediaEnabled,
 } from './services/localMedia';
 import { BACK_PRIORITY, useBackHandler } from './services/backNavigation';
+import { useAndroidNavBarInset } from './services/systemInsets';
 import {
   completeOnboarding,
   loadOnboardingTaste,
@@ -379,6 +442,7 @@ import {
   setGenjutsuAppActive,
   setGenjutsuHasActiveDownloads,
   setGenjutsuPlaybackBuffering,
+  setGenjutsuPlayerTransitionActive,
   tryBuildGenjutsuPlaybackUrl,
   updatePrewarmPriorityQueue,
 } from './services/headCache';
@@ -942,11 +1006,13 @@ export default function App() {
   const [measuredNavHeight, setMeasuredNavHeight] = useState(66);
   const [safeAreaHeight, setSafeAreaHeight] = useState(windowHeight);
   const [measuredMiniPlayerY, setMeasuredMiniPlayerY] = useState<number | null>(null);
+  const androidNavBarInset = useAndroidNavBarInset();
   const isPersistentPlayerEnv = typeof requestAnimationFrame === 'function';
   const navBarHeight = isDesktop ? 0 : measuredNavHeight;
+  const effectiveBottomBarHeight = isDesktop ? androidNavBarInset : navBarHeight + androidNavBarInset;
   const defaultCollapseDistance = Math.max(
     200,
-    safeAreaHeight - (isDesktop ? 62 : 62 + navBarHeight)
+    safeAreaHeight - (62 + effectiveBottomBarHeight)
   );
   const collapseDistance =
     measuredMiniPlayerY !== null && measuredMiniPlayerY >= 200
@@ -1169,19 +1235,22 @@ export default function App() {
     }
     map.set(track.id, track.artists);
   }, []);
-  const activeTrack: Track | undefined =
-    optimisticTrack ??
-    nativeActiveTrack ??
-    (restoredSession
-      ? {
-        id: restoredSession.track.id,
-        url: '',
-        title: restoredSession.track.title,
-        artist: restoredSession.track.artist,
-        artwork: restoredSession.track.thumbnailUrl,
-        duration: restoredSession.track.duration,
-      }
-      : undefined);
+  const activeTrack: Track | undefined = useMemo(
+    () =>
+      optimisticTrack ??
+      nativeActiveTrack ??
+      (restoredSession
+        ? {
+            id: restoredSession.track.id,
+            url: '',
+            title: restoredSession.track.title,
+            artist: restoredSession.track.artist,
+            artwork: restoredSession.track.thumbnailUrl,
+            duration: restoredSession.track.duration,
+          }
+        : undefined),
+    [optimisticTrack, nativeActiveTrack, restoredSession]
+  );
 
   const handleBottomDockLayout = useCallback(
     (e: any) => {
@@ -3457,6 +3526,7 @@ export default function App() {
       }
       if (isPersistentPlayerEnv && !fromDrag && typeof requestAnimationFrame === 'function') {
         isNowPlayingVisibleRef.current = true;
+        setGenjutsuPlayerTransitionActive(true);
         const anim = settle(modalTranslateY, {
           toValue: 0,
           from: collapseDistance,
@@ -3466,6 +3536,7 @@ export default function App() {
         anim.start(({ finished }) => {
           if (activeMorphAnimRef.current === anim) {
             activeMorphAnimRef.current = null;
+            setGenjutsuPlayerTransitionActive(false);
           }
           if (finished !== false) {
             isMiniDraggingRef.current = false;
@@ -3473,17 +3544,22 @@ export default function App() {
         });
         openMorphRafRef.current = requestAnimationFrame(() => {
           openMorphRafRef.current = null;
-          setMorphEpoch((e) => e + 1);
-          setIsNowPlayingVisible(true);
-          setIsMiniDragging(false);
+          batchUiUpdates(() => {
+            setMorphEpoch((e) => e + 1);
+            setIsNowPlayingVisible(true);
+            setIsMiniDragging(false);
+          });
         });
         return;
       }
       // Order matters: called from an Animated callback (no batching on old arch), so
       // clearing isMiniDragging first would render visible=false and snap the player to collapsed.
-      setMorphEpoch((e) => e + 1);
-      setIsNowPlayingVisible(true);
-      setIsMiniDragging(false);
+      setGenjutsuPlayerTransitionActive(false);
+      batchUiUpdates(() => {
+        setMorphEpoch((e) => e + 1);
+        setIsNowPlayingVisible(true);
+        setIsMiniDragging(false);
+      });
     },
     [cancelPendingOpenMorphRaf, collapseDistance, isPersistentPlayerEnv, modalTranslateY]
   );
@@ -3492,17 +3568,21 @@ export default function App() {
     cancelPendingOpenMorphRaf();
     activeMorphAnimRef.current?.stop();
     activeMorphAnimRef.current = null;
+    setGenjutsuPlayerTransitionActive(false);
     isMiniDraggingRef.current = false;
     isNowPlayingVisibleRef.current = false;
-    setIsMiniDragging(false);
     modalTranslateY.setValue(collapseDistance);
-    setIsNowPlayingVisible(false);
+    batchUiUpdates(() => {
+      setIsMiniDragging(false);
+      setIsNowPlayingVisible(false);
+    });
   }, [cancelPendingOpenMorphRaf, collapseDistance, modalTranslateY]);
 
   const handleMiniDragMove = useCallback(
     (dy: number) => {
       if (!isMiniDraggingRef.current) {
         isMiniDraggingRef.current = true;
+        setGenjutsuPlayerTransitionActive(true);
         if (!isPersistentPlayerEnv || Boolean(effectiveToastMessage)) {
           setIsMiniDragging(true);
         }
@@ -3524,6 +3604,7 @@ export default function App() {
 
   const handleMiniDragCancel = useCallback((dy = 0, vy = 0) => {
     activeMorphAnimRef.current?.stop();
+    setGenjutsuPlayerTransitionActive(true);
     const anim = settle(modalTranslateY, {
       toValue: collapseDistance,
       from: Math.max(0, Math.min(collapseDistance, collapseDistance + dy)),
@@ -3534,6 +3615,7 @@ export default function App() {
     anim.start(({ finished }) => {
       if (activeMorphAnimRef.current === anim) {
         activeMorphAnimRef.current = null;
+        setGenjutsuPlayerTransitionActive(false);
       }
       if (finished !== false) {
         isMiniDraggingRef.current = false;
@@ -3548,6 +3630,7 @@ export default function App() {
         const currentY = Math.max(0, Math.min(collapseDistance, collapseDistance + dy));
         modalTranslateY.setValue(currentY);
         activeMorphAnimRef.current?.stop();
+        setGenjutsuPlayerTransitionActive(true);
         const anim = settle(modalTranslateY, {
           toValue: 0,
           from: currentY,
@@ -3559,6 +3642,7 @@ export default function App() {
         anim.start(({ finished }) => {
           if (activeMorphAnimRef.current === anim) {
             activeMorphAnimRef.current = null;
+            setGenjutsuPlayerTransitionActive(false);
           }
           if (finished !== false) {
             openNowPlayingPlayer(true);
@@ -6311,28 +6395,39 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    const orderedPlaylists = [...playlists].sort((a, b) => {
-      if (a.id === FAVORITES_PLAYLIST_ID) return -1;
-      if (b.id === FAVORITES_PLAYLIST_ID) return 1;
-      return 0;
-    });
-    void Promise.allSettled(
-      orderedPlaylists.slice(0, 15).map((p) => getPlaylistById(p.id))
-    ).then((results) => {
+    const runBatch = () => {
       if (cancelled) return;
-      const trackIds: string[] = [];
-      for (const res of results) {
-        if (res.status === 'fulfilled' && res.value?.tracks) {
-          for (const item of res.value.tracks) {
-            const tid = item.trackId || item.id;
-            if (tid) trackIds.push(tid);
+      const orderedPlaylists = [...playlists].sort((a, b) => {
+        if (a.id === FAVORITES_PLAYLIST_ID) return -1;
+        if (b.id === FAVORITES_PLAYLIST_ID) return 1;
+        return 0;
+      });
+      void Promise.allSettled(
+        orderedPlaylists.slice(0, 15).map((p) => getPlaylistById(p.id))
+      ).then((results) => {
+        if (cancelled) return;
+        const trackIds: string[] = [];
+        for (const res of results) {
+          if (res.status === 'fulfilled' && res.value?.tracks) {
+            for (const item of res.value.tracks) {
+              const tid = item.trackId || item.id;
+              if (tid) trackIds.push(tid);
+            }
           }
         }
-      }
-      updatePrewarmPriorityQueue({ playlistTrackIds: trackIds });
-    });
+        updatePrewarmPriorityQueue({ playlistTrackIds: trackIds });
+      });
+    };
+    const interactionTask =
+      typeof InteractionManager?.runAfterInteractions === 'function'
+        ? InteractionManager.runAfterInteractions(runBatch)
+        : null;
+    if (!interactionTask) {
+      runBatch();
+    }
     return () => {
       cancelled = true;
+      interactionTask?.cancel?.();
     };
   }, [playlists]);
 
@@ -6757,11 +6852,523 @@ export default function App() {
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
+  const directLinkTrack = useMemo(() => {
+    const directLinkVideoId = lastSearchedQuery
+      ? extractDirectMediaId(lastSearchedQuery)
+      : null;
+    return directLinkVideoId && searchResults[0]?.id === directLinkVideoId
+      ? searchResults[0]
+      : null;
+  }, [lastSearchedQuery, searchResults]);
+
+  const displayedSearchTracks = useMemo(
+    () => (directLinkTrack ? searchResults.slice(1) : searchResults),
+    [directLinkTrack, searchResults]
+  );
+
+  const quickPicksTracks = useMemo(
+    () =>
+      displayedSearchTracks.slice(0, 8).map((t) => ({
+        id: t.id,
+        title: t.title,
+        artist: t.artist,
+        duration: t.duration,
+        formattedDuration: t.formattedDuration,
+        thumbnailUrl: t.thumbnailUrl,
+      })),
+    [displayedSearchTracks]
+  );
+
+  const quickPicksDownloadProgress = useMemo(() => {
+    if (!downloadingId) return 0;
+    return displayedSearchTracks.slice(0, 8).some((t) => t.id === downloadingId)
+      ? downloadProgress
+      : 0;
+  }, [downloadingId, downloadProgress, displayedSearchTracks]);
+
+  // Callbacks estáveis para preservar React.memo em SearchDiscoveryHome, LibrarySection, DownloadsSection, QuickPicksSection, PersistentMiniPlayer e NowPlayingModal
+  const latestUiRef = useRef({
+    activeTrack,
+    activeQueueIndex,
+    recentHistoryTracks,
+    recommendedTracks,
+    displayedSearchTracks,
+    isPickingPlaylistImport,
+    dismissSearchKeyboard,
+    confirmCurrentSearchHistory,
+    handleSelectTrack,
+    handleOpenAddToPlaylist,
+    handleDownload,
+    handlePlayNext,
+    handleAddToQueue,
+    openArtistProfile,
+    loadDiscoveryHome,
+    openPlaylistDetail,
+    handlePrefetchPlaylist,
+    handleQuickCreatePlaylist,
+    handleOpenExternalImport,
+    handleChangeDownloadsSortMode,
+    handleEnableAndScanLocalMedia,
+    handleRescanLocalMedia,
+    handleToggleExcludedFolder,
+    handleRestoreHiddenLocalTracks,
+    handlePlayOfflineTrack,
+    handlePlayOfflinePlaylist,
+    handleDeleteOfflineTrack,
+    handleRevalidateLocalTrack,
+    handleHideLocalTrack,
+    handleDeleteLocalTrackFromDevice,
+    handleTogglePlay,
+    handleSkipNext,
+    handleSkipPrevious,
+    handleSeekRelative,
+    handleSeekTo,
+    handleToggleFavorite,
+    handleToggleRepeat,
+    handleToggleShuffle,
+    handleToggleMute,
+    handleStartTrackRadio,
+    handleStartArtistRadio,
+    syncPlayerQueue,
+    revealOfflineBanner,
+    showToast,
+    closeNowPlayingImmediate,
+    openNowPlayingPlayer,
+    cancelPendingOpenMorphRaf,
+  });
+  latestUiRef.current = {
+    activeTrack,
+    activeQueueIndex,
+    recentHistoryTracks,
+    recommendedTracks,
+    displayedSearchTracks,
+    isPickingPlaylistImport,
+    dismissSearchKeyboard,
+    confirmCurrentSearchHistory,
+    handleSelectTrack,
+    handleOpenAddToPlaylist,
+    handleDownload,
+    handlePlayNext,
+    handleAddToQueue,
+    openArtistProfile,
+    loadDiscoveryHome,
+    openPlaylistDetail,
+    handlePrefetchPlaylist,
+    handleQuickCreatePlaylist,
+    handleOpenExternalImport,
+    handleChangeDownloadsSortMode,
+    handleEnableAndScanLocalMedia,
+    handleRescanLocalMedia,
+    handleToggleExcludedFolder,
+    handleRestoreHiddenLocalTracks,
+    handlePlayOfflineTrack,
+    handlePlayOfflinePlaylist,
+    handleDeleteOfflineTrack,
+    handleRevalidateLocalTrack,
+    handleHideLocalTrack,
+    handleDeleteLocalTrackFromDevice,
+    handleTogglePlay,
+    handleSkipNext,
+    handleSkipPrevious,
+    handleSeekRelative,
+    handleSeekTo,
+    handleToggleFavorite,
+    handleToggleRepeat,
+    handleToggleShuffle,
+    handleToggleMute,
+    handleStartTrackRadio,
+    handleStartArtistRadio,
+    syncPlayerQueue,
+    revealOfflineBanner,
+    showToast,
+    closeNowPlayingImmediate,
+    openNowPlayingPlayer,
+    cancelPendingOpenMorphRaf,
+  };
+
+  const stableSelectSearchTrack = useCallback((item: TrackSummary, index: number) => {
+    latestUiRef.current.dismissSearchKeyboard();
+    latestUiRef.current.confirmCurrentSearchHistory();
+    void latestUiRef.current.handleSelectTrack(item, index);
+  }, []);
+  const stableSelectQuickPickTrack = useCallback((track: { id: string }, index: number) => {
+    const found = latestUiRef.current.displayedSearchTracks.find((r) => r.id === track.id);
+    if (found) {
+      latestUiRef.current.dismissSearchKeyboard();
+      latestUiRef.current.confirmCurrentSearchHistory();
+      void latestUiRef.current.handleSelectTrack(found, index);
+    }
+  }, []);
+  const stableAddQuickPickToPlaylist = useCallback((track: { id: string }) => {
+    const found = latestUiRef.current.displayedSearchTracks.find((r) => r.id === track.id);
+    if (found) latestUiRef.current.handleOpenAddToPlaylist(found);
+  }, []);
+  const stableDownloadQuickPickTrack = useCallback((track: { id: string }) => {
+    const found = latestUiRef.current.displayedSearchTracks.find((r) => r.id === track.id);
+    if (found) void latestUiRef.current.handleDownload(found);
+  }, []);
+  const stablePlayNextQuickPickTrack = useCallback((track: { id: string }) => {
+    const found = latestUiRef.current.displayedSearchTracks.find((r) => r.id === track.id);
+    if (found) void latestUiRef.current.handlePlayNext(found);
+  }, []);
+  const stableAddQuickPickToQueue = useCallback((track: { id: string }) => {
+    const found = latestUiRef.current.displayedSearchTracks.find((r) => r.id === track.id);
+    if (found) void latestUiRef.current.handleAddToQueue(found);
+  }, []);
+  const stableAddTrackToPlaylist = useCallback((track: TrackSummary) => {
+    latestUiRef.current.handleOpenAddToPlaylist(track);
+  }, []);
+  const stableDownloadTrack = useCallback((track: TrackSummary) => {
+    void latestUiRef.current.handleDownload(track);
+  }, []);
+  const stablePlayNextTrack = useCallback((track: TrackSummary) => {
+    void latestUiRef.current.handlePlayNext(track);
+  }, []);
+  const stableAddTrackToQueue = useCallback((track: TrackSummary) => {
+    void latestUiRef.current.handleAddToQueue(track);
+  }, []);
+  const stableSelectPlaylist = useCallback((plId: string) => {
+    void latestUiRef.current.openPlaylistDetail(plId);
+  }, []);
+  const stablePrefetchPlaylist = useCallback((plId: string) => {
+    latestUiRef.current.handlePrefetchPlaylist(plId);
+  }, []);
+  const stablePlayRecentTrack = useCallback((track: RecentDiscoveryTrack, idx: number) => {
+    activePlaylistRef.current = {
+      type: 'search',
+      tracks: latestUiRef.current.recentHistoryTracks,
+    };
+    void latestUiRef.current.handleSelectTrack(track, idx, {
+      preservePlaylistContext: true,
+    });
+  }, []);
+  const stableSelectFavoriteArtist = useCallback((artist: FavoriteArtistItem) => {
+    latestUiRef.current.openArtistProfile({
+      name: artist.name,
+      channelId: artist.channelId,
+      avatarUrl: artist.avatarUrl || undefined,
+    });
+  }, []);
+  const stablePlayRecommendedTrack = useCallback((track: TrackSummary, idx: number) => {
+    activePlaylistRef.current = {
+      type: 'search',
+      tracks: latestUiRef.current.recommendedTracks,
+    };
+    void latestUiRef.current.handleSelectTrack(track, idx, {
+      preservePlaylistContext: true,
+    });
+  }, []);
+  const stableRefreshRecommendations = useCallback(() => {
+    void latestUiRef.current.loadDiscoveryHome({ forceRefreshRecommendations: true });
+  }, []);
+  const stableOpenMediaProvider = useCallback(() => {
+    setIsExtensionModalVisible(true);
+  }, []);
+
+  const stableToggleQuickCreate = useCallback(() => {
+    setIsQuickCreateVisible((prev) => !prev);
+  }, []);
+  const stableSubmitQuickCreate = useCallback(() => {
+    void latestUiRef.current.handleQuickCreatePlaylist();
+  }, []);
+  const stableImportPlaylist = useCallback(async () => {
+    if (latestUiRef.current.isPickingPlaylistImport) return;
+    setIsPickingPlaylistImport(true);
+    try {
+      const picked = await pickPlaylistFile();
+      if (!picked) return;
+      setPickedPlaylistImport(picked);
+    } catch (err) {
+      latestUiRef.current.showToast(
+        err instanceof Error ? err.message : 'Arquivo de playlist inválido ou corrompido.',
+        'error'
+      );
+    } finally {
+      setIsPickingPlaylistImport(false);
+    }
+  }, []);
+  const stableOpenExternalImportStatus = useCallback(() => {
+    setIsExternalImportVisible(true);
+  }, []);
+  const stableDismissExternalImportBanner = useCallback(() => {
+    void dismissExternalImportJob();
+  }, []);
+  const stableOpenExternalImport = useCallback(() => {
+    latestUiRef.current.handleOpenExternalImport();
+  }, []);
+
+  const stableChangeDownloadsSortMode = useCallback((mode: DownloadsSortMode) => {
+    latestUiRef.current.handleChangeDownloadsSortMode(mode);
+  }, []);
+  const stableEnableAndScanLocalMedia = useCallback(() => {
+    void latestUiRef.current.handleEnableAndScanLocalMedia();
+  }, []);
+  const stableRescanLocalMedia = useCallback(() => {
+    void latestUiRef.current.handleRescanLocalMedia();
+  }, []);
+  const stableToggleExcludedFolder = useCallback((folderName: string) => {
+    latestUiRef.current.handleToggleExcludedFolder(folderName);
+  }, []);
+  const stableRestoreHiddenLocalTracks = useCallback(() => {
+    void latestUiRef.current.handleRestoreHiddenLocalTracks();
+  }, []);
+  const stablePlayOfflineTrack = useCallback(
+    (item: UnifiedOfflineTrackItem, visibleQueue: UnifiedOfflineTrackItem[]) => {
+      void latestUiRef.current.handlePlayOfflineTrack(item, visibleQueue);
+    },
+    []
+  );
+  const stableOpenOfflinePlaylist = useCallback((plId: string) => {
+    void latestUiRef.current.openPlaylistDetail(plId, { offlineOnly: true });
+  }, []);
+  const stablePlayOfflinePlaylist = useCallback((plId: string) => {
+    void latestUiRef.current.handlePlayOfflinePlaylist(plId);
+  }, []);
+  const stableAddOfflineToPlaylist = useCallback((item: UnifiedOfflineTrackItem) => {
+    latestUiRef.current.handleOpenAddToPlaylist({
+      id: item.id,
+      title: item.title,
+      artist: item.artist,
+      duration: item.duration,
+      thumbnailUrl: item.thumbnailUrl,
+    });
+  }, []);
+  const stableDeleteOfflineTrack = useCallback((trackId: string) => {
+    void latestUiRef.current.handleDeleteOfflineTrack(trackId);
+  }, []);
+  const stableEditLocalTrack = useCallback((track: LocalDeviceTrack) => {
+    setEditingLocalTrack(track);
+  }, []);
+  const stableRevalidateLocalTrack = useCallback((track: LocalDeviceTrack) => {
+    void latestUiRef.current.handleRevalidateLocalTrack(track);
+  }, []);
+  const stableHideLocalTrack = useCallback((track: LocalDeviceTrack) => {
+    void latestUiRef.current.handleHideLocalTrack(track);
+  }, []);
+  const stableDeleteLocalTrackFromDevice = useCallback((track: LocalDeviceTrack) => {
+    void latestUiRef.current.handleDeleteLocalTrackFromDevice(track);
+  }, []);
+  const stablePlayOfflineNext = useCallback((item: UnifiedOfflineTrackItem) => {
+    void latestUiRef.current.handlePlayNext({
+      id: item.id,
+      title: item.title,
+      artist: item.artist,
+      duration: item.duration,
+      thumbnailUrl: item.thumbnailUrl,
+      localUri: item.localUri,
+      downloadedAt: item.timestamp,
+    });
+  }, []);
+  const stableAddOfflineToQueue = useCallback((item: UnifiedOfflineTrackItem) => {
+    void latestUiRef.current.handleAddToQueue({
+      id: item.id,
+      title: item.title,
+      artist: item.artist,
+      duration: item.duration,
+      thumbnailUrl: item.thumbnailUrl,
+      localUri: item.localUri,
+      downloadedAt: item.timestamp,
+    });
+  }, []);
+
+  const stableExpandMiniPlayer = useCallback(() => {
+    latestUiRef.current.openNowPlayingPlayer(false);
+  }, []);
+  const stableTogglePlay = useCallback(() => {
+    void latestUiRef.current.handleTogglePlay();
+  }, []);
+  const stableSkipNext = useCallback(() => {
+    void latestUiRef.current.handleSkipNext();
+  }, []);
+  const stableSkipPrevious = useCallback((forcePrevious?: boolean) => {
+    void latestUiRef.current.handleSkipPrevious(forcePrevious);
+  }, []);
+  const stableSeekRelative = useCallback((delta: number) => {
+    void latestUiRef.current.handleSeekRelative(delta);
+  }, []);
+  const stableSeekTo = useCallback((pos: number) => {
+    void latestUiRef.current.handleSeekTo(pos);
+  }, []);
+  const stableToggleFavorite = useCallback(() => {
+    void latestUiRef.current.handleToggleFavorite();
+  }, []);
+  const stableToggleRepeat = useCallback(() => {
+    void latestUiRef.current.handleToggleRepeat();
+  }, []);
+  const stableToggleShuffle = useCallback(() => {
+    void latestUiRef.current.handleToggleShuffle();
+  }, []);
+  const stableToggleMute = useCallback(() => {
+    void latestUiRef.current.handleToggleMute();
+  }, []);
+  const stableCloseNowPlaying = useCallback(() => {
+    latestUiRef.current.cancelPendingOpenMorphRaf();
+    setGenjutsuPlayerTransitionActive(false);
+    isMiniDraggingRef.current = false;
+    isNowPlayingVisibleRef.current = false;
+    batchUiUpdates(() => {
+      setIsMiniDragging(false);
+      setIsNowPlayingVisible(false);
+    });
+  }, []);
+  const stableModalWindowShow = useCallback(() => {
+    isMiniDraggingRef.current = false;
+    setIsMiniDragging(false);
+  }, []);
+  const stableModalAddToPlaylist = useCallback(() => {
+    const t = latestUiRef.current.activeTrack;
+    if (!t) return;
+    latestUiRef.current.handleOpenAddToPlaylist({
+      id: t.id,
+      title: t.title || 'Música',
+      artist: t.artist || 'Artista',
+      duration: t.duration || 0,
+      thumbnailUrl: typeof t.artwork === 'string' ? t.artwork : '',
+    });
+  }, []);
+  const stableModalPlayNext = useCallback(() => {
+    const t = latestUiRef.current.activeTrack;
+    if (!t) return;
+    const secs = t.duration || 0;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.floor(secs % 60);
+    void latestUiRef.current.handlePlayNext({
+      id: t.id,
+      title: t.title || 'Música',
+      artist: t.artist || 'Artista',
+      duration: secs,
+      formattedDuration: secs > 0 ? `${mins}:${rem < 10 ? '0' : ''}${rem}` : '0:00',
+      thumbnailUrl: typeof t.artwork === 'string' ? t.artwork : '',
+    });
+  }, []);
+  const stableModalAddToQueue = useCallback(() => {
+    const t = latestUiRef.current.activeTrack;
+    if (!t) return;
+    const secs = t.duration || 0;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.floor(secs % 60);
+    void latestUiRef.current.handleAddToQueue({
+      id: t.id,
+      title: t.title || 'Música',
+      artist: t.artist || 'Artista',
+      duration: secs,
+      formattedDuration: secs > 0 ? `${mins}:${rem < 10 ? '0' : ''}${rem}` : '0:00',
+      thumbnailUrl: typeof t.artwork === 'string' ? t.artwork : '',
+    });
+  }, []);
+  const stableModalSelectQueueTrack = useCallback(async (qTrack: Track, qIdx: number) => {
+    const qId = String(qTrack.id || '');
+    const isLocalUrl =
+      typeof qTrack.url === 'string' &&
+      qTrack.url.length > 0 &&
+      !/^https?:\/\//i.test(qTrack.url);
+    if (
+      (isCurrentlyOffline() || !isMediaProviderAvailable()) &&
+      !isLocalUrl &&
+      !isLocalDeviceTrackId(qId)
+    ) {
+      const localUri = await getLocalTrackUri(qId);
+      if (!localUri) {
+        if (isCurrentlyOffline()) {
+          latestUiRef.current.revealOfflineBanner();
+        } else {
+          latestUiRef.current.showToast(
+            'Conecte uma fonte de músicas para reproduzir faixas online',
+            'warning'
+          );
+        }
+        return;
+      }
+      const secs = qTrack.duration || 0;
+      const mins = Math.floor(secs / 60);
+      const rem = Math.floor(secs % 60);
+      await latestUiRef.current.handleSelectTrack({
+        id: qId,
+        title: qTrack.title || 'Música',
+        artist: qTrack.artist || 'Artista',
+        duration: secs,
+        formattedDuration: secs > 0 ? `${mins}:${rem < 10 ? '0' : ''}${rem}` : '0:00',
+        thumbnailUrl: typeof qTrack.artwork === 'string' ? qTrack.artwork : '',
+      });
+      return;
+    }
+    const targetIndex = latestUiRef.current.activeQueueIndex + 1 + qIdx;
+    await skipToIndex(targetIndex);
+    await latestUiRef.current.syncPlayerQueue();
+  }, []);
+  const stableModalRemoveQueueTrack = useCallback(async (qIdx: number) => {
+    const targetIndex = latestUiRef.current.activeQueueIndex + 1 + qIdx;
+    await removeTrackFromQueue(targetIndex);
+    await latestUiRef.current.syncPlayerQueue();
+  }, []);
+  const stableModalMoveQueueTrack = useCallback(async (fromIdx: number, toIdx: number) => {
+    const fromTarget = latestUiRef.current.activeQueueIndex + 1 + fromIdx;
+    const toTarget = latestUiRef.current.activeQueueIndex + 1 + toIdx;
+    await moveTrackInQueue(fromTarget, toTarget);
+    await latestUiRef.current.syncPlayerQueue();
+  }, []);
+  const stableModalDownload = useCallback(() => {
+    const t = latestUiRef.current.activeTrack;
+    if (!t) return;
+    const secs = t.duration || 0;
+    const mins = Math.floor(secs / 60);
+    const rem = Math.floor(secs % 60);
+    void latestUiRef.current.handleDownload({
+      id: t.id,
+      title: t.title || 'Música',
+      artist: t.artist || 'Artista',
+      duration: secs,
+      formattedDuration: secs > 0 ? `${mins}:${rem < 10 ? '0' : ''}${rem}` : '0:00',
+      thumbnailUrl: typeof t.artwork === 'string' ? t.artwork : '',
+    });
+  }, []);
+  const stableModalStartTrackRadio = useCallback(() => {
+    void latestUiRef.current.handleStartTrackRadio();
+  }, []);
+  const stableModalStartArtistRadio = useCallback((name: string, cid?: string) => {
+    void latestUiRef.current.handleStartArtistRadio(name, cid, latestUiRef.current.activeTrack?.title);
+  }, []);
+  const stableModalOpenArtistProfile = useCallback(
+    (params: { artistName: string; channelId?: string; initialProfile?: ArtistProfile | null }) => {
+      latestUiRef.current.closeNowPlayingImmediate();
+      latestUiRef.current.openArtistProfile({
+        name: params.artistName,
+        channelId: params.channelId,
+        initialProfile: params.initialProfile,
+      });
+    },
+    []
+  );
+  const stableModalPlayRelatedTrack = useCallback((relTrack: TrackSummary) => {
+    void latestUiRef.current.handleSelectTrack(relTrack);
+  }, []);
+  const stableModalAddRelatedToQueue = useCallback((relTrack: TrackSummary) => {
+    void latestUiRef.current.handleAddToQueue(relTrack);
+  }, []);
+
+  const discoveryDownloadProgress = useMemo(() => {
+    if (!downloadingId) return 0;
+    const inRecent = recentHistoryTracks
+      .slice(0, 5)
+      .some((t) => !t.isLocalDevice && t.id === downloadingId);
+    if (inRecent) return downloadProgress;
+    const inRecommended = recommendedTracks
+      .slice(0, 10)
+      .some((t) => t.id === downloadingId);
+    return inRecommended ? downloadProgress : 0;
+  }, [downloadingId, downloadProgress, recentHistoryTracks, recommendedTracks]);
+
   if (authState.status !== 'disabled') {
     if (!authState.hydrated) {
       return (
         <GestureHandlerRootView style={styles.root}>
-          <SafeAreaView style={styles.container} testID="auth-hydrating-screen">
+          <SafeAreaView
+            style={[
+              styles.container,
+              androidNavBarInset > 0 && { paddingBottom: androidNavBarInset, backgroundColor: '#000000' },
+            ]}
+            testID="auth-hydrating-screen"
+          >
             <StatusBar
               barStyle="light-content"
               backgroundColor="transparent"
@@ -6775,7 +7382,14 @@ export default function App() {
     if (authState.status !== 'authenticated') {
       return (
         <GestureHandlerRootView style={styles.root}>
-          <LoginScreen notice={authState.notice} />
+          <View
+            style={[
+              styles.root,
+              androidNavBarInset > 0 && { paddingBottom: androidNavBarInset, backgroundColor: '#000000' },
+            ]}
+          >
+            <LoginScreen notice={authState.notice} />
+          </View>
         </GestureHandlerRootView>
       );
     }
@@ -6810,7 +7424,12 @@ export default function App() {
             },
           ]}
         >
-        <View style={styles.shellContainer}>
+        <View
+          style={[
+            styles.shellContainer,
+            androidNavBarInset > 0 && { paddingBottom: androidNavBarInset, backgroundColor: '#000000' },
+          ]}
+        >
           {/* Barra Lateral Expansível para Telas Grandes / Desktop */}
           {isDesktop && (
             <DesktopSidebar
@@ -6958,24 +7577,16 @@ export default function App() {
                       />
 
                       {/* Lista de Resultados Online / Descoberta (oculta apenas quando o overlay de histórico está aberto) */}
-                      {!(isSearchFocused && !shouldHideHistoryOverlay) && (() => {
-                        const directLinkVideoId = lastSearchedQuery
-                          ? extractDirectMediaId(lastSearchedQuery)
-                          : null;
-                        const directLinkTrack =
-                          directLinkVideoId && searchResults[0]?.id === directLinkVideoId
-                            ? searchResults[0]
-                            : null;
-                        const displayedSearchTracks = directLinkTrack
-                          ? searchResults.slice(1)
-                          : searchResults;
-
-                        return (
+                      {!(isSearchFocused && !shouldHideHistoryOverlay) && (
                         <FlatList
                           data={showSearchSkeleton ? [] : displayedSearchTracks}
                           keyExtractor={(item) => item.id}
                           keyboardShouldPersistTaps="handled"
                           keyboardDismissMode="on-drag"
+                          initialNumToRender={12}
+                          maxToRenderPerBatch={10}
+                          windowSize={7}
+                          removeClippedSubviews={Platform.OS === 'android'}
                           onScrollBeginDrag={() => {
                             if (isSearchFocused) dismissSearchKeyboard();
                           }}
@@ -6993,7 +7604,9 @@ export default function App() {
                                       isDownloaded={downloadedIds.has(directLinkTrack.id)}
                                       isDownloading={downloadingId === directLinkTrack.id}
                                       isQueued={queuedDownloadIds.has(directLinkTrack.id)}
-                                      downloadProgress={downloadProgress}
+                                      downloadProgress={
+                                        downloadingId === directLinkTrack.id ? downloadProgress : 0
+                                      }
                                       onPlay={() => {
                                         dismissSearchKeyboard();
                                         handleSelectTrack(directLinkTrack, 0);
@@ -7024,44 +7637,18 @@ export default function App() {
                                 {displayedSearchTracks.length > 0 && (
                                   <>
                                     <QuickPicksSection
-                                      tracks={displayedSearchTracks.slice(0, 8).map((t) => ({
-                                        id: t.id,
-                                        title: t.title,
-                                        artist: t.artist,
-                                        duration: t.duration,
-                                        formattedDuration: t.formattedDuration,
-                                        thumbnailUrl: t.thumbnailUrl,
-                                      }))}
+                                      tracks={quickPicksTracks}
                                       activeTrackId={activeTrack?.id}
                                       isPlaying={effectiveIsPlaying}
                                       downloadedTrackIds={downloadedIds}
                                       downloadingTrackId={downloadingId}
                                       queuedDownloadIds={queuedDownloadIds}
-                                      downloadProgress={downloadProgress}
-                                      onSelectTrack={(track, index) => {
-                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) {
-                                          dismissSearchKeyboard();
-                                          confirmCurrentSearchHistory();
-                                          handleSelectTrack(found, index);
-                                        }
-                                      }}
-                                      onAddToPlaylist={(track) => {
-                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) handleOpenAddToPlaylist(found);
-                                      }}
-                                      onDownloadTrack={(track) => {
-                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) handleDownload(found);
-                                      }}
-                                      onPlayNext={(track) => {
-                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) handlePlayNext(found);
-                                      }}
-                                      onAddToQueue={(track) => {
-                                        const found = displayedSearchTracks.find((r) => r.id === track.id);
-                                        if (found) handleAddToQueue(found);
-                                      }}
+                                      downloadProgress={quickPicksDownloadProgress}
+                                      onSelectTrack={stableSelectQuickPickTrack}
+                                      onAddToPlaylist={stableAddQuickPickToPlaylist}
+                                      onDownloadTrack={stableDownloadQuickPickTrack}
+                                      onPlayNext={stablePlayNextQuickPickTrack}
+                                      onAddToQueue={stableAddQuickPickToQueue}
                                     />
                                     <View style={styles.resultsDivider} />
                                     <View style={styles.resultsHeaderRow}>
@@ -7101,41 +7688,17 @@ export default function App() {
                                 downloadedIds={downloadedIds}
                                 downloadingId={downloadingId}
                                 queuedDownloadIds={queuedDownloadIds}
-                                downloadProgress={downloadProgress}
-                                onSelectPlaylist={openPlaylistDetail}
-                                onPrefetchPlaylist={handlePrefetchPlaylist}
-                                onPlayRecentTrack={(track, idx) => {
-                                  activePlaylistRef.current = {
-                                    type: 'search',
-                                    tracks: recentHistoryTracks,
-                                  };
-                                  void handleSelectTrack(track, idx, {
-                                    preservePlaylistContext: true,
-                                  });
-                                }}
-                                onSelectFavoriteArtist={(artist) =>
-                                  openArtistProfile({
-                                    name: artist.name,
-                                    channelId: artist.channelId,
-                                    avatarUrl: artist.avatarUrl || undefined,
-                                  })
-                                }
-                                onPlayRecommendedTrack={(track, idx) => {
-                                  activePlaylistRef.current = {
-                                    type: 'search',
-                                    tracks: recommendedTracks,
-                                  };
-                                  void handleSelectTrack(track, idx, {
-                                    preservePlaylistContext: true,
-                                  });
-                                }}
-                                onRefreshRecommendations={() =>
-                                  void loadDiscoveryHome({ forceRefreshRecommendations: true })
-                                }
-                                onAddToPlaylist={(track) => handleOpenAddToPlaylist(track)}
-                                onDownloadTrack={(track) => handleDownload(track)}
-                                onPlayNext={(track) => handlePlayNext(track)}
-                                onAddToQueue={(track) => handleAddToQueue(track)}
+                                downloadProgress={discoveryDownloadProgress}
+                                onSelectPlaylist={stableSelectPlaylist}
+                                onPrefetchPlaylist={stablePrefetchPlaylist}
+                                onPlayRecentTrack={stablePlayRecentTrack}
+                                onSelectFavoriteArtist={stableSelectFavoriteArtist}
+                                onPlayRecommendedTrack={stablePlayRecommendedTrack}
+                                onRefreshRecommendations={stableRefreshRecommendations}
+                                onAddToPlaylist={stableAddTrackToPlaylist}
+                                onDownloadTrack={stableDownloadTrack}
+                                onPlayNext={stablePlayNextTrack}
+                                onAddToQueue={stableAddTrackToQueue}
                                 hasMediaProvider={hasMediaProvider}
                                 isHydratingHome={!isBootHydrated}
                                 showProviderMissingCard={
@@ -7143,34 +7706,30 @@ export default function App() {
                                   isExtensionHydrated &&
                                   extensionRuntimeStatus !== 'loading'
                                 }
-                                onOpenMediaProvider={() => setIsExtensionModalVisible(true)}
+                                onOpenMediaProvider={stableOpenMediaProvider}
                               />
                             )
                           }
-                          renderItem={({ item, index }) => (
-                            <TrackCard
-                              id={item.id}
-                              title={item.title}
-                              artist={item.artist}
-                              durationText={item.formattedDuration}
-                              thumbnailUrl={item.thumbnailUrl}
-                              isActive={activeTrack?.id === item.id}
-                              isPlaying={effectiveIsPlaying}
-                              isDownloaded={downloadedIds.has(item.id)}
-                              isDownloading={downloadingId === item.id}
-                              isQueued={queuedDownloadIds.has(item.id)}
-                              downloadProgress={downloadProgress}
-                              onPress={() => {
-                                dismissSearchKeyboard();
-                                confirmCurrentSearchHistory();
-                                handleSelectTrack(item, index);
-                              }}
-                              onAddToPlaylist={() => handleOpenAddToPlaylist(item)}
-                              onDownload={() => handleDownload(item)}
-                              onPlayNext={() => handlePlayNext(item)}
-                              onAddToQueue={() => handleAddToQueue(item)}
-                            />
-                          )}
+                          renderItem={({ item, index }) => {
+                            const isRowDownloading = downloadingId === item.id;
+                            return (
+                              <SearchTrackRow
+                                item={item}
+                                index={index}
+                                isActive={activeTrack?.id === item.id}
+                                isPlaying={effectiveIsPlaying}
+                                isDownloaded={downloadedIds.has(item.id)}
+                                isDownloading={isRowDownloading}
+                                isQueued={queuedDownloadIds.has(item.id)}
+                                downloadProgress={isRowDownloading ? downloadProgress : 0}
+                                onSelect={stableSelectSearchTrack}
+                                onAddToPlaylist={stableAddTrackToPlaylist}
+                                onDownload={stableDownloadTrack}
+                                onPlayNext={stablePlayNextTrack}
+                                onAddToQueue={stableAddTrackToQueue}
+                              />
+                            );
+                          }}
                           ListFooterComponent={
                             !showSearchSkeleton && searchResults.length > 0 && searchContinuationToken ? (
                               <View style={styles.loadMoreContainer}>
@@ -7199,8 +7758,7 @@ export default function App() {
                             ) : null
                           }
                         />
-                        );
-                      })()}
+                      )}
                     </View>
                   )}
 
@@ -7213,33 +7771,16 @@ export default function App() {
                         isQuickCreateVisible={isQuickCreateVisible}
                         quickCreateName={quickCreateName}
                         onChangeQuickCreateName={setQuickCreateName}
-                        onToggleQuickCreate={() => setIsQuickCreateVisible((prev) => !prev)}
-                        onSubmitQuickCreate={handleQuickCreatePlaylist}
-                        onSelectPlaylist={openPlaylistDetail}
-                        onPrefetchPlaylist={handlePrefetchPlaylist}
-                        onImportPlaylist={async () => {
-                          if (isPickingPlaylistImport) return;
-                          setIsPickingPlaylistImport(true);
-                          try {
-                            const picked = await pickPlaylistFile();
-                            if (!picked) return;
-                            setPickedPlaylistImport(picked);
-                          } catch (err) {
-                            showToast(
-                              err instanceof Error
-                                ? err.message
-                                : 'Arquivo de playlist inválido ou corrompido.',
-                              'error'
-                            );
-                          } finally {
-                            setIsPickingPlaylistImport(false);
-                          }
-                        }}
+                        onToggleQuickCreate={stableToggleQuickCreate}
+                        onSubmitQuickCreate={stableSubmitQuickCreate}
+                        onSelectPlaylist={stableSelectPlaylist}
+                        onPrefetchPlaylist={stablePrefetchPlaylist}
+                        onImportPlaylist={stableImportPlaylist}
                         isImportingPlaylist={isPickingPlaylistImport}
                         externalImportSources={externalImportSources}
-                        onOpenExternalImportStatus={() => setIsExternalImportVisible(true)}
-                        onDismissExternalImportBanner={() => void dismissExternalImportJob()}
-                        onImportExternalService={handleOpenExternalImport}
+                        onOpenExternalImportStatus={stableOpenExternalImportStatus}
+                        onDismissExternalImportBanner={stableDismissExternalImportBanner}
+                        onImportExternalService={stableOpenExternalImport}
                       />
                     </View>
                   )}
@@ -7260,52 +7801,22 @@ export default function App() {
                         isPlaying={effectiveIsPlaying}
                         hiddenLocalCount={hiddenLocalCount}
                         onChangeSearchQuery={setDownloadsSearchQuery}
-                        onChangeSortMode={handleChangeDownloadsSortMode}
-                        onEnableAndScanLocalMedia={handleEnableAndScanLocalMedia}
-                        onRescanLocalMedia={handleRescanLocalMedia}
-                        onToggleExcludedFolder={handleToggleExcludedFolder}
-                        onRestoreHiddenLocalTracks={handleRestoreHiddenLocalTracks}
-                        onPlayOfflineTrack={handlePlayOfflineTrack}
-                        onOpenOfflinePlaylist={(plId) =>
-                          openPlaylistDetail(plId, { offlineOnly: true })
-                        }
-                        onPlayOfflinePlaylist={handlePlayOfflinePlaylist}
-                        onAddToPlaylist={(item) =>
-                          handleOpenAddToPlaylist({
-                            id: item.id,
-                            title: item.title,
-                            artist: item.artist,
-                            duration: item.duration,
-                            thumbnailUrl: item.thumbnailUrl,
-                          })
-                        }
-                        onDeleteDownloadedTrack={handleDeleteOfflineTrack}
-                        onEditLocalTrack={(track) => setEditingLocalTrack(track)}
-                        onRevalidateLocalTrack={handleRevalidateLocalTrack}
-                        onHideLocalTrack={handleHideLocalTrack}
-                        onDeleteLocalTrackFromDevice={handleDeleteLocalTrackFromDevice}
-                        onPlayNext={(item) =>
-                          handlePlayNext({
-                            id: item.id,
-                            title: item.title,
-                            artist: item.artist,
-                            duration: item.duration,
-                            thumbnailUrl: item.thumbnailUrl,
-                            localUri: item.localUri,
-                            downloadedAt: item.timestamp,
-                          })
-                        }
-                        onAddToQueue={(item) =>
-                          handleAddToQueue({
-                            id: item.id,
-                            title: item.title,
-                            artist: item.artist,
-                            duration: item.duration,
-                            thumbnailUrl: item.thumbnailUrl,
-                            localUri: item.localUri,
-                            downloadedAt: item.timestamp,
-                          })
-                        }
+                        onChangeSortMode={stableChangeDownloadsSortMode}
+                        onEnableAndScanLocalMedia={stableEnableAndScanLocalMedia}
+                        onRescanLocalMedia={stableRescanLocalMedia}
+                        onToggleExcludedFolder={stableToggleExcludedFolder}
+                        onRestoreHiddenLocalTracks={stableRestoreHiddenLocalTracks}
+                        onPlayOfflineTrack={stablePlayOfflineTrack}
+                        onOpenOfflinePlaylist={stableOpenOfflinePlaylist}
+                        onPlayOfflinePlaylist={stablePlayOfflinePlaylist}
+                        onAddToPlaylist={stableAddOfflineToPlaylist}
+                        onDeleteDownloadedTrack={stableDeleteOfflineTrack}
+                        onEditLocalTrack={stableEditLocalTrack}
+                        onRevalidateLocalTrack={stableRevalidateLocalTrack}
+                        onHideLocalTrack={stableHideLocalTrack}
+                        onDeleteLocalTrackFromDevice={stableDeleteLocalTrackFromDevice}
+                        onPlayNext={stablePlayOfflineNext}
+                        onAddToQueue={stableAddOfflineToQueue}
                       />
                     </View>
                   )}
@@ -7367,6 +7878,7 @@ export default function App() {
         <Animated.View
           style={[
             !isDesktop ? styles.bottomDock : undefined,
+            !isDesktop && androidNavBarInset > 0 ? { bottom: androidNavBarInset } : undefined,
             !isDesktop ? { transform: [{ translateY: toastLiftY }] } : undefined,
           ]}
           pointerEvents="box-none"
@@ -7401,18 +7913,18 @@ export default function App() {
                 repeatMode={repeatMode}
                 isShuffleActive={isShuffleActive}
                 volume={volume}
-                onExpand={() => openNowPlayingPlayer(false)}
+                onExpand={stableExpandMiniPlayer}
                 onDragMove={handleMiniDragMove}
                 onDragRelease={handleMiniDragRelease}
                 onDragCancel={handleMiniDragCancel}
-                onTogglePlay={handleTogglePlay}
-                onSkipNext={handleSkipNext}
-                onSkipPrevious={handleSkipPrevious}
-                onToggleFavorite={handleToggleFavorite}
-                onToggleRepeat={handleToggleRepeat}
-                onToggleShuffle={handleToggleShuffle}
-                onToggleMute={handleToggleMute}
-                onSeek={handleSeekTo}
+                onTogglePlay={stableTogglePlay}
+                onSkipNext={stableSkipNext}
+                onSkipPrevious={stableSkipPrevious}
+                onToggleFavorite={stableToggleFavorite}
+                onToggleRepeat={stableToggleRepeat}
+                onToggleShuffle={stableToggleShuffle}
+                onToggleMute={stableToggleMute}
+                onSeek={stableSeekTo}
               />
             </Animated.View>
           )}
@@ -7449,20 +7961,12 @@ export default function App() {
             persistentMode={isPersistentPlayerEnv}
             isMiniDragging={isMiniDragging}
             isModalActive={isNowPlayingVisible}
-            onClose={() => {
-              cancelPendingOpenMorphRaf();
-              isMiniDraggingRef.current = false;
-              isNowPlayingVisibleRef.current = false;
-              setIsMiniDragging(false);
-              setIsNowPlayingVisible(false);
-            }}
-            onModalWindowShow={() => {
-              isMiniDraggingRef.current = false;
-              setIsMiniDragging(false);
-            }}
+            onClose={stableCloseNowPlaying}
+            onModalWindowShow={stableModalWindowShow}
             morphTranslateY={modalTranslateY}
             collapseDistance={collapseDistance}
-            navBarHeight={navBarHeight}
+            navBarHeight={effectiveBottomBarHeight}
+            bottomInset={androidNavBarInset}
             collapsedToastLiftY={!isDesktop ? toastLiftY : undefined}
             morphAnimRef={activeMorphAnimRef}
             morphEpoch={morphEpoch}
@@ -7470,157 +7974,44 @@ export default function App() {
             trackArtists={activeTrack?.id ? trackArtistsMapRef.current.get(activeTrack.id) : undefined}
             isPlaying={effectiveIsPlaying}
             isBuffering={showPlayerSpinner}
-            onTogglePlay={handleTogglePlay}
-            onSkipNext={handleSkipNext}
-            onSkipPrevious={handleSkipPrevious}
-            onSeekRelative={handleSeekRelative}
+            onTogglePlay={stableTogglePlay}
+            onSkipNext={stableSkipNext}
+            onSkipPrevious={stableSkipPrevious}
+            onSeekRelative={stableSeekRelative}
             fallbackPosition={
               !nativeActiveTrack && restoredSession
                 ? restoredSession.positionSec
                 : undefined
             }
-            onSeek={handleSeekTo}
+            onSeek={stableSeekTo}
             isFavorite={isCurrentFavorite}
-            onToggleFavorite={handleToggleFavorite}
-            onAddToPlaylist={() => {
-              if (activeTrack) {
-                handleOpenAddToPlaylist({
-                  id: activeTrack.id,
-                  title: activeTrack.title || 'Música',
-                  artist: activeTrack.artist || 'Artista',
-                  duration: activeTrack.duration || 0,
-                  thumbnailUrl:
-                    typeof activeTrack.artwork === 'string'
-                      ? activeTrack.artwork
-                      : '',
-                });
-              }
-            }}
-            onPlayNext={() => {
-              if (activeTrack) {
-                handlePlayNext({
-                  id: activeTrack.id,
-                  title: activeTrack.title || 'Música',
-                  artist: activeTrack.artist || 'Artista',
-                  duration: activeTrack.duration || 0,
-                  formattedDuration: formatSeconds(activeTrack.duration),
-                  thumbnailUrl:
-                    typeof activeTrack.artwork === 'string'
-                      ? activeTrack.artwork
-                      : '',
-                });
-              }
-            }}
-            onAddToQueue={() => {
-              if (activeTrack) {
-                handleAddToQueue({
-                  id: activeTrack.id,
-                  title: activeTrack.title || 'Música',
-                  artist: activeTrack.artist || 'Artista',
-                  duration: activeTrack.duration || 0,
-                  formattedDuration: formatSeconds(activeTrack.duration),
-                  thumbnailUrl:
-                    typeof activeTrack.artwork === 'string'
-                      ? activeTrack.artwork
-                      : '',
-                });
-              }
-            }}
+            onToggleFavorite={stableToggleFavorite}
+            onAddToPlaylist={stableModalAddToPlaylist}
+            onPlayNext={stableModalPlayNext}
+            onAddToQueue={stableModalAddToQueue}
             repeatMode={repeatMode}
-            onToggleRepeat={handleToggleRepeat}
+            onToggleRepeat={stableToggleRepeat}
             isShuffleActive={isShuffleActive}
-            onToggleShuffle={handleToggleShuffle}
+            onToggleShuffle={stableToggleShuffle}
             previousTrack={activeQueueIndex > 0 ? playerQueue[activeQueueIndex - 1] : null}
             queue={upcomingQueue}
             downloadedTrackIds={downloadedIds}
-            onSelectQueueTrack={async (qTrack, qIdx) => {
-              const qId = String(qTrack.id || '');
-              const isLocalUrl =
-                typeof qTrack.url === 'string' &&
-                qTrack.url.length > 0 &&
-                !/^https?:\/\//i.test(qTrack.url);
-              if (
-                (isCurrentlyOffline() || !isMediaProviderAvailable()) &&
-                !isLocalUrl &&
-                !isLocalDeviceTrackId(qId)
-              ) {
-                const localUri = await getLocalTrackUri(qId);
-                if (!localUri) {
-                  if (isCurrentlyOffline()) {
-                    revealOfflineBanner();
-                  } else {
-                    showToast('Conecte uma fonte de músicas para reproduzir faixas online', 'warning');
-                  }
-                  return;
-                }
-                await handleSelectTrack({
-                  id: qId,
-                  title: qTrack.title || 'Música',
-                  artist: qTrack.artist || 'Artista',
-                  duration: qTrack.duration || 0,
-                  formattedDuration: formatSeconds(qTrack.duration),
-                  thumbnailUrl: typeof qTrack.artwork === 'string' ? qTrack.artwork : '',
-                });
-                return;
-              }
-              const targetIndex = activeQueueIndex + 1 + qIdx;
-              await skipToIndex(targetIndex);
-              await syncPlayerQueue();
-            }}
-            onRemoveQueueTrack={async (qIdx) => {
-              const targetIndex = activeQueueIndex + 1 + qIdx;
-              await removeTrackFromQueue(targetIndex);
-              await syncPlayerQueue();
-            }}
-            onMoveQueueTrack={async (fromIdx, toIdx) => {
-              const fromTarget = activeQueueIndex + 1 + fromIdx;
-              const toTarget = activeQueueIndex + 1 + toIdx;
-              await moveTrackInQueue(fromTarget, toTarget);
-              await syncPlayerQueue();
-            }}
+            onSelectQueueTrack={stableModalSelectQueueTrack}
+            onRemoveQueueTrack={stableModalRemoveQueueTrack}
+            onMoveQueueTrack={stableModalMoveQueueTrack}
             isDownloaded={activeTrack ? downloadedIds.has(activeTrack.id) : false}
             isDownloading={activeTrack ? downloadingId === activeTrack.id : false}
             isQueued={activeTrack ? queuedDownloadIds.has(activeTrack.id) : false}
             downloadProgress={
               activeTrack && downloadingId === activeTrack.id ? downloadProgress : 0
             }
-            onDownload={
-              activeTrack
-                ? () => {
-                  const summary: TrackSummary = {
-                    id: activeTrack.id,
-                    title: activeTrack.title || 'Música',
-                    artist: activeTrack.artist || 'Artista',
-                    duration: activeTrack.duration || 0,
-                    formattedDuration: formatSeconds(activeTrack.duration),
-                    thumbnailUrl:
-                      typeof activeTrack.artwork === 'string'
-                        ? activeTrack.artwork
-                        : '',
-                  };
-                  handleDownload(summary);
-                }
-                : undefined
-            }
-            onStartTrackRadio={handleStartTrackRadio}
-            onStartArtistRadio={(name, cid) =>
-              handleStartArtistRadio(name, cid, activeTrack?.title)
-            }
-            onOpenArtistProfile={(params) => {
-              closeNowPlayingImmediate();
-              openArtistProfile({
-                name: params.artistName,
-                channelId: params.channelId,
-                initialProfile: params.initialProfile,
-              });
-            }}
+            onDownload={stableModalDownload}
+            onStartTrackRadio={stableModalStartTrackRadio}
+            onStartArtistRadio={stableModalStartArtistRadio}
+            onOpenArtistProfile={stableModalOpenArtistProfile}
             isLoadingRadio={isLoadingRadio}
-            onPlayRelatedTrack={(relTrack) => {
-              handleSelectTrack(relTrack);
-            }}
-            onAddRelatedToQueue={(relTrack) => {
-              handleAddToQueue(relTrack);
-            }}
+            onPlayRelatedTrack={stableModalPlayRelatedTrack}
+            onAddRelatedToQueue={stableModalAddRelatedToQueue}
             toastMessage={effectiveToastMessage}
             toastVariant={effectiveToastVariant}
             onDismissToast={handleDismissToast}
@@ -7632,6 +8023,7 @@ export default function App() {
         <SideDrawerMenu
           visible={isDrawerVisible}
           progress={drawerProgress}
+          bottomInset={androidNavBarInset}
           onClose={() => setIsDrawerVisible(false)}
           installedVersion={installedAppVersion}
           availableUpdate={availableUpdate}
@@ -7817,6 +8209,7 @@ export default function App() {
         {onboardingMode && (
           <OnboardingFlow
             mode={onboardingMode}
+            bottomInset={androidNavBarInset}
             initialTaste={onboardingTaste}
             sourceStatus={extensionRuntimeStatus}
             isOffline={isNetworkOffline}
@@ -7839,6 +8232,7 @@ export default function App() {
           variant={effectiveToastVariant}
           onHeightChange={setToastHeight}
           onDismiss={handleDismissToast}
+          bottomOffset={androidNavBarInset}
         />
       </SafeAreaView>
     </GestureHandlerRootView>

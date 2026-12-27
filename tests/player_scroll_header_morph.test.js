@@ -80,7 +80,7 @@ test('Player Scroll Morph: Frame 1-6 choreography, full-bleed behind Title/Heade
     const defaultTopHeaderH =
       (Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) + 8 : 8) + 52 + 12;
     const defaultViewportH = Math.max(560, screenH - (Platform.OS === 'ios' ? 120 : 96));
-    const resolvedLyricsY = defaultTopHeaderH + Math.max(460, defaultViewportH - 64);
+    const resolvedLyricsY = defaultTopHeaderH + Math.max(460, defaultViewportH - 60);
     const S = Math.max(380, Math.round(resolvedLyricsY - (stickyTopInset + 64 + 8)));
 
     const expectedFullScale = Math.max(1.15, (screenW + 6) / artworkBoxSize);

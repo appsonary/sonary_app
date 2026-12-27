@@ -90,6 +90,7 @@ export interface SideDrawerMenuProps {
   onOpenDevMenu?: () => void;
   onOpenSupport: () => void;
   onShowToast?: (message: string, variant?: ToastVariant) => void;
+  bottomInset?: number;
 }
 
 function getAccountInitials(name: string | null | undefined, email: string): string {
@@ -128,6 +129,7 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   onOpenDevMenu,
   onOpenSupport,
   onShowToast,
+  bottomInset = 0,
 }) => {
   const { width } = useWindowDimensions();
   const drawerWidth = width * DRAWER_WIDTH_RATIO;
@@ -449,7 +451,11 @@ export const SideDrawerMenu: React.FC<SideDrawerMenuProps> = ({
   ];
 
   return (
-    <View style={styles.overlayRoot} pointerEvents="box-none" testID="side-drawer-overlay">
+    <View
+      style={[styles.overlayRoot, bottomInset > 0 && { bottom: bottomInset }]}
+      pointerEvents="box-none"
+      testID="side-drawer-overlay"
+    >
       <Animated.View
         style={[styles.scrim, { opacity: scrimOpacity }]}
         pointerEvents="auto"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { memo, useState } from 'react';
 import {
   Image,
   Platform,
@@ -106,6 +106,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
         {track.thumbnailUrl ? (
           <Image
             source={{ uri: track.thumbnailUrl }}
+            fadeDuration={0}
             style={styles.thumbnail}
             resizeMode="cover"
           />
@@ -168,7 +169,7 @@ const QuickPickRow: React.FC<QuickPickRowProps> = ({
   );
 };
 
-export const QuickPicksSection: React.FC<QuickPicksSectionProps> = ({
+const QuickPicksSectionInner: React.FC<QuickPicksSectionProps> = ({
   tracks,
   activeTrackId,
   isPlaying = false,
@@ -259,6 +260,8 @@ export const QuickPicksSection: React.FC<QuickPicksSectionProps> = ({
     </View>
   );
 };
+
+export const QuickPicksSection = memo(QuickPicksSectionInner);
 
 const styles = StyleSheet.create({
   container: {

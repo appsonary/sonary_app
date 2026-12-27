@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { memo, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
   FlatList,
   Modal,
+  Platform,
   StyleProp,
   StyleSheet,
   Text,
@@ -220,7 +221,7 @@ export interface LibrarySectionProps {
   onDismissExternalImportBanner?: () => void;
 }
 
-export const LibrarySection: React.FC<LibrarySectionProps> = ({
+const LibrarySectionInner: React.FC<LibrarySectionProps> = ({
   playlists,
   isLoading,
   isQuickCreateVisible,
@@ -423,6 +424,10 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
           showsVerticalScrollIndicator={false}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
           renderItem={({ item }) => {
             const isSystemFavorites = item.id === FAVORITES_PLAYLIST_ID;
 
@@ -620,6 +625,12 @@ export const LibrarySection: React.FC<LibrarySectionProps> = ({
     </View>
   );
 };
+
+const LibrarySectionBody = memo(LibrarySectionInner);
+
+export function LibrarySection(props: LibrarySectionProps) {
+  return <LibrarySectionBody {...props} />;
+}
 
 const styles = StyleSheet.create({
   container: {

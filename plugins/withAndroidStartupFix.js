@@ -9,6 +9,76 @@ const {
 } = require('@expo/config-plugins');
 
 const DATA_EXTRACTION_RULES_REF = '@xml/sonary_data_extraction_rules';
+const SYSTEM_INSETS_PACKAGE_IMPORT = 'import com.sonarypro.app.insets.SonarySystemInsetsPackage';
+
+const SYSTEM_INSETS_KOTLIN_FILES = {
+  'SonarySystemInsetsModule.kt': `package com.sonarypro.app.insets
+
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+
+class SonarySystemInsetsModule(
+  private val reactCtx: ReactApplicationContext,
+) : ReactContextBaseJavaModule(reactCtx) {
+
+  override fun getName(): String = "SonarySystemInsets"
+
+  private fun readBottomInsetDp(): Double {
+    val density = reactCtx.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    val decorView = currentActivity?.window?.decorView
+    if (decorView != null) {
+      val insets = ViewCompat.getRootWindowInsets(decorView)
+      if (insets != null) {
+        val bottomPx = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+        return bottomPx.toDouble() / density.toDouble()
+      }
+    }
+    val resId = reactCtx.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+    val fallbackPx = if (resId > 0) reactCtx.resources.getDimensionPixelSize(resId) else 0
+    return fallbackPx.toDouble() / density.toDouble()
+  }
+
+  override fun getConstants(): MutableMap<String, Any> {
+    return hashMapOf("bottomInsetDp" to readBottomInsetDp())
+  }
+
+  @ReactMethod
+  fun getBottomInsetDp(promise: Promise) {
+    val activity = currentActivity
+    if (activity == null) {
+      promise.resolve(readBottomInsetDp())
+      return
+    }
+    activity.runOnUiThread {
+      try {
+        promise.resolve(readBottomInsetDp())
+      } catch (_: Throwable) {
+        promise.resolve(0.0)
+      }
+    }
+  }
+}
+`,
+  'SonarySystemInsetsPackage.kt': `package com.sonarypro.app.insets
+
+import com.facebook.react.ReactPackage
+import com.facebook.react.bridge.NativeModule
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.uimanager.ViewManager
+
+class SonarySystemInsetsPackage : ReactPackage {
+  override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> =
+    listOf(SonarySystemInsetsModule(reactContext))
+
+  override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
+    emptyList()
+}
+`,
+};
 
 // Desativa backup automático em nuvem (Google Drive) e transferência dispositivo-a-dispositivo (Android 12+)
 const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
@@ -178,6 +248,118 @@ function patchMainApplicationOkHttpTimeouts(contents) {
   return next;
 }
 
+function patchMainActivityEdgeToEdge(contents) {
+  let next = contents;
+  if (!next.includes('WindowCompat.setDecorFitsSystemWindows(window, false)')) {
+    const snippet = [
+      '    androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)',
+      '    window.navigationBarColor = android.graphics.Color.TRANSPARENT',
+    ].join('\n');
+    next = next.replace(/(super\.onCreate\([^\)]*\))/, `$1\n${snippet}`);
+  }
+  return next;
+}
+
+function patchMainApplicationSystemInsets(contents) {
+  let next = contents;
+  if (!next.includes(SYSTEM_INSETS_PACKAGE_IMPORT)) {
+    next = next.replace(/(package\s+[\w\.]+)/, `$1\n\n${SYSTEM_INSETS_PACKAGE_IMPORT}`);
+  }
+  if (!next.includes('add(SonarySystemInsetsPackage())')) {
+    if (next.includes('PackageList(this).packages.apply {')) {
+      next = next.replace(
+        /(PackageList\(this\)\.packages\.apply\s*\{)/,
+        `$1\n              add(SonarySystemInsetsPackage())`
+      );
+    } else {
+      next = next.replace(
+        /(val packages = PackageList\(this\)\.packages)/,
+        `$1\n            packages.add(SonarySystemInsetsPackage())`
+      );
+    }
+  }
+  return next;
+}
+
+function syncSystemInsetsKotlinFiles(projectRoot) {
+  const androidDir = path.join(projectRoot, 'android');
+  if (!fs.existsSync(androidDir)) return false;
+  const targetDir = path.join(
+    androidDir,
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'sonarypro',
+    'app',
+    'insets'
+  );
+  fs.mkdirSync(targetDir, { recursive: true });
+  let changed = false;
+  for (const [fileName, source] of Object.entries(SYSTEM_INSETS_KOTLIN_FILES)) {
+    const filePath = path.join(targetDir, fileName);
+    const prev = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null;
+    if (prev !== source) {
+      fs.writeFileSync(filePath, source, 'utf8');
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function applySystemInsetsPatches(projectRoot) {
+  const androidDir = path.join(projectRoot, 'android');
+  if (!fs.existsSync(androidDir)) return false;
+  let changed = false;
+
+  if (syncSystemInsetsKotlinFiles(projectRoot)) {
+    changed = true;
+  }
+
+  const mainActivityPath = path.join(
+    androidDir,
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'sonarypro',
+    'app',
+    'MainActivity.kt'
+  );
+  if (fs.existsSync(mainActivityPath)) {
+    const prev = fs.readFileSync(mainActivityPath, 'utf8');
+    const next = patchMainActivityEdgeToEdge(prev);
+    if (next !== prev) {
+      fs.writeFileSync(mainActivityPath, next, 'utf8');
+      changed = true;
+    }
+  }
+
+  const mainAppPath = path.join(
+    androidDir,
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'sonarypro',
+    'app',
+    'MainApplication.kt'
+  );
+  if (fs.existsSync(mainAppPath)) {
+    const prev = fs.readFileSync(mainAppPath, 'utf8');
+    const next = patchMainApplicationSystemInsets(prev);
+    if (next !== prev) {
+      fs.writeFileSync(mainAppPath, next, 'utf8');
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
 /**
  * Expo Config Plugin para Android 14+ (API 34) Startup & Deadlock Fix
  *
@@ -246,6 +428,9 @@ const withAndroidStartupFix = (config) => {
       }
     }
 
+    // Habilita edge-to-edge inferior na MainActivity (barra de gestos translúcida no player expandido)
+    contents = patchMainActivityEdgeToEdge(contents);
+
     modConfig.modResults.contents = contents;
     return modConfig;
   });
@@ -273,6 +458,9 @@ const withAndroidStartupFix = (config) => {
     // Configura timeouts finitos no OkHttpClientProvider do RN para fetch() em segundo plano
     contents = patchMainApplicationOkHttpTimeouts(contents);
 
+    // Registra módulo nativo de leitura do bottom inset da barra de navegação
+    contents = patchMainApplicationSystemInsets(contents);
+
     modConfig.modResults.contents = contents;
     return modConfig;
   });
@@ -299,6 +487,7 @@ const withAndroidStartupFix = (config) => {
       const resDir = path.join(modConfig.modRequest.platformProjectRoot, 'app', 'src', 'main', 'res');
       applyBlackSplashTheme(resDir);
       applyDisableAndroidBackup(resDir);
+      syncSystemInsetsKotlinFiles(modConfig.modRequest.projectRoot);
       return modConfig;
     },
   ]);
@@ -310,5 +499,9 @@ withAndroidStartupFix.applyBlackSplashTheme = applyBlackSplashTheme;
 withAndroidStartupFix.applyDisableAndroidBackup = applyDisableAndroidBackup;
 withAndroidStartupFix.syncApplicationBackupManifestAttrs = syncApplicationBackupManifestAttrs;
 withAndroidStartupFix.patchMainApplicationOkHttpTimeouts = patchMainApplicationOkHttpTimeouts;
+withAndroidStartupFix.patchMainActivityEdgeToEdge = patchMainActivityEdgeToEdge;
+withAndroidStartupFix.patchMainApplicationSystemInsets = patchMainApplicationSystemInsets;
+withAndroidStartupFix.syncSystemInsetsKotlinFiles = syncSystemInsetsKotlinFiles;
+withAndroidStartupFix.applySystemInsetsPatches = applySystemInsetsPatches;
 module.exports = withAndroidStartupFix;
 

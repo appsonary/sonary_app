@@ -162,6 +162,7 @@ let priorityQueue: string[] = [];
 
 let isAppActive = true;
 let isPlaybackBuffering = false;
+let isPlayerTransitionActive = false;
 let explicitActiveDownloads = false;
 
 let prewarmIntervalOverrideMs: number | null = null;
@@ -482,6 +483,7 @@ function canRunPrewarmerNow(now: number = Date.now()): boolean {
   if (!isAllowedPrewarmConnection()) return false;
   if (!isAppActive) return false;
   if (playbackStartWindow) return false;
+  if (isPlayerTransitionActive) return false;
   if (isPlaybackBuffering) return false;
   if (hasActiveDownloadsNow()) return false;
   if (isRateLimitCooldownActive(now)) return false;
@@ -567,6 +569,7 @@ export function getPrewarmerStateLabel(): string {
   }
   if (!isAppActive) return 'Pausado (Segundo plano)';
   if (playbackStartWindow) return 'Pausado (Início de faixa)';
+  if (isPlayerTransitionActive) return 'Pausado (Transição UI)';
   if (isPlaybackBuffering) return 'Pausado (Playback)';
   if (hasActiveDownloadsNow()) return 'Pausado (Downloads)';
   const now = Date.now();
@@ -925,6 +928,16 @@ export function setGenjutsuPlaybackBuffering(buffering: boolean): void {
   }
 }
 
+export function setGenjutsuPlayerTransitionActive(active: boolean): void {
+  if (isPlayerTransitionActive === active) return;
+  isPlayerTransitionActive = active;
+  if (!active && canRunPrewarmerNow()) {
+    schedulePrewarmTick();
+  } else if (active) {
+    clearPrewarmTimer();
+  }
+}
+
 export function setGenjutsuHasActiveDownloads(active: boolean): void {
   if (explicitActiveDownloads === active) return;
   explicitActiveDownloads = active;
@@ -1158,6 +1171,7 @@ export function resetHeadCacheForTest(): void {
   priorityQueue = [];
   isAppActive = true;
   isPlaybackBuffering = false;
+  isPlayerTransitionActive = false;
   explicitActiveDownloads = false;
   prewarmIntervalOverrideMs = null;
   prewarmBudgetOverride = null;

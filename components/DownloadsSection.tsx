@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   FlatList,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -130,7 +131,7 @@ function sortUnifiedTracks(
   return copy.sort((a, b) => b.timestamp - a.timestamp);
 }
 
-export const DownloadsSection: React.FC<DownloadsSectionProps> = ({
+const DownloadsSectionInner: React.FC<DownloadsSectionProps> = ({
   downloadedTracks,
   localDeviceTracks,
   offlinePlaylists,
@@ -580,6 +581,10 @@ export const DownloadsSection: React.FC<DownloadsSectionProps> = ({
           data={allTracksSorted}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
           ListEmptyComponent={
             <View style={styles.emptyContainer}>
               <FolderDown color="#717171" size={56} />
@@ -603,6 +608,10 @@ export const DownloadsSection: React.FC<DownloadsSectionProps> = ({
           data={filteredPlaylists}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
           ListEmptyComponent={
             <View style={styles.emptyContainer}>
               <ListMusic color="#717171" size={52} />
@@ -773,6 +782,10 @@ export const DownloadsSection: React.FC<DownloadsSectionProps> = ({
               data={deviceValidTracksSorted}
               keyExtractor={(item) => item.id}
               contentContainerStyle={styles.listContent}
+              initialNumToRender={12}
+              maxToRenderPerBatch={10}
+              windowSize={7}
+              removeClippedSubviews={Platform.OS === 'android'}
               ListHeaderComponent={
                 deviceCorruptedFiltered.length > 0 ? (
                   <View style={styles.corruptedWrapper} testID="corrupted-tracks-section">
@@ -961,6 +974,8 @@ export const DownloadsSection: React.FC<DownloadsSectionProps> = ({
     </View>
   );
 };
+
+export const DownloadsSection = memo(DownloadsSectionInner);
 
 const styles = StyleSheet.create({
   container: {

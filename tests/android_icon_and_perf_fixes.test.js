@@ -464,5 +464,342 @@ test('Native CMake memory guard: syncNativeBuildMemoryLimits caps Gradle workers
   }
 });
 
+test('Android System Insets & Edge-to-Edge: patches MainActivity, MainApplication, Kotlin module idempotently and normalizes dp insets', () => {
+  const {
+    patchMainActivityEdgeToEdge,
+    patchMainApplicationSystemInsets,
+    applySystemInsetsPatches,
+  } = require('../plugins/withAndroidStartupFix');
+  const { normalizeNavBarInsetDp } = require('../services/systemInsets');
+
+  assert.strictEqual(normalizeNavBarInsetDp(24.4), 24);
+  assert.strictEqual(normalizeNavBarInsetDp(48), 48);
+  assert.strictEqual(normalizeNavBarInsetDp(0), 0);
+  assert.strictEqual(normalizeNavBarInsetDp(-5), 0);
+  assert.strictEqual(normalizeNavBarInsetDp(null), 0);
+
+  const sampleActivity =
+    'package com.sonarypro.app\nclass MainActivity : ReactActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    super.onCreate(null)\n  }\n}\n';
+  const patchedActivity = patchMainActivityEdgeToEdge(sampleActivity);
+  assert.ok(patchedActivity.includes('WindowCompat.setDecorFitsSystemWindows(window, false)'));
+  assert.ok(patchedActivity.includes('window.navigationBarColor = android.graphics.Color.TRANSPARENT'));
+  assert.strictEqual(patchMainActivityEdgeToEdge(patchedActivity), patchedActivity);
+
+  const sampleApp =
+    'package com.sonarypro.app\nclass MainApplication : Application() {\n  fun getPackages() = PackageList(this).packages.apply {\n  }\n}\n';
+  const patchedApp = patchMainApplicationSystemInsets(sampleApp);
+  assert.ok(patchedApp.includes('import com.sonarypro.app.insets.SonarySystemInsetsPackage'));
+  assert.ok(patchedApp.includes('add(SonarySystemInsetsPackage())'));
+  assert.strictEqual(patchMainApplicationSystemInsets(patchedApp), patchedApp);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sonary-sys-insets-'));
+  try {
+    const appSrcDir = path.join(tmpRoot, 'android', 'app', 'src', 'main', 'java', 'com', 'sonarypro', 'app');
+    fs.mkdirSync(appSrcDir, { recursive: true });
+    fs.writeFileSync(path.join(appSrcDir, 'MainActivity.kt'), sampleActivity);
+    fs.writeFileSync(path.join(appSrcDir, 'MainApplication.kt'), sampleApp);
+
+    assert.strictEqual(applySystemInsetsPatches(tmpRoot), true);
+    assert.ok(fs.existsSync(path.join(appSrcDir, 'insets', 'SonarySystemInsetsModule.kt')));
+    assert.ok(fs.existsSync(path.join(appSrcDir, 'insets', 'SonarySystemInsetsPackage.kt')));
+    assert.strictEqual(applySystemInsetsPatches(tmpRoot), false, 'Second call must be idempotent');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Perf regression: player-scroll-reading-surface stays outside AmbientGlowBackground HW texture, Skia Canvas stays pre-warmed in persistentMode, and Hero MarqueeText pauses when collapsed', async () => {
+  const NowPlayingModal = require('../components/NowPlayingModal').default;
+  const { AmbientGlowBackground } = require('../components/AmbientGlowBackground');
+  const { MarqueeText } = require('../components/MarqueeText');
+
+  const sampleTrack = {
+    id: 'perf_track_1',
+    url: 'https://example.com/perf.m4a',
+    title: 'Very Long Song Title For Marquee Testing',
+    artist: 'Very Long Artist Name For Marquee Testing',
+    artwork: 'https://example.com/perf.jpg',
+    duration: 210,
+  };
+
+  let tree;
+  await renderer.act(async () => {
+    tree = renderer.create(
+      React.createElement(NowPlayingModal, {
+        visible: false,
+        persistentMode: true,
+        isModalActive: false,
+        isMiniDragging: false,
+        onClose: () => {},
+        track: sampleTrack,
+        isPlaying: true,
+        isBuffering: false,
+        onTogglePlay: () => {},
+        onSkipNext: () => {},
+        onSkipPrevious: () => {},
+      })
+    );
+  });
+
+  try {
+    const root = tree.root;
+    const hwLayerNode = root.find(
+      (n) => n.type === 'View' && n.props?.renderToHardwareTextureAndroid === true
+    );
+    assert.ok(hwLayerNode, 'Static AmbientGlowBackground wrapper with renderToHardwareTextureAndroid must exist');
+    assert.strictEqual(
+      hwLayerNode.findAllByType(AmbientGlowBackground).length,
+      1,
+      'AmbientGlowBackground must live inside the static renderToHardwareTextureAndroid wrapper'
+    );
+    assert.strictEqual(
+      hwLayerNode.findAll((n) => n.props?.testID === 'player-scroll-reading-surface').length,
+      0,
+      'player-scroll-reading-surface must NOT be inside the renderToHardwareTextureAndroid wrapper'
+    );
+    assert.strictEqual(
+      root.findAll((n) => n.type === 'View' && n.props?.testID === 'player-scroll-reading-surface').length,
+      1,
+      'player-scroll-reading-surface must still render as sibling outside the HW layer'
+    );
+
+    // Collapsed persistentMode: Skia Canvas remains pre-warmed (zero black flash) while Hero MarqueeText pauses
+    assert.strictEqual(
+      root.findAllByType('SkiaCanvas').length,
+      1,
+      'Skia Canvas must stay pre-warmed in persistentMode to prevent black flash on open/drag'
+    );
+    const collapsedMarquees = root.findAllByType(MarqueeText);
+    assert.ok(collapsedMarquees.length >= 2, 'Hero MarqueeText instances must exist');
+    assert.ok(
+      collapsedMarquees.every((m) => m.props.active === false),
+      'Hero MarqueeText must disable loops when persistentMode player is collapsed'
+    );
+
+    // Open persistentMode player at top -> Skia Canvas remains mounted and Hero MarqueeText activates
+    await renderer.act(async () => {
+      tree.update(
+        React.createElement(NowPlayingModal, {
+          visible: true,
+          persistentMode: true,
+          isModalActive: true,
+          isMiniDragging: false,
+          onClose: () => {},
+          track: sampleTrack,
+          isPlaying: true,
+          isBuffering: false,
+          onTogglePlay: () => {},
+          onSkipNext: () => {},
+          onSkipPrevious: () => {},
+        })
+      );
+    });
+    assert.strictEqual(
+      root.findAllByType('SkiaCanvas').length,
+      1,
+      'Skia Canvas must remain mounted when persistentMode player opens'
+    );
+    const expandedMarquees = root.findAllByType(MarqueeText);
+    assert.ok(
+      expandedMarquees.every((m) => m.props.active === true),
+      'Hero MarqueeText must be active when persistentMode player is open at top'
+    );
+  } finally {
+    await renderer.act(async () => {
+      tree.unmount();
+    });
+  }
+});
+
+test('Perf regression: PlayerArtistSection onLayout firing before below-fold container onLayout still resolves related scroll target', async () => {
+  const { Platform, StatusBar } = require('react-native');
+  const NowPlayingModal = require('../components/NowPlayingModal').default;
+
+  const sampleTrack = {
+    id: 'layout_race_1',
+    url: 'https://example.com/race.m4a',
+    title: 'Layout Race Song',
+    artist: 'Layout Artist',
+    artwork: 'https://example.com/race.jpg',
+    duration: 200,
+  };
+
+  let tree;
+  await renderer.act(async () => {
+    tree = renderer.create(
+      React.createElement(NowPlayingModal, {
+        visible: true,
+        onClose: () => {},
+        track: sampleTrack,
+        isPlaying: true,
+        isBuffering: false,
+        onTogglePlay: () => {},
+        onSkipNext: () => {},
+        onSkipPrevious: () => {},
+      })
+    );
+  });
+
+  try {
+    const root = tree.root;
+    const mainScroll = root.findAll(
+      (n) => n.type === 'ScrollView' && Array.isArray(n.props.snapToOffsets)
+    )[0];
+    const scrollCalls = [];
+    let fiber = mainScroll._fiber;
+    while (fiber && typeof fiber.ref !== 'object') {
+      fiber = fiber.return;
+    }
+    assert.ok(fiber && fiber.ref, 'Main ScrollView ref must be accessible');
+    fiber.ref.current = {
+      scrollTo: (opts) => scrollCalls.push(opts),
+    };
+
+    const belowFold = root.find(
+      (n) => n.type === 'View' && n.props?.testID === 'player-below-fold-container'
+    );
+    const artistSection = root.find(
+      (n) => n.type === 'View' && n.props?.testID === 'player-artist-section'
+    );
+
+    // Child fires FIRST (when parent offset is still unknown), then parent fires later
+    await renderer.act(async () => {
+      artistSection.props.onLayout({ nativeEvent: { layout: { y: 340 } } });
+    });
+    await renderer.act(async () => {
+      belowFold.props.onLayout({ nativeEvent: { layout: { y: 780 } } });
+    });
+
+    const relatedBtn = root.find(
+      (n) => n.type === 'TouchableOpacity' && n.props?.accessibilityLabel === 'Relacionados'
+    );
+    await renderer.act(async () => {
+      relatedBtn.props.onPress();
+    });
+
+    const stickyTopInset = Platform.OS === 'android' ? StatusBar.currentHeight ?? 0 : 0;
+    const stickyHeaderTotalHeight = stickyTopInset + 64;
+    const expectedY = Math.round(780 + 340 - (stickyHeaderTotalHeight + 12));
+    assert.deepStrictEqual(
+      scrollCalls.slice(-1)[0],
+      { y: expectedY, animated: true },
+      'Tapping Relacionados must scroll to parentY + artistLocalY even when child onLayout fired first'
+    );
+  } finally {
+    await renderer.act(async () => {
+      tree.unmount();
+    });
+  }
+});
+
+test('Perf regression: downloadProgress updates do not re-render non-downloading TrackCards in SearchDiscoveryHome', async () => {
+  const { SearchDiscoveryHome } = require('../components/SearchDiscoveryHome');
+  const { CircularDownloadProgress } = require('../components/TrackCard');
+
+  const recentTracks = [
+    {
+      id: 'dl_trk_1',
+      title: 'Downloading Track',
+      artist: 'Artist A',
+      duration: 180,
+      formattedDuration: '3:00',
+      thumbnailUrl: '',
+      isLocalDevice: false,
+      playedAt: 2000,
+      playCount: 1,
+    },
+    {
+      id: 'dl_trk_2',
+      title: 'Idle Track',
+      artist: 'Artist B',
+      duration: 190,
+      formattedDuration: '3:10',
+      thumbnailUrl: '',
+      isLocalDevice: false,
+      playedAt: 1000,
+      playCount: 1,
+    },
+  ];
+
+  const noop = () => {};
+  const downloadedIds = new Set();
+  const queuedDownloadIds = new Set();
+
+  const TrackCardModule = require('../components/TrackCard');
+  const OriginalTrackCard = TrackCardModule.TrackCard;
+
+  // Verify direct TrackCard memo skips re-render when isDownloading=false and only downloadProgress changes
+  const idleProps = {
+    id: 'idle_card',
+    title: 'Idle Song',
+    artist: 'Idle Artist',
+    durationText: '3:10',
+    isDownloading: false,
+    downloadProgress: 10,
+    onPress: noop,
+    onAddToPlaylist: noop,
+  };
+  const compareFn = OriginalTrackCard.compare;
+  assert.strictEqual(typeof compareFn, 'function', 'TrackCard must use custom React.memo comparator');
+  assert.strictEqual(
+    compareFn(idleProps, { ...idleProps, downloadProgress: 55 }),
+    true,
+    'TrackCard comparator must skip re-render when isDownloading is false and only downloadProgress changes'
+  );
+  assert.strictEqual(
+    compareFn({ ...idleProps, isDownloading: true, downloadProgress: 10 }, { ...idleProps, isDownloading: true, downloadProgress: 55 }),
+    false,
+    'TrackCard comparator must re-render when isDownloading is true and downloadProgress changes'
+  );
+
+  // Verify SearchDiscoveryHome passes downloadProgress=0 to non-downloading TrackCard and real progress to downloading TrackCard
+  const baseDiscoveryProps = {
+    playlists: [],
+    recentTracks,
+    favoriteArtists: [],
+    recommendedTracks: [],
+    isPlaying: false,
+    downloadedIds,
+    downloadingId: 'dl_trk_1',
+    queuedDownloadIds,
+    downloadProgress: 25,
+    onSelectPlaylist: noop,
+    onPlayRecentTrack: noop,
+    onSelectFavoriteArtist: noop,
+    onPlayRecommendedTrack: noop,
+    onRefreshRecommendations: noop,
+    onAddToPlaylist: noop,
+    onDownloadTrack: noop,
+    onPlayNext: noop,
+    onAddToQueue: noop,
+  };
+
+  let tree;
+  await renderer.act(async () => {
+    tree = renderer.create(React.createElement(SearchDiscoveryHome, baseDiscoveryProps));
+  });
+  try {
+    const getCards = () => tree.root.findAllByType(OriginalTrackCard);
+    const cards1 = getCards();
+    assert.strictEqual(cards1.length, 2);
+    assert.strictEqual(cards1[0].props.downloadProgress, 25);
+    assert.strictEqual(cards1[1].props.downloadProgress, 0);
+
+    await renderer.act(async () => {
+      tree.update(React.createElement(SearchDiscoveryHome, { ...baseDiscoveryProps, downloadProgress: 70 }));
+    });
+    const cards2 = getCards();
+    assert.strictEqual(cards2[0].props.downloadProgress, 70);
+    assert.strictEqual(cards2[1].props.downloadProgress, 0);
+    const progressRings = tree.root.findAllByType(CircularDownloadProgress);
+    assert.strictEqual(progressRings.length, 1);
+    assert.strictEqual(progressRings[0].props.progress, 70);
+  } finally {
+    await renderer.act(async () => {
+      tree.unmount();
+    });
+  }
+});
+
 
 

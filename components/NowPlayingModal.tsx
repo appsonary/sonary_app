@@ -67,6 +67,7 @@ import {
   X,
 } from 'lucide-react-native';
 import { RepeatMode, seekTo } from '../services/player';
+import { setGenjutsuPlayerTransitionActive } from '../services/headCache';
 import { isLocalDeviceTrackId } from '../services/database';
 import { isGenericArtistName, splitArtistCollaborators } from '../services/trackMetadata';
 import {
@@ -278,6 +279,8 @@ export interface NowPlayingModalProps {
   morphTranslateY?: Animated.Value;
   collapseDistance?: number;
   navBarHeight?: number;
+  /** Altura da barra de navegação Android (dp) para manter botões de folhas internas protegidos no modo edge-to-edge do player expandido. */
+  bottomInset?: number;
   collapsedToastLiftY?: Animated.Value;
   morphAnimRef?: React.MutableRefObject<Animated.CompositeAnimation | null>;
   morphEpoch?: number;
@@ -333,9 +336,10 @@ const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
     const [scrubPosition, setScrubPosition] = useState<number | null>(null);
     const progressBarRef = useRef<View>(null);
     const barLayoutRef = useRef<{ width: number; pageX: number }>({
-      width: SCREEN_WIDTH - 48,
-      pageX: 24,
+      width: SCREEN_WIDTH - 40,
+      pageX: 20,
     });
+    const [barWidth, setBarWidth] = useState<number>(SCREEN_WIDTH - 40);
 
     const effectiveDuration =
       progress.duration > 0
@@ -351,9 +355,9 @@ const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
           ? progress.position
           : fallbackPosition ?? 0;
 
-    const progressPercentage =
+    const progressRatio =
       effectiveDuration > 0
-        ? Math.min(100, Math.max(0, (currentPosition / effectiveDuration) * 100))
+        ? Math.min(1, Math.max(0, currentPosition / effectiveDuration))
         : 0;
 
     const calculateSecondsFromPageX = (pageX: number): number => {
@@ -376,10 +380,13 @@ const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
       return 0;
     };
 
-    const handleMeasureBar = () => {
+    const handleMeasureBar = (syncWidth = true) => {
       progressBarRef.current?.measure((_x, _y, width, _height, pageX) => {
         if (width > 0) {
           barLayoutRef.current = { width, pageX };
+          if (syncWidth) {
+            setBarWidth((prev) => (Math.abs(prev - width) > 1 ? width : prev));
+          }
         }
       });
     };
@@ -435,16 +442,39 @@ const PlayerProgressSection: React.FC<PlayerProgressSectionProps> = memo(
           <View
             ref={progressBarRef}
             style={styles.touchableBarArea}
-            onLayout={handleMeasureBar}
+            onLayout={(e) => {
+              const w = e?.nativeEvent?.layout?.width;
+              if (typeof w === 'number' && w > 0) {
+                barLayoutRef.current.width = w;
+                setBarWidth((prev) => (Math.abs(prev - w) > 1 ? w : prev));
+              }
+              handleMeasureBar(false);
+            }}
           >
             <View style={styles.trackBackground}>
-              <View style={[styles.trackFill, { width: `${progressPercentage}%` }]} />
+              <View
+                style={[
+                  styles.trackFill,
+                  {
+                    width: '100%',
+                    transform: [
+                      { translateX: ((progressRatio - 1) * barWidth) / 2 },
+                      { scaleX: progressRatio },
+                    ],
+                  },
+                ]}
+              />
             </View>
             <View
               style={[
                 styles.scrubberThumb,
-                { left: `${progressPercentage}%` },
-                isScrubbing && styles.scrubberThumbActive,
+                {
+                  left: 0,
+                  transform: [
+                    { translateX: progressRatio * barWidth },
+                    { scale: isScrubbing ? 1.4 : 1 },
+                  ],
+                },
               ]}
             />
           </View>
@@ -469,6 +499,7 @@ const CompactMiniBarProgress: React.FC<{
   onProgressSample?: (position: number, duration: number) => void;
 }> = memo(({ trackDuration, fallbackPosition, active = true, pausedRef, onProgressSample }) => {
   const progress = useGatedProgress(500, active, pausedRef, onProgressSample);
+  const [trackWidth, setTrackWidth] = useState<number>(SCREEN_WIDTH);
   const effectiveDuration =
     progress.duration > 0
       ? progress.duration
@@ -479,14 +510,33 @@ const CompactMiniBarProgress: React.FC<{
     progress.duration > 0 || progress.position > 0
       ? progress.position
       : fallbackPosition ?? 0;
-  const pct =
+  const ratio =
     effectiveDuration > 0
-      ? Math.min(100, Math.max(0, (currentPosition / effectiveDuration) * 100))
+      ? Math.min(1, Math.max(0, currentPosition / effectiveDuration))
       : 0;
 
   return (
-    <View style={styles.compactMiniProgressTrack}>
-      <View style={[styles.compactMiniProgressFill, { width: `${pct}%` }]} />
+    <View
+      style={styles.compactMiniProgressTrack}
+      onLayout={(e) => {
+        const w = e?.nativeEvent?.layout?.width;
+        if (typeof w === 'number' && w > 0 && Math.abs(w - trackWidth) > 1) {
+          setTrackWidth(w);
+        }
+      }}
+    >
+      <View
+        style={[
+          styles.compactMiniProgressFill,
+          {
+            width: '100%',
+            transform: [
+              { translateX: ((ratio - 1) * trackWidth) / 2 },
+              { scaleX: ratio },
+            ],
+          },
+        ]}
+      />
     </View>
   );
 });
@@ -510,6 +560,7 @@ interface PlayerLyricsSectionProps {
   onTogglePlay?: () => void;
   onClose?: () => void;
   scrubberSlot?: React.ReactNode;
+  bottomInset?: number;
   active?: boolean;
   pausedRef?: React.MutableRefObject<boolean>;
   seedRef?: React.MutableRefObject<{ position: number; duration: number }>;
@@ -536,6 +587,7 @@ const PlayerLyricsSection: React.FC<PlayerLyricsSectionProps> = memo(
     onTogglePlay,
     onClose,
     scrubberSlot,
+    bottomInset = 0,
     active = true,
     pausedRef,
     seedRef,
@@ -585,6 +637,7 @@ const PlayerLyricsSection: React.FC<PlayerLyricsSectionProps> = memo(
         onTogglePlay={onTogglePlay}
         onClose={onClose}
         scrubberSlot={scrubberSlot}
+        bottomInset={bottomInset}
       />
     );
   }
@@ -1156,7 +1209,324 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     prev.onRemoveTrack === next.onRemoveTrack
 );
 
-export default function NowPlayingModal({
+interface PlayerArtistSectionProps {
+  artistProfile: ArtistProfile | null;
+  effectiveArtistName: string;
+  trackArtist?: string;
+  canOpenArtistProfile: boolean;
+  isArtistBioExpanded: boolean;
+  onToggleBio: () => void;
+  onOpenProfile: () => void;
+  onSectionLayout: (localY: number) => void;
+}
+
+const PlayerArtistSection: React.FC<PlayerArtistSectionProps> = memo(
+  ({
+    artistProfile,
+    effectiveArtistName,
+    trackArtist,
+    canOpenArtistProfile,
+    isArtistBioExpanded,
+    onToggleBio,
+    onOpenProfile,
+    onSectionLayout,
+  }) => {
+    const artistBioText =
+      artistProfile?.bio ||
+      'Ouça os maiores sucessos, novas faixas e mergulhe na rádio personalizada com base nas suas preferências musicais.';
+    const isLongBio = artistBioText.length > 165;
+
+    return (
+      <View
+        testID="player-artist-section"
+        style={styles.cardDeckArtistSection}
+        onLayout={(e) => onSectionLayout(e.nativeEvent.layout.y)}
+      >
+        <View style={styles.cardDeckArtistHeader}>
+          <Text style={styles.cardDeckSectionTitle}>Sobre o artista</Text>
+          {canOpenArtistProfile && (
+            <TouchableOpacity
+              style={styles.cardDeckArtistProfileLink}
+              onPress={onOpenProfile}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Ver perfil do artista"
+            >
+              <Text style={styles.cardDeckArtistProfileLinkText}>Ver perfil</Text>
+              <ChevronRight color="rgba(255, 255, 255, 0.72)" size={15} />
+            </TouchableOpacity>
+          )}
+        </View>
+
+        <TouchableOpacity
+          style={styles.cardDeckArtistHero}
+          disabled={!canOpenArtistProfile}
+          onPress={canOpenArtistProfile ? onOpenProfile : undefined}
+          activeOpacity={canOpenArtistProfile ? 0.8 : 1}
+          accessibilityRole="button"
+          accessibilityLabel="Abrir perfil do artista"
+          accessibilityState={{ disabled: !canOpenArtistProfile }}
+        >
+          <View style={styles.cardDeckArtistAvatar}>
+            {artistProfile?.avatarUrl ? (
+              <Image
+                source={{ uri: artistProfile.avatarUrl }}
+                fadeDuration={0}
+                style={styles.cardDeckArtistAvatarImg}
+                resizeMode="cover"
+                accessibilityRole="image"
+                accessibilityLabel={`Foto de ${trackArtist || 'Artista'}`}
+              />
+            ) : (
+              <Sparkles color="#FFFFFF" size={20} />
+            )}
+          </View>
+          <View style={styles.cardDeckArtistMeta}>
+            <Text style={styles.cardDeckArtistName} numberOfLines={1}>
+              {artistProfile?.name || effectiveArtistName}
+            </Text>
+            <Text style={styles.cardDeckArtistSub} numberOfLines={1}>
+              {(artistProfile?.monthlyListenersText &&
+              artistProfile.monthlyListenersText.toLowerCase() !== 'artista'
+                ? artistProfile.monthlyListenersText
+                : undefined) ||
+                artistProfile?.subscriberCountText ||
+                'Artista Verificado'}
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        <Text
+          style={styles.cardDeckArtistBio}
+          numberOfLines={isArtistBioExpanded ? undefined : 4}
+        >
+          {artistBioText}
+        </Text>
+        {isLongBio && (
+          <TouchableOpacity
+            style={styles.cardDeckBioToggleBtn}
+            onPress={onToggleBio}
+            activeOpacity={0.75}
+            accessibilityRole="button"
+            accessibilityLabel={
+              isArtistBioExpanded ? 'Mostrar menos da biografia' : 'Ler mais da biografia'
+            }
+          >
+            <Text style={styles.cardDeckBioToggleText}>
+              {isArtistBioExpanded ? 'Mostrar menos' : 'Ler mais'}
+            </Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    );
+  }
+);
+
+interface PlayerRelatedSectionProps {
+  currentTrackId?: string;
+  effectiveArtistName: string;
+  isLoadingRadio: boolean;
+  isLoadingRelated: boolean;
+  effectiveRelatedTracks: TrackSummary[];
+  downloadedTrackIds?: Set<string>;
+  isOffline: boolean;
+  isOnlinePlaybackUnavailable: boolean;
+  onStartTrackRadio: () => void;
+  onStartArtistRadio: () => void;
+  onPlayRelatedTrack?: (relTrack: TrackSummary) => void;
+  onAddRelatedToQueue?: (relTrack: TrackSummary) => void;
+}
+
+const PlayerRelatedSection: React.FC<PlayerRelatedSectionProps> = memo(
+  ({
+    currentTrackId,
+    effectiveArtistName,
+    isLoadingRadio,
+    isLoadingRelated,
+    effectiveRelatedTracks,
+    downloadedTrackIds,
+    isOffline,
+    isOnlinePlaybackUnavailable,
+    onStartTrackRadio,
+    onStartArtistRadio,
+    onPlayRelatedTrack,
+    onAddRelatedToQueue,
+  }) => (
+    <View style={styles.cardDeckRelatedSection}>
+      <Text style={styles.cardDeckRelatedSectionTitle}>Você também pode gostar</Text>
+
+      <View style={styles.radioChipsRow}>
+        <TouchableOpacity
+          style={styles.radioChipButton}
+          onPress={onStartTrackRadio}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="Tocar mix relacionado"
+        >
+          {isLoadingRadio ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Sparkles color="#FFFFFF" size={14} />
+          )}
+          <Text style={styles.radioChipText} numberOfLines={1}>
+            Sonary Smart Radio
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.radioChipButton, { flexShrink: 1 }]}
+          onPress={onStartArtistRadio}
+          activeOpacity={0.75}
+          accessibilityRole="button"
+          accessibilityLabel="Iniciar rádio do artista"
+        >
+          <Radio color="#FFFFFF" size={14} />
+          <Text style={styles.radioChipText} numberOfLines={1}>
+            {`Rádio de ${effectiveArtistName}`}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {isLoadingRelated && effectiveRelatedTracks.length === 0 ? (
+        <View style={styles.relatedSkeletonWrap}>
+          <TrackRowSkeleton
+            count={4}
+            thumbnailSize={48}
+            thumbnailRadius={6}
+            horizontalPadding={0}
+            showDuration={false}
+          />
+        </View>
+      ) : (
+        effectiveRelatedTracks.slice(0, 6).map((relTrack, rIdx) => {
+          const isRelatedDownloaded = Boolean(downloadedTrackIds?.has(relTrack.id));
+          const isRelatedUnavailableOffline =
+            isOnlinePlaybackUnavailable && !isRelatedDownloaded;
+          return (
+            <TouchableOpacity
+              key={`${relTrack.id}-${rIdx}`}
+              style={styles.cardDeckRelatedRow}
+              onPress={() => onPlayRelatedTrack?.(relTrack)}
+              activeOpacity={isRelatedUnavailableOffline ? 0.5 : 0.75}
+              accessibilityRole="button"
+              accessibilityLabel={
+                isRelatedUnavailableOffline
+                  ? isOffline
+                    ? `${relTrack.title} (indisponível offline)`
+                    : `${relTrack.title} (conecte uma fonte para reproduzir)`
+                  : `Tocar relacionada ${relTrack.title}`
+              }
+              accessibilityState={isRelatedUnavailableOffline ? { disabled: true } : undefined}
+            >
+              <View
+                style={[
+                  styles.cardDeckRelatedLeft,
+                  isRelatedUnavailableOffline && {
+                    opacity: OFFLINE_UNAVAILABLE_OPACITY,
+                  },
+                ]}
+              >
+                {relTrack.thumbnailUrl ? (
+                  <Image
+                    source={{ uri: relTrack.thumbnailUrl }}
+                    fadeDuration={0}
+                    style={styles.relatedThumbImg}
+                    resizeMode="cover"
+                  />
+                ) : (
+                  <View style={styles.relatedThumbFallback}>
+                    <Music2 color="rgba(255, 255, 255, 0.55)" size={18} />
+                  </View>
+                )}
+                <View style={styles.cardDeckRelatedInfo}>
+                  <MarqueeText
+                    active={currentTrackId === relTrack.id}
+                    style={styles.cardDeckRelatedTrackTitle}
+                  >
+                    {relTrack.title}
+                  </MarqueeText>
+                  <TrackMetaRow
+                    style={styles.cardDeckRelatedMetaRow}
+                    active={currentTrackId === relTrack.id}
+                    artistText={relTrack.artist}
+                    textStyle={styles.cardDeckRelatedSubtitle}
+                  />
+                </View>
+              </View>
+
+              <Text
+                style={[
+                  styles.relatedDurationText,
+                  isRelatedUnavailableOffline && {
+                    opacity: OFFLINE_UNAVAILABLE_OPACITY,
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {relTrack.formattedDuration || '3:30'}
+              </Text>
+
+              {onAddRelatedToQueue ? (
+                <TouchableOpacity
+                  style={styles.relatedQueueAddBtn}
+                  onPress={(e) => {
+                    e?.stopPropagation?.();
+                    onAddRelatedToQueue(relTrack);
+                  }}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Adicionar ${relTrack.title} à fila`}
+                >
+                  <ListPlus color="rgba(255, 255, 255, 0.78)" size={19} />
+                </TouchableOpacity>
+              ) : (
+                <Play
+                  color="rgba(255, 255, 255, 0.85)"
+                  size={16}
+                  fill="rgba(255, 255, 255, 0.85)"
+                />
+              )}
+            </TouchableOpacity>
+          );
+        })
+      )}
+    </View>
+  )
+);
+
+export default function NowPlayingModal(props: NowPlayingModalProps) {
+  const {
+    visible,
+    persistentMode = false,
+    isMiniDragging = false,
+    isModalActive,
+    collapsedToastLiftY,
+    track,
+  } = props;
+  if (!track || (!visible && !persistentMode)) return null;
+  const effectiveModalActive = isModalActive !== undefined ? isModalActive : !isMiniDragging;
+  const effectiveToastMessage = effectiveModalActive ? props.toastMessage : null;
+
+  if (persistentMode) {
+    return (
+      <Animated.View
+        pointerEvents={effectiveModalActive ? 'auto' : 'none'}
+        style={[
+          styles.inlineDragPreviewOverlay,
+          !effectiveModalActive && !isMiniDragging && collapsedToastLiftY
+            ? { transform: [{ translateY: collapsedToastLiftY }] }
+            : null,
+        ]}
+      >
+        <NowPlayingModalBody {...props} toastMessage={effectiveToastMessage} />
+      </Animated.View>
+    );
+  }
+
+  return <NowPlayingModalBody {...props} toastMessage={effectiveToastMessage} />;
+}
+
+const NowPlayingModalBody = memo(function NowPlayingModalBody({
   visible,
   onClose,
   track,
@@ -1205,6 +1575,7 @@ export default function NowPlayingModal({
   morphTranslateY,
   collapseDistance,
   navBarHeight,
+  bottomInset = 0,
   collapsedToastLiftY,
   morphAnimRef,
   morphEpoch = 0,
@@ -1339,50 +1710,63 @@ export default function NowPlayingModal({
     }`;
 
   // Mantém a ordem de montagem dos filhos no React fixa ao arrastar, mas sincroniza em reordenações externas (ex.: Aleatório)
+  // Memoizado e só calculado quando a folha da fila está visível (O(1) com folha fechada).
   const stableQueueKeysRef = useRef<string[]>([]);
-  const keyedQueue = displayedQueue.map((qTrack, qIdx) => ({
-    qTrack,
-    qIdx,
-    key: getQueueRowKey(qTrack, qIdx, displayedQueue),
-  }));
-  const keyedQueueMap = new Map(keyedQueue.map((entry) => [entry.key, entry]));
-  const currentQueueKeys = keyedQueue.map((entry) => entry.key);
-  const isOptimisticDragRender = Boolean(
-    optimisticQueueMove && optimisticQueueMove.sourceQueue === queue
-  );
-  const dragTargetKeys = lastDragReorderedKeysRef.current;
-  const isDragSyncConfirmation = Boolean(
-    !isOptimisticDragRender &&
-    dragTargetKeys &&
-    dragTargetKeys.length === currentQueueKeys.length &&
-    dragTargetKeys.every((k, i) => k === currentQueueKeys[i])
-  );
-  if (isDragSyncConfirmation) {
-    lastDragReorderedKeysRef.current = null;
-  }
+  const stableQueueEntries = useMemo(() => {
+    if (!isQueueSheetVisible) {
+      return [];
+    }
+    const keyedQueue = displayedQueue.map((qTrack, qIdx) => ({
+      qTrack,
+      qIdx,
+      key: getQueueRowKey(qTrack, qIdx, displayedQueue),
+    }));
+    const keyedQueueMap = new Map(keyedQueue.map((entry) => [entry.key, entry]));
+    const currentQueueKeys = keyedQueue.map((entry) => entry.key);
+    const isOptimisticDragRender = Boolean(
+      optimisticQueueMove && optimisticQueueMove.sourceQueue === queue
+    );
+    const dragTargetKeys = lastDragReorderedKeysRef.current;
+    const isDragSyncConfirmation = Boolean(
+      !isOptimisticDragRender &&
+      dragTargetKeys &&
+      dragTargetKeys.length === currentQueueKeys.length &&
+      dragTargetKeys.every((k, i) => k === currentQueueKeys[i])
+    );
+    if (isDragSyncConfirmation) {
+      lastDragReorderedKeysRef.current = null;
+    }
 
-  const prevKeys = prevQueueKeysOrderRef.current;
-  const keysChanged =
-    prevKeys.length !== currentQueueKeys.length ||
-    prevKeys.some((k, i) => k !== currentQueueKeys[i]);
+    const prevKeys = prevQueueKeysOrderRef.current;
+    const keysChanged =
+      prevKeys.length !== currentQueueKeys.length ||
+      prevKeys.some((k, i) => k !== currentQueueKeys[i]);
 
-  let stableQueueOrder: string[];
-  if (
-    keysChanged &&
-    !isOptimisticDragRender &&
-    !isDragSyncConfirmation &&
-    draggingQueueIdxRef.current === null
-  ) {
-    const prevIndexByKey = new Map(prevKeys.map((k, i) => [k, i]));
-    const hasNonAppendChange =
-      prevKeys.some((k) => !keyedQueueMap.has(k)) ||
-      currentQueueKeys.some((k, idx) => {
-        const prevIdx = prevIndexByKey.get(k);
-        return prevIdx !== undefined && prevIdx !== idx;
-      });
-    if (hasNonAppendChange) {
-      queueLayoutEpochRef.current += 1;
-      stableQueueOrder = currentQueueKeys;
+    let stableQueueOrder: string[];
+    if (
+      keysChanged &&
+      !isOptimisticDragRender &&
+      !isDragSyncConfirmation &&
+      draggingQueueIdxRef.current === null
+    ) {
+      const prevIndexByKey = new Map(prevKeys.map((k, i) => [k, i]));
+      const hasNonAppendChange =
+        prevKeys.some((k) => !keyedQueueMap.has(k)) ||
+        currentQueueKeys.some((k, idx) => {
+          const prevIdx = prevIndexByKey.get(k);
+          return prevIdx !== undefined && prevIdx !== idx;
+        });
+      if (hasNonAppendChange) {
+        queueLayoutEpochRef.current += 1;
+        stableQueueOrder = currentQueueKeys;
+      } else {
+        const keptQueueKeys = stableQueueKeysRef.current.filter((key) => keyedQueueMap.has(key));
+        const keptQueueSet = new Set(keptQueueKeys);
+        stableQueueOrder = [
+          ...keptQueueKeys,
+          ...currentQueueKeys.filter((key) => !keptQueueSet.has(key)),
+        ];
+      }
     } else {
       const keptQueueKeys = stableQueueKeysRef.current.filter((key) => keyedQueueMap.has(key));
       const keptQueueSet = new Set(keptQueueKeys);
@@ -1391,17 +1775,10 @@ export default function NowPlayingModal({
         ...currentQueueKeys.filter((key) => !keptQueueSet.has(key)),
       ];
     }
-  } else {
-    const keptQueueKeys = stableQueueKeysRef.current.filter((key) => keyedQueueMap.has(key));
-    const keptQueueSet = new Set(keptQueueKeys);
-    stableQueueOrder = [
-      ...keptQueueKeys,
-      ...currentQueueKeys.filter((key) => !keptQueueSet.has(key)),
-    ];
-  }
-  prevQueueKeysOrderRef.current = currentQueueKeys;
-  stableQueueKeysRef.current = stableQueueOrder;
-  const stableQueueEntries = stableQueueOrder.map((key) => keyedQueueMap.get(key)!);
+    prevQueueKeysOrderRef.current = currentQueueKeys;
+    stableQueueKeysRef.current = stableQueueOrder;
+    return stableQueueOrder.map((key) => keyedQueueMap.get(key)!);
+  }, [isQueueSheetVisible, displayedQueue, optimisticQueueMove, queue]);
 
   const stopQueueAutoScroll = useCallback(() => {
     if (queueAutoScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -1682,7 +2059,7 @@ export default function NowPlayingModal({
   );
 
   useLayoutEffect(() => {
-    if (activeQueueDragKeySV.value) return;
+    if (!isQueueSheetVisible || activeQueueDragKeySV.value) return;
     const currentList = displayedQueueRef.current;
     const currentEpoch = queueLayoutEpochRef.current;
     const desired: Record<string, number> = {};
@@ -1702,6 +2079,7 @@ export default function NowPlayingModal({
       queuePositionsSV.value = desired;
     }
   }, [
+    isQueueSheetVisible,
     displayedQueue,
     activeQueueDragKeySV,
     queueBasePositionsEpochSV,
@@ -1737,7 +2115,8 @@ export default function NowPlayingModal({
   const [headerLayoutHeight, setHeaderLayoutHeight] = useState<number>(defaultTopHeaderH);
   const [heroControlsHeight, setHeroControlsHeight] = useState<number>(265);
   const stickyHeaderTotalHeight = stickyTopInset + STICKY_HEADER_BAR_HEIGHT;
-  const estimatedLyricsY = headerLayoutHeight + Math.max(460, viewportHeight - 64);
+  const lyricsPeekHeight = Math.max(60, bottomInset + 36);
+  const estimatedLyricsY = headerLayoutHeight + Math.max(460, viewportHeight - lyricsPeekHeight);
   const resolvedLyricsY =
     typeof cardPositions.lyrics === 'number' && cardPositions.lyrics > 200
       ? cardPositions.lyrics
@@ -1765,9 +2144,9 @@ export default function NowPlayingModal({
   const isStickyHeaderDraggingRef = useRef(false);
   const stickyDragStartYRef = useRef(0);
   const stickyDragLastYRef = useRef(0);
-  const smoothScrollRafRef = useRef<number | null>(null);
   const isProgrammaticScrollRef = useRef(false);
   const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncScrollThresholdStatesRef = useRef<(rawY: number) => void>(() => {});
 
   const clearProgrammaticScrollTimer = useCallback(() => {
     if (programmaticScrollTimerRef.current) {
@@ -1776,20 +2155,26 @@ export default function NowPlayingModal({
     }
   }, []);
 
-  const markProgrammaticScroll = useCallback(() => {
-    clearProgrammaticScrollTimer();
-    isProgrammaticScrollRef.current = true;
-    programmaticScrollTimerRef.current = setTimeout(() => {
-      isProgrammaticScrollRef.current = false;
-      programmaticScrollTimerRef.current = null;
-    }, 420);
-    if (
-      programmaticScrollTimerRef.current &&
-      typeof (programmaticScrollTimerRef.current as any).unref === 'function'
-    ) {
-      (programmaticScrollTimerRef.current as any).unref();
-    }
-  }, [clearProgrammaticScrollTimer]);
+  const markProgrammaticScroll = useCallback(
+    (fallbackSyncY?: number) => {
+      clearProgrammaticScrollTimer();
+      isProgrammaticScrollRef.current = true;
+      programmaticScrollTimerRef.current = setTimeout(() => {
+        isProgrammaticScrollRef.current = false;
+        programmaticScrollTimerRef.current = null;
+        if (fallbackSyncY !== undefined) {
+          syncScrollThresholdStatesRef.current(scrollYRef.current);
+        }
+      }, 420);
+      if (
+        programmaticScrollTimerRef.current &&
+        typeof (programmaticScrollTimerRef.current as any).unref === 'function'
+      ) {
+        (programmaticScrollTimerRef.current as any).unref();
+      }
+    },
+    [clearProgrammaticScrollTimer]
+  );
 
   const scrollToSection = useCallback(
     (section: 'lyrics' | 'related') => {
@@ -1803,20 +2188,11 @@ export default function NowPlayingModal({
         isAtTopRef.current = false;
         setIsAtTop(false);
       }
-      markProgrammaticScroll();
+      markProgrammaticScroll(targetY);
       mainScrollRef.current?.scrollTo?.({ y: targetY, animated: true });
     },
     [cardPositions.related, collapseScrollDistance, markProgrammaticScroll, stickyHeaderTotalHeight]
   );
-
-  const cancelSmoothScroll = useCallback(() => {
-    if (smoothScrollRafRef.current !== null) {
-      if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(smoothScrollRafRef.current);
-      }
-      smoothScrollRafRef.current = null;
-    }
-  }, []);
 
   const sheetEaseOut = useMemo(() => getEaseOutCubic(Easing), []);
 
@@ -2106,6 +2482,7 @@ export default function NowPlayingModal({
         prevShared.stop();
       }
     }
+    setGenjutsuPlayerTransitionActive(false);
     return modalAnimTokenRef.current;
   }, [morphAnimRef]);
 
@@ -2115,6 +2492,7 @@ export default function NowPlayingModal({
       if (morphAnimRef) {
         morphAnimRef.current = anim;
       }
+      setGenjutsuPlayerTransitionActive(true);
       return anim;
     },
     [morphAnimRef]
@@ -2139,6 +2517,7 @@ export default function NowPlayingModal({
       if (modalAnimTokenRef.current !== token || localModalAnimRef.current !== anim) return;
       localModalAnimRef.current = null;
       if (morphAnimRef && morphAnimRef.current === anim) morphAnimRef.current = null;
+      setGenjutsuPlayerTransitionActive(false);
       if (result?.finished !== false) {
         isClosingRef.current = false;
       }
@@ -2288,10 +2667,9 @@ export default function NowPlayingModal({
       stopQueueAutoScroll();
       clearSwipeFallbackTimer();
       clearProgrammaticScrollTimer();
-      cancelSmoothScroll();
       stopModalAnim();
     },
-    [cancelSmoothScroll, clearProgrammaticScrollTimer, clearSwipeFallbackTimer, stopModalAnim]
+    [clearProgrammaticScrollTimer, clearSwipeFallbackTimer, stopModalAnim]
   );
 
   const syncScrollThresholdStates = useCallback(
@@ -2315,6 +2693,7 @@ export default function NowPlayingModal({
     },
     [clearProgrammaticScrollTimer, collapseScrollDistance]
   );
+  syncScrollThresholdStatesRef.current = syncScrollThresholdStates;
 
   /**
    * Chamado a cada frame do scroll:
@@ -2629,7 +3008,6 @@ export default function NowPlayingModal({
 
   const smoothScrollToY = useCallback(
     (targetY: number, fromYOverride?: number) => {
-      cancelSmoothScroll();
       const clampedTarget = Math.max(0, Math.round(targetY));
       const startY = Math.max(
         0,
@@ -2642,59 +3020,26 @@ export default function NowPlayingModal({
         syncScrollThresholdStates(clampedTarget);
         return;
       }
-      markProgrammaticScroll();
+      // Usa o OverScroller nativo do Android (100% UI Thread em 120Hz) sem flipped prematuro no Frame 0
+      markProgrammaticScroll(clampedTarget);
+      mainScrollRef.current?.scrollTo?.({ y: clampedTarget, animated: true });
       if (typeof requestAnimationFrame !== 'function') {
         scrollYRef.current = clampedTarget;
-        mainScrollRef.current?.scrollTo?.({ y: clampedTarget, animated: true });
         syncScrollThresholdStates(clampedTarget);
-        return;
       }
-      const duration = Math.round(
-        Math.max(220, Math.min(380, 180 + Math.abs(delta) * 0.34))
-      );
-      const startTime = Date.now();
-      const step = () => {
-        const elapsed = Date.now() - startTime;
-        const progress = Math.min(1, elapsed / duration);
-        const eased = 1 - Math.pow(1 - progress, 3);
-        const nextY = startY + delta * eased;
-        scrollYRef.current = nextY;
-        mainScrollRef.current?.scrollTo?.({ y: nextY, animated: false });
-        if (progress < 1) {
-          smoothScrollRafRef.current = requestAnimationFrame(step);
-        } else {
-          smoothScrollRafRef.current = null;
-          isProgrammaticScrollRef.current = false;
-          clearProgrammaticScrollTimer();
-          syncScrollThresholdStates(clampedTarget);
-        }
-      };
-      smoothScrollRafRef.current = requestAnimationFrame(step);
     },
-    [
-      cancelSmoothScroll,
-      clearProgrammaticScrollTimer,
-      markProgrammaticScroll,
-      syncScrollThresholdStates,
-    ]
+    [markProgrammaticScroll, syncScrollThresholdStates]
   );
 
   const scrollBackToHeroTop = useCallback(() => {
     setActivePlayerTab('cover');
-    if (typeof requestAnimationFrame !== 'function') {
-      markProgrammaticScroll();
-      scrollYRef.current = 0;
-      mainScrollRef.current?.scrollTo?.({ y: 0, animated: true });
-      syncScrollThresholdStates(0);
-      return;
-    }
     const startY = Math.min(scrollYRef.current, collapseScrollDistance);
     if (scrollYRef.current > collapseScrollDistance) {
       scrollYRef.current = startY;
       mainScrollRef.current?.scrollTo?.({ y: startY, animated: false });
     }
     smoothScrollToY(0, startY);
-  }, [collapseScrollDistance, markProgrammaticScroll, smoothScrollToY, syncScrollThresholdStates]);
+  }, [collapseScrollDistance, smoothScrollToY]);
 
   const handleStickyHeaderPanMove = useCallback(
     (evt: any) => {
@@ -2715,7 +3060,6 @@ export default function NowPlayingModal({
     (evt: any) => {
       const state = evt?.nativeEvent?.state;
       if (state === GestureState.ACTIVE) {
-        cancelSmoothScroll();
         clearProgrammaticScrollTimer();
         isProgrammaticScrollRef.current = false;
         isStickyHeaderDraggingRef.current = true;
@@ -2773,7 +3117,6 @@ export default function NowPlayingModal({
       }
     },
     [
-      cancelSmoothScroll,
       clearProgrammaticScrollTimer,
       collapseScrollDistance,
       midDetentY,
@@ -2931,6 +3274,7 @@ export default function NowPlayingModal({
       if (modalAnimTokenRef.current !== token || localModalAnimRef.current !== anim) return;
       localModalAnimRef.current = null;
       if (morphAnimRef && morphAnimRef.current === anim) morphAnimRef.current = null;
+      setGenjutsuPlayerTransitionActive(false);
     });
   }, [modalTranslateY, morphAnimRef, stopModalAnim, trackModalAnim]);
 
@@ -2990,6 +3334,7 @@ export default function NowPlayingModal({
       }
       localModalAnimRef.current = null;
       if (morphAnimRef && morphAnimRef.current === anim) morphAnimRef.current = null;
+      setGenjutsuPlayerTransitionActive(false);
       isClosingRef.current = false;
       if (result?.finished !== false) {
         onClose();
@@ -3691,9 +4036,60 @@ export default function NowPlayingModal({
     loadLyrics(true);
   }, [loadLyrics]);
 
-  const handleLyricsCardLayout = useCallback((y: number) => {
-    setCardPositions((prev) => ({ ...prev, lyrics: y }));
+  const belowFoldOffsetYRef = useRef<number | null>(null);
+  const artistLocalYRef = useRef<number | null>(null);
+
+  const syncRelatedCardPosition = useCallback(() => {
+    const parentY = belowFoldOffsetYRef.current;
+    const localY = artistLocalYRef.current;
+    if (parentY === null || localY === null || parentY <= 200) return;
+    const absY = parentY + localY;
+    setCardPositions((prev) => (prev.related === absY ? prev : { ...prev, related: absY }));
   }, []);
+
+  const handleLyricsCardLayout = useCallback(
+    (y: number) => {
+      belowFoldOffsetYRef.current = y;
+      setCardPositions((prev) => (prev.lyrics === y ? prev : { ...prev, lyrics: y }));
+      syncRelatedCardPosition();
+    },
+    [syncRelatedCardPosition]
+  );
+
+  const handleArtistSectionLayout = useCallback(
+    (localY: number) => {
+      artistLocalYRef.current = localY;
+      syncRelatedCardPosition();
+    },
+    [syncRelatedCardPosition]
+  );
+
+  const handleToggleArtistBio = useCallback(() => {
+    setIsArtistBioExpanded((prev) => !prev);
+  }, []);
+
+  const handleOpenArtistFromSection = useCallback(() => {
+    openArtistCredit({
+      name: artistProfile?.name || effectiveArtistName,
+      id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
+    });
+  }, [artistProfile?.channelId, artistProfile?.name, effectiveArtistName, openArtistCredit, primaryTrackArtistCredit?.id]);
+
+  const handleStartTrackRadioPress = useCallback(() => {
+    if (onStartTrackRadio) {
+      onStartTrackRadio();
+    } else {
+      onTogglePlay();
+    }
+  }, [onStartTrackRadio, onTogglePlay]);
+
+  const handleStartArtistRadioPress = useCallback(() => {
+    if (onStartArtistRadio) {
+      onStartArtistRadio(effectiveArtistName, artistProfile?.channelId);
+    } else {
+      onTogglePlay();
+    }
+  }, [artistProfile?.channelId, effectiveArtistName, onStartArtistRadio, onTogglePlay]);
 
   const fallbackDominantBgColor = useMemo(
     () =>
@@ -3948,6 +4344,16 @@ export default function NowPlayingModal({
                   <AmbientGlowBackground
                     artworkUri={typeof track.artwork === 'string' ? track.artwork : null}
                   />
+                </Animated.View>
+                {/* Superfície de leitura e folha estilo bottom-sheet (fora do FBO HW do Skia para não invalidar a textura no scroll) */}
+                <Animated.View
+                  pointerEvents="none"
+                  accessible={false}
+                  style={[
+                    StyleSheet.absoluteFillObject,
+                    { opacity: morphInterpolations.sheetBodyOpacity },
+                  ]}
+                >
                   {/* Fundo uniforme escurecido na cor dominante (mantém continuidade durante scroll e ao minimizar do meio) */}
                   <Animated.View
                     pointerEvents="none"
@@ -3961,16 +4367,6 @@ export default function NowPlayingModal({
                       },
                     ]}
                   />
-                </Animated.View>
-                {/* Folha de leitura estilo bottom-sheet (atrás do ScrollView): escurece o player acima e desliza junto com Letras */}
-                <Animated.View
-                  pointerEvents="none"
-                  accessible={false}
-                  style={[
-                    StyleSheet.absoluteFillObject,
-                    { opacity: morphInterpolations.sheetBodyOpacity },
-                  ]}
-                >
                   <Animated.View
                     pointerEvents="none"
                     style={[
@@ -4215,12 +4611,17 @@ export default function NowPlayingModal({
                       snapToEnd={false}
                       disableIntervalMomentum={!isStickyHeaderActive}
                       style={styles.mainScrollView}
-                      contentContainerStyle={[styles.mainScrollContent, { minHeight: minScrollContentHeight }]}
+                      contentContainerStyle={[
+                        styles.mainScrollContent,
+                        bottomInset > 0 && {
+                          paddingBottom: (Platform.OS === 'ios' ? 50 : 36) + bottomInset,
+                        },
+                        { minHeight: minScrollContentHeight },
+                      ]}
                       showsVerticalScrollIndicator={false}
                       scrollEventThrottle={16}
                       onScroll={mainScrollOnEvent}
                       onScrollBeginDrag={(e: any) => {
-                        cancelSmoothScroll();
                         clearProgrammaticScrollTimer();
                         isProgrammaticScrollRef.current = false;
                         isScrollGestureInFlightRef.current = true;
@@ -4266,10 +4667,10 @@ export default function NowPlayingModal({
                     >
                       <View pointerEvents="none" style={{ height: headerLayoutHeight }} />
                       {/* 1. SEÇÃO HERO DO PLAYER (Layout ergonômico: thumb zone inferior) */}
-                      <View style={[styles.heroSection, { minHeight: viewportHeight - 64 }]}>
+                      <View style={[styles.heroSection, { minHeight: viewportHeight - lyricsPeekHeight }]}>
                         {/* Capa expansiva em carrossel: revela capa anterior/próxima ao arrastar */}
                         <View style={styles.artworkContainer}>
-                          {previousTrack && (
+                          {(!persistentMode || effectiveModalActive || isMiniDragging) && previousTrack && (
                             <Animated.View
                               pointerEvents="none"
                               style={[
@@ -4297,7 +4698,7 @@ export default function NowPlayingModal({
                             </Animated.View>
                           )}
 
-                          {nextTrack && (
+                          {(!persistentMode || effectiveModalActive || isMiniDragging) && nextTrack && (
                             <Animated.View
                               pointerEvents="none"
                               style={[
@@ -4399,7 +4800,7 @@ export default function NowPlayingModal({
                             >
                               <View style={styles.titleWithChevron}>
                                 <MarqueeText
-                                  active={true}
+                                  active={!persistentMode || (effectiveModalActive && !isStickyHeaderActive)}
                                   containerStyle={styles.titleMarqueeContainer}
                                   style={styles.trackTitle}
                                 >
@@ -4425,7 +4826,10 @@ export default function NowPlayingModal({
                                 accessibilityState={{ disabled: !canOpenArtistProfile }}
                                 accessibilityLabel={`Ver perfil de ${track.artist || 'Artista'}`}
                               >
-                                <MarqueeText active={true} style={styles.trackArtist}>
+                                <MarqueeText
+                                  active={!persistentMode || (effectiveModalActive && !isStickyHeaderActive)}
+                                  style={styles.trackArtist}
+                                >
                                   {track.artist || 'Artista desconhecido'}
                                 </MarqueeText>
                               </TouchableOpacity>
@@ -4639,8 +5043,9 @@ export default function NowPlayingModal({
                         </Animated.View>
                       </View>
 
-                      {/* 2. CARD DE LETRAS (Medido diretamente como filho do ScrollView para Y real) */}
+                      {/* 2-4. SEÇÕES ABAIXO DA DOBRA (Letras + Sobre o artista + Relacionados) em um único wrapper sem saveLayerAlpha redundante */}
                       <View
+                        testID="player-below-fold-container"
                         onLayout={(e) => {
                           const y = e.nativeEvent.layout.y;
                           if (y > 200) {
@@ -4648,7 +5053,9 @@ export default function NowPlayingModal({
                           }
                         }}
                       >
-                        <Animated.View style={{ opacity: morphInterpolations.expandedControlsOpacity }}>
+                        <Animated.View
+                          style={{ opacity: morphInterpolations.expandedControlsOpacity }}
+                        >
                           <PlayerLyricsSection
                             track={track}
                             fallbackPosition={fallbackPosition}
@@ -4667,277 +5074,34 @@ export default function NowPlayingModal({
                             seedRef={lastKnownProgressRef}
                             deferFirstPollMs={persistentMode ? PLAYER_OPEN_MS + 50 : 0}
                           />
+
+                          <PlayerArtistSection
+                            artistProfile={artistProfile}
+                            effectiveArtistName={effectiveArtistName}
+                            trackArtist={track.artist}
+                            canOpenArtistProfile={canOpenArtistProfile}
+                            isArtistBioExpanded={isArtistBioExpanded}
+                            onToggleBio={handleToggleArtistBio}
+                            onOpenProfile={handleOpenArtistFromSection}
+                            onSectionLayout={handleArtistSectionLayout}
+                          />
+
+                          <PlayerRelatedSection
+                            currentTrackId={track?.id ? String(track.id) : undefined}
+                            effectiveArtistName={effectiveArtistName}
+                            isLoadingRadio={isLoadingRadio}
+                            isLoadingRelated={isLoadingRelated || isFetchingRelated}
+                            effectiveRelatedTracks={effectiveRelatedTracks}
+                            downloadedTrackIds={downloadedTrackIds}
+                            isOffline={isOffline}
+                            isOnlinePlaybackUnavailable={isOnlinePlaybackUnavailable}
+                            onStartTrackRadio={handleStartTrackRadioPress}
+                            onStartArtistRadio={handleStartArtistRadioPress}
+                            onPlayRelatedTrack={onPlayRelatedTrack}
+                            onAddRelatedToQueue={onAddRelatedToQueue}
+                          />
                         </Animated.View>
                       </View>
-
-                      {/* 3. SEÇÃO SOBRE O ARTISTA (Aberta direto no fundo dominante, sem card pesado) */}
-                      <Animated.View
-                        style={[
-                          styles.cardDeckArtistSection,
-                          { opacity: morphInterpolations.expandedControlsOpacity },
-                        ]}
-                        onLayout={(e) => {
-                          const y = e.nativeEvent.layout.y;
-                          setCardPositions((prev) => ({ ...prev, related: y }));
-                        }}
-                      >
-                        <View style={styles.cardDeckArtistHeader}>
-                          <Text style={styles.cardDeckSectionTitle}>Sobre o artista</Text>
-                          {canOpenArtistProfile && (
-                            <TouchableOpacity
-                              style={styles.cardDeckArtistProfileLink}
-                              onPress={() =>
-                                openArtistCredit({
-                                  name: artistProfile?.name || effectiveArtistName,
-                                  id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
-                                })
-                              }
-                              activeOpacity={0.7}
-                              accessibilityRole="button"
-                              accessibilityLabel="Ver perfil do artista"
-                            >
-                              <Text style={styles.cardDeckArtistProfileLinkText}>Ver perfil</Text>
-                              <ChevronRight color="rgba(255, 255, 255, 0.72)" size={15} />
-                            </TouchableOpacity>
-                          )}
-                        </View>
-
-                        <TouchableOpacity
-                          style={styles.cardDeckArtistHero}
-                          disabled={!canOpenArtistProfile}
-                          onPress={() => {
-                            if (!canOpenArtistProfile) return;
-                            openArtistCredit({
-                              name: artistProfile?.name || effectiveArtistName,
-                              id: artistProfile?.channelId || primaryTrackArtistCredit?.id,
-                            });
-                          }}
-                          activeOpacity={canOpenArtistProfile ? 0.8 : 1}
-                          accessibilityRole="button"
-                          accessibilityLabel="Abrir perfil do artista"
-                          accessibilityState={{ disabled: !canOpenArtistProfile }}
-                        >
-                          <View style={styles.cardDeckArtistAvatar}>
-                            {artistProfile?.avatarUrl ? (
-                              <Image
-                                source={{ uri: artistProfile.avatarUrl }}
-                                style={styles.cardDeckArtistAvatarImg}
-                                resizeMode="cover"
-                                accessibilityRole="image"
-                                accessibilityLabel={`Foto de ${track.artist || 'Artista'}`}
-                              />
-                            ) : (
-                              <Sparkles color="#FFFFFF" size={20} />
-                            )}
-                          </View>
-                          <View style={styles.cardDeckArtistMeta}>
-                            <Text style={styles.cardDeckArtistName} numberOfLines={1}>
-                              {artistProfile?.name || effectiveArtistName}
-                            </Text>
-                            <Text style={styles.cardDeckArtistSub} numberOfLines={1}>
-                              {(artistProfile?.monthlyListenersText &&
-                                artistProfile.monthlyListenersText.toLowerCase() !== 'artista'
-                                ? artistProfile.monthlyListenersText
-                                : undefined) ||
-                                artistProfile?.subscriberCountText ||
-                                'Artista Verificado'}
-                            </Text>
-                          </View>
-                        </TouchableOpacity>
-
-                        {(() => {
-                          const artistBioText =
-                            artistProfile?.bio ||
-                            'Ouça os maiores sucessos, novas faixas e mergulhe na rádio personalizada com base nas suas preferências musicais.';
-                          const isLongBio = artistBioText.length > 165;
-                          return (
-                            <>
-                              <Text
-                                style={styles.cardDeckArtistBio}
-                                numberOfLines={isArtistBioExpanded ? undefined : 4}
-                              >
-                                {artistBioText}
-                              </Text>
-                              {isLongBio && (
-                                <TouchableOpacity
-                                  style={styles.cardDeckBioToggleBtn}
-                                  onPress={() => setIsArtistBioExpanded((prev) => !prev)}
-                                  activeOpacity={0.75}
-                                  accessibilityRole="button"
-                                  accessibilityLabel={
-                                    isArtistBioExpanded ? 'Mostrar menos da biografia' : 'Ler mais da biografia'
-                                  }
-                                >
-                                  <Text style={styles.cardDeckBioToggleText}>
-                                    {isArtistBioExpanded ? 'Mostrar menos' : 'Ler mais'}
-                                  </Text>
-                                </TouchableOpacity>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </Animated.View>
-
-                      {/* 4. SEÇÃO VOCÊ TAMBÉM PODE GOSTAR (Chips de rádio + lista limpa nativa sem caixas) */}
-                      <Animated.View
-                        style={[
-                          styles.cardDeckRelatedSection,
-                          { opacity: morphInterpolations.expandedControlsOpacity },
-                        ]}
-                      >
-                        <Text style={styles.cardDeckRelatedSectionTitle}>Você também pode gostar</Text>
-
-                        {/* Chips compactos de Rádio (sem caixas pesadas) */}
-                        <View style={styles.radioChipsRow}>
-                          <TouchableOpacity
-                            style={styles.radioChipButton}
-                            onPress={() => {
-                              if (onStartTrackRadio) {
-                                onStartTrackRadio();
-                              } else {
-                                onTogglePlay();
-                              }
-                            }}
-                            activeOpacity={0.75}
-                            accessibilityRole="button"
-                            accessibilityLabel="Tocar mix relacionado"
-                          >
-                            {isLoadingRadio ? (
-                              <ActivityIndicator color="#FFFFFF" size="small" />
-                            ) : (
-                              <Sparkles color="#FFFFFF" size={14} />
-                            )}
-                            <Text style={styles.radioChipText} numberOfLines={1}>
-                              Sonary Smart Radio
-                            </Text>
-                          </TouchableOpacity>
-
-                          <TouchableOpacity
-                            style={[styles.radioChipButton, { flexShrink: 1 }]}
-                            onPress={() => {
-                              if (onStartArtistRadio) {
-                                onStartArtistRadio(
-                                  effectiveArtistName,
-                                  artistProfile?.channelId
-                                );
-                              } else {
-                                onTogglePlay();
-                              }
-                            }}
-                            activeOpacity={0.75}
-                            accessibilityRole="button"
-                            accessibilityLabel="Iniciar rádio do artista"
-                          >
-                            <Radio color="#FFFFFF" size={14} />
-                            <Text style={styles.radioChipText} numberOfLines={1}>
-                              {`Rádio de ${effectiveArtistName}`}
-                            </Text>
-                          </TouchableOpacity>
-                        </View>
-
-                        {/* Lista Dinâmica de Faixas Relacionadas Reais (linhas limpas nativas) */}
-                        {(isLoadingRelated || isFetchingRelated) &&
-                          effectiveRelatedTracks.length === 0 ? (
-                          <View style={styles.relatedSkeletonWrap}>
-                            <TrackRowSkeleton
-                              count={4}
-                              thumbnailSize={48}
-                              thumbnailRadius={6}
-                              horizontalPadding={0}
-                              showDuration={false}
-                            />
-                          </View>
-                        ) : (
-                          effectiveRelatedTracks.slice(0, 6).map((relTrack, rIdx) => {
-                            const isRelatedDownloaded = Boolean(downloadedTrackIds?.has(relTrack.id));
-                            const isRelatedUnavailableOffline =
-                              isOnlinePlaybackUnavailable && !isRelatedDownloaded;
-                            return (
-                              <TouchableOpacity
-                                key={`${relTrack.id}-${rIdx}`}
-                                style={styles.cardDeckRelatedRow}
-                                onPress={() => onPlayRelatedTrack?.(relTrack)}
-                                activeOpacity={isRelatedUnavailableOffline ? 0.5 : 0.75}
-                                accessibilityRole="button"
-                                accessibilityLabel={
-                                  isRelatedUnavailableOffline
-                                    ? isOffline
-                                      ? `${relTrack.title} (indisponível offline)`
-                                      : `${relTrack.title} (conecte uma fonte para reproduzir)`
-                                    : `Tocar relacionada ${relTrack.title}`
-                                }
-                                accessibilityState={
-                                  isRelatedUnavailableOffline ? { disabled: true } : undefined
-                                }
-                              >
-                                <View
-                                  style={[
-                                    styles.cardDeckRelatedLeft,
-                                    isRelatedUnavailableOffline && {
-                                      opacity: OFFLINE_UNAVAILABLE_OPACITY,
-                                    },
-                                  ]}
-                                >
-                                  {relTrack.thumbnailUrl ? (
-                                    <Image
-                                      source={{ uri: relTrack.thumbnailUrl }}
-                                      style={styles.relatedThumbImg}
-                                      resizeMode="cover"
-                                    />
-                                  ) : (
-                                    <View style={styles.relatedThumbFallback}>
-                                      <Music2 color="rgba(255, 255, 255, 0.55)" size={18} />
-                                    </View>
-                                  )}
-                                  <View style={styles.cardDeckRelatedInfo}>
-                                    <MarqueeText
-                                      active={track?.id === relTrack.id}
-                                      style={styles.cardDeckRelatedTrackTitle}
-                                    >
-                                      {relTrack.title}
-                                    </MarqueeText>
-                                    <TrackMetaRow
-                                      style={styles.cardDeckRelatedMetaRow}
-                                      active={track?.id === relTrack.id}
-                                      artistText={relTrack.artist}
-                                      textStyle={styles.cardDeckRelatedSubtitle}
-                                    />
-                                  </View>
-                                </View>
-
-                                <Text
-                                  style={[
-                                    styles.relatedDurationText,
-                                    isRelatedUnavailableOffline && {
-                                      opacity: OFFLINE_UNAVAILABLE_OPACITY,
-                                    },
-                                  ]}
-                                  numberOfLines={1}
-                                >
-                                  {relTrack.formattedDuration || '3:30'}
-                                </Text>
-
-                                {onAddRelatedToQueue ? (
-                                  <TouchableOpacity
-                                    style={styles.relatedQueueAddBtn}
-                                    onPress={(e) => {
-                                      e?.stopPropagation?.();
-                                      onAddRelatedToQueue(relTrack);
-                                    }}
-                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                                    accessibilityRole="button"
-                                    accessibilityLabel={`Adicionar ${relTrack.title} à fila`}
-                                  >
-                                    <ListPlus color="rgba(255, 255, 255, 0.78)" size={19} />
-                                  </TouchableOpacity>
-                                ) : (
-                                  <Play color="rgba(255, 255, 255, 0.85)" size={16} fill="rgba(255, 255, 255, 0.85)" />
-                                )}
-                              </TouchableOpacity>
-                            );
-                          })
-                        )}
-                      </Animated.View>
                     </Animated.ScrollView>
                     </NativeViewGestureHandler>
                   </Animated.View>
@@ -5269,6 +5433,9 @@ export default function NowPlayingModal({
                       renderToHardwareTextureAndroid
                       style={[
                         styles.sheetContainer,
+                        bottomInset > 0 && {
+                          paddingBottom: (Platform.OS === 'ios' ? 36 : 24) + 72 + bottomInset,
+                        },
                         {
                           transform: [{ translateY: sheetTranslateY }],
                         },
@@ -5493,6 +5660,9 @@ export default function NowPlayingModal({
                       }}
                       style={[
                         styles.queueSheetContainer,
+                        bottomInset > 0 && {
+                          paddingBottom: (Platform.OS === 'ios' ? 30 : 18) + 72 + bottomInset,
+                        },
                         {
                           transform: [{ translateY: queueSheetTranslateY }],
                         },
@@ -5779,6 +5949,7 @@ export default function NowPlayingModal({
                     ambientColor={dominantBgColor}
                     artworkUri={typeof track.artwork === 'string' ? track.artwork : null}
                     variant="fullscreen"
+                    bottomInset={bottomInset}
                     isPlaying={isPlaying}
                     isBuffering={isBuffering}
                     onTogglePlay={onTogglePlay}
@@ -5814,6 +5985,9 @@ export default function NowPlayingModal({
                       }}
                       style={[
                         styles.sheetContainer,
+                        bottomInset > 0 && {
+                          paddingBottom: (Platform.OS === 'ios' ? 36 : 24) + 72 + bottomInset,
+                        },
                         { transform: [{ translateY: artistPickerTranslateY }] },
                       ]}
                       onStartShouldSetResponder={() => true}
@@ -5876,6 +6050,7 @@ export default function NowPlayingModal({
                 message={effectiveModalActive && !isArtistModalVisible ? toastMessage : null}
                 variant={toastVariant}
                 onDismiss={onDismissToast}
+                bottomInset={bottomInset > 0 ? bottomInset : undefined}
               />
 
               {/* Modal Dedicado de Perfil do Artista */}
@@ -5923,19 +6098,7 @@ export default function NowPlayingModal({
   };
 
   if (persistentMode) {
-    return (
-      <Animated.View
-        pointerEvents={effectiveModalActive ? 'auto' : 'none'}
-        style={[
-          styles.inlineDragPreviewOverlay,
-          !effectiveModalActive && !isMiniDragging && collapsedToastLiftY
-            ? { transform: [{ translateY: collapsedToastLiftY }] }
-            : null,
-        ]}
-      >
-        {renderModalInnerContent(false)}
-      </Animated.View>
-    );
+    return renderModalInnerContent(false);
   }
 
   return (
@@ -5965,7 +6128,7 @@ export default function NowPlayingModal({
       )}
     </>
   );
-}
+});
 
 const styles = StyleSheet.create({
   inlineDragPreviewOverlay: {

@@ -56,6 +56,7 @@ export interface LyricsViewerProps {
   onTogglePlay?: () => void;
   onClose?: () => void;
   scrubberSlot?: React.ReactNode;
+  bottomInset?: number;
 }
 
 export const LyricsViewer = React.memo(function LyricsViewer({
@@ -77,6 +78,7 @@ export const LyricsViewer = React.memo(function LyricsViewer({
   onTogglePlay,
   onClose,
   scrubberSlot,
+  bottomInset = 0,
 }: LyricsViewerProps) {
   const [displayMode, setDisplayMode] = useState<'synced' | 'plain'>('synced');
   const [isUserScrolling, setIsUserScrolling] = useState(false);
@@ -388,7 +390,14 @@ export const LyricsViewer = React.memo(function LyricsViewer({
         </View>
 
         {/* Rodapé fixo: Scrubber + Play/Pause */}
-        <View style={styles.fullscreenFooter}>
+        <View
+          style={[
+            styles.fullscreenFooter,
+            bottomInset > 0 && {
+              paddingBottom: (Platform.OS === 'ios' ? 34 : 24) + bottomInset,
+            },
+          ]}
+        >
           {scrubberSlot ? <View style={styles.fullscreenScrubberSlot}>{scrubberSlot}</View> : null}
 
           {onTogglePlay ? (

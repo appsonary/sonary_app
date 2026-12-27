@@ -201,7 +201,7 @@ export function getDominantTrackColor(artworkUrl?: string, trackId?: string, tit
   return AMBIENT_DARK_PALETTES[index];
 }
 
-export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
+export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = React.memo(({
   activeTrack,
   isPlaying,
   isLoadingAudio,
@@ -542,7 +542,7 @@ export const PersistentMiniPlayer: React.FC<PersistentMiniPlayerProps> = ({
     </TouchableOpacity>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   miniPlayer: {

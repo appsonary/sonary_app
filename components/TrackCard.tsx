@@ -555,7 +555,10 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   const [artworkLoadState, setArtworkLoadState] = useState<{
     loaded: boolean;
     letterbox: boolean;
-  }>({ loaded: false, letterbox: false });
+  }>(() => ({
+    loaded: Boolean(isLocalDevice || !thumbnailUrl || isArtworkAspectRatioKnown(thumbnailUrl)),
+    letterbox: Boolean(!isLocalDevice && thumbnailUrl && hasLetterboxArtwork(thumbnailUrl)),
+  }));
   const [isHovered, setIsHovered] = useState(false);
   const [showContextMenu, setShowContextMenu] = useState(false);
 
@@ -568,9 +571,19 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
     !artworkLoadState.loaded;
 
   useEffect(() => {
-    setImageError(false);
-    setArtworkLoadState({ loaded: false, letterbox: false });
-  }, [thumbnailUrl]);
+    setImageError((prev) => (prev ? false : prev));
+    const nextLoaded = Boolean(
+      isLocalDevice || !thumbnailUrl || isArtworkAspectRatioKnown(thumbnailUrl)
+    );
+    const nextLetterbox = Boolean(
+      !isLocalDevice && thumbnailUrl && hasLetterboxArtwork(thumbnailUrl)
+    );
+    setArtworkLoadState((prev) =>
+      prev.loaded === nextLoaded && prev.letterbox === nextLetterbox
+        ? prev
+        : { loaded: nextLoaded, letterbox: nextLetterbox }
+    );
+  }, [thumbnailUrl, isLocalDevice]);
 
   const hasMenu = Boolean(
     onPlayNext ||
@@ -655,6 +668,7 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
         ) : thumbnailUrl && !imageError ? (
           <Image
             source={{ uri: thumbnailUrl }}
+            fadeDuration={0}
             style={[
               styles.trackThumbnail,
               shouldCropLetterbox && styles.trackThumbnailLetterboxCrop,
@@ -867,7 +881,46 @@ const TrackCardInner: React.FC<TrackCardProps> = ({
   );
 };
 
-export const TrackCard = memo(TrackCardInner);
+function areTrackCardPropsEqual(prev: TrackCardProps, next: TrackCardProps): boolean {
+  if (
+    prev.id !== next.id ||
+    prev.title !== next.title ||
+    prev.artist !== next.artist ||
+    prev.durationText !== next.durationText ||
+    prev.thumbnailUrl !== next.thumbnailUrl ||
+    prev.trackNumber !== next.trackNumber ||
+    prev.album !== next.album ||
+    prev.isActive !== next.isActive ||
+    prev.isPlaying !== next.isPlaying ||
+    prev.isDownloaded !== next.isDownloaded ||
+    prev.isDownloading !== next.isDownloading ||
+    prev.isQueued !== next.isQueued ||
+    prev.isOfflineList !== next.isOfflineList ||
+    prev.isLocalDevice !== next.isLocalDevice ||
+    prev.isCorrupted !== next.isCorrupted ||
+    prev.corruptionReason !== next.corruptionReason ||
+    prev.showInlineActions !== next.showInlineActions
+  ) {
+    return false;
+  }
+  if ((prev.isDownloading || next.isDownloading) && prev.downloadProgress !== next.downloadProgress) {
+    return false;
+  }
+  return (
+    prev.onPress === next.onPress &&
+    prev.onAddToPlaylist === next.onAddToPlaylist &&
+    prev.onDownload === next.onDownload &&
+    prev.onDeleteOffline === next.onDeleteOffline &&
+    prev.onEditMetadata === next.onEditMetadata &&
+    prev.onRevalidateLocal === next.onRevalidateLocal &&
+    prev.onHideLocal === next.onHideLocal &&
+    prev.onDeleteDeviceFile === next.onDeleteDeviceFile &&
+    prev.onPlayNext === next.onPlayNext &&
+    prev.onAddToQueue === next.onAddToQueue
+  );
+}
+
+export const TrackCard = memo(TrackCardInner, areTrackCardPropsEqual);
 
 const styles = StyleSheet.create({
   trackCard: {

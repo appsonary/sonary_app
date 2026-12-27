@@ -169,10 +169,27 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
     const [artworkLoadState, setArtworkLoadState] = useState<{
       loaded: boolean;
       letterbox: boolean;
-    }>({ loaded: false, letterbox: false });
+    }>(() => ({
+      loaded: Boolean(
+        item.isLocalDevice || !item.thumbnailUrl || isArtworkAspectRatioKnown(item.thumbnailUrl)
+      ),
+      letterbox: Boolean(
+        !item.isLocalDevice && item.thumbnailUrl && hasLetterboxArtwork(item.thumbnailUrl)
+      ),
+    }));
     useEffect(() => {
-      setArtworkLoadState({ loaded: false, letterbox: false });
-    }, [item.thumbnailUrl]);
+      const nextLoaded = Boolean(
+        item.isLocalDevice || !item.thumbnailUrl || isArtworkAspectRatioKnown(item.thumbnailUrl)
+      );
+      const nextLetterbox = Boolean(
+        !item.isLocalDevice && item.thumbnailUrl && hasLetterboxArtwork(item.thumbnailUrl)
+      );
+      setArtworkLoadState((prev) =>
+        prev.loaded === nextLoaded && prev.letterbox === nextLetterbox
+          ? prev
+          : { loaded: nextLoaded, letterbox: nextLetterbox }
+      );
+    }, [item.thumbnailUrl, item.isLocalDevice]);
     const shouldCropLetterbox =
       !item.isLocalDevice &&
       (hasLetterboxArtwork(item.thumbnailUrl) || artworkLoadState.letterbox);
@@ -236,6 +253,7 @@ const PlaylistTrackRow = React.memo<PlaylistTrackRowProps>(
           ) : item.thumbnailUrl ? (
             <Image
               source={{ uri: item.thumbnailUrl }}
+              fadeDuration={0}
               style={[
                 styles.trackThumbnail,
                 shouldCropLetterbox && styles.trackThumbnailLetterboxCrop,

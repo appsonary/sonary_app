@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { memo, useCallback } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
   Image,
   ScrollView,
   StyleSheet,
@@ -59,7 +60,71 @@ export interface SearchDiscoveryHomeProps {
   onOpenMediaProvider?: () => void;
 }
 
-export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
+interface DiscoveryTrackRowProps<T extends TrackSummary> {
+  track: T;
+  index: number;
+  isActive: boolean;
+  isPlaying: boolean;
+  isLocalDevice?: boolean;
+  isDownloaded: boolean;
+  isDownloading: boolean;
+  isQueued: boolean;
+  downloadProgress: number;
+  onPlay: (track: T, index: number) => void;
+  onAddToPlaylist: (track: TrackSummary) => void;
+  onDownload?: (track: TrackSummary) => void;
+  onPlayNext: (track: TrackSummary) => void;
+  onAddToQueue: (track: TrackSummary) => void;
+}
+
+const DiscoveryTrackRowInner = <T extends TrackSummary>({
+  track,
+  index,
+  isActive,
+  isPlaying,
+  isLocalDevice = false,
+  isDownloaded,
+  isDownloading,
+  isQueued,
+  downloadProgress,
+  onPlay,
+  onAddToPlaylist,
+  onDownload,
+  onPlayNext,
+  onAddToQueue,
+}: DiscoveryTrackRowProps<T>) => {
+  const handlePress = useCallback(() => onPlay(track, index), [onPlay, track, index]);
+  const handleAdd = useCallback(() => onAddToPlaylist(track), [onAddToPlaylist, track]);
+  const handleDl = useCallback(() => onDownload?.(track), [onDownload, track]);
+  const handleNext = useCallback(() => onPlayNext(track), [onPlayNext, track]);
+  const handleQueue = useCallback(() => onAddToQueue(track), [onAddToQueue, track]);
+
+  return (
+    <TrackCard
+      id={track.id}
+      title={track.title}
+      artist={track.artist}
+      durationText={track.formattedDuration}
+      thumbnailUrl={track.thumbnailUrl}
+      isActive={isActive}
+      isPlaying={isPlaying}
+      isLocalDevice={isLocalDevice}
+      isDownloaded={isDownloaded}
+      isDownloading={isDownloading}
+      isQueued={isQueued}
+      downloadProgress={isDownloading ? downloadProgress : 0}
+      onPress={handlePress}
+      onAddToPlaylist={handleAdd}
+      onDownload={!isLocalDevice && onDownload ? handleDl : undefined}
+      onPlayNext={handleNext}
+      onAddToQueue={handleQueue}
+    />
+  );
+};
+
+const DiscoveryTrackRow = memo(DiscoveryTrackRowInner) as typeof DiscoveryTrackRowInner;
+
+const SearchDiscoveryHomeInner: React.FC<SearchDiscoveryHomeProps> = ({
   playlists,
   recentTracks,
   favoriteArtists,
@@ -99,6 +164,52 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
   const shouldShowProviderMissingCard =
     (showProviderMissingCard !== undefined ? showProviderMissingCard : !hasMediaProvider) &&
     typeof onOpenMediaProvider === 'function';
+
+  const renderPlaylistCard = useCallback(
+    ({ item: pl }: { item: PlaylistSummary }) => {
+      const isSystemFavorites = pl.id === FAVORITES_PLAYLIST_ID;
+      const trackLabel = `${pl.trackCount} ${pl.trackCount === 1 ? 'música' : 'músicas'}`;
+      return (
+        <TouchableOpacity
+          style={[styles.playlistCard, { width: playlistCardWidth }]}
+          onPressIn={() => onPrefetchPlaylist?.(pl.id)}
+          onPress={() => onSelectPlaylist(pl.id)}
+          activeOpacity={0.78}
+          accessibilityRole="button"
+          accessibilityLabel={`Abrir playlist ${pl.name}`}
+        >
+          {isSystemFavorites ? (
+            <FavoritesRubyBadge
+              iconSize={Math.round(playlistCardWidth * 0.36)}
+              style={[
+                styles.playlistArtworkBox,
+                styles.playlistFavoritesArtworkBox,
+              ]}
+            />
+          ) : (
+            <PlaylistCover
+              thumbnailUrl={pl.thumbnailUrl}
+              hasCustomCover={pl.hasCustomCover}
+              coverThumbnails={pl.coverThumbnails}
+              size={playlistCardWidth}
+              borderRadius={10}
+              iconSize={30}
+              placeholderColor="#52525B"
+              placeholderBackgroundColor="#16161A"
+              style={styles.playlistArtworkBox}
+            />
+          )}
+          <Text style={styles.playlistCardTitle} numberOfLines={1}>
+            {pl.name}
+          </Text>
+          <Text style={styles.playlistCardMeta} numberOfLines={1}>
+            {trackLabel}
+          </Text>
+        </TouchableOpacity>
+      );
+    },
+    [playlistCardWidth, onPrefetchPlaylist, onSelectPlaylist]
+  );
 
   return (
     <View style={styles.container} testID="search-discovery-home">
@@ -141,56 +252,18 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
         </View>
 
         {playlists.length > 0 ? (
-          <ScrollView
+          <FlatList
             horizontal
+            data={playlists}
+            keyExtractor={(pl) => pl.id}
+            renderItem={renderPlaylistCard}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.playlistCarouselContent}
+            initialNumToRender={5}
+            maxToRenderPerBatch={5}
+            windowSize={5}
             testID="search-playlists-carousel"
-          >
-            {playlists.map((pl) => {
-              const isSystemFavorites = pl.id === FAVORITES_PLAYLIST_ID;
-              const trackLabel = `${pl.trackCount} ${pl.trackCount === 1 ? 'música' : 'músicas'}`;
-              return (
-                <TouchableOpacity
-                  key={pl.id}
-                  style={[styles.playlistCard, { width: playlistCardWidth }]}
-                  onPressIn={() => onPrefetchPlaylist?.(pl.id)}
-                  onPress={() => onSelectPlaylist(pl.id)}
-                  activeOpacity={0.78}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Abrir playlist ${pl.name}`}
-                >
-                  {isSystemFavorites ? (
-                    <FavoritesRubyBadge
-                      iconSize={Math.round(playlistCardWidth * 0.36)}
-                      style={[
-                        styles.playlistArtworkBox,
-                        styles.playlistFavoritesArtworkBox,
-                      ]}
-                    />
-                  ) : (
-                    <PlaylistCover
-                      thumbnailUrl={pl.thumbnailUrl}
-                      hasCustomCover={pl.hasCustomCover}
-                      coverThumbnails={pl.coverThumbnails}
-                      size={playlistCardWidth}
-                      borderRadius={10}
-                      iconSize={30}
-                      placeholderColor="#52525B"
-                      placeholderBackgroundColor="#16161A"
-                      style={styles.playlistArtworkBox}
-                    />
-                  )}
-                  <Text style={styles.playlistCardTitle} numberOfLines={1}>
-                    {pl.name}
-                  </Text>
-                  <Text style={styles.playlistCardMeta} numberOfLines={1}>
-                    {trackLabel}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
+          />
         ) : isHydratingHome ? (
           <View
             style={styles.playlistSkeletonRow}
@@ -282,30 +355,28 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
             <Text style={styles.sectionTitle}>Ouvidas recentemente</Text>
           </View>
           <View style={styles.trackListContainer}>
-            {recentTracks.slice(0, 5).map((track, index) => (
-              <TrackCard
-                key={track.id}
-                id={track.id}
-                title={track.title}
-                artist={track.artist}
-                durationText={track.formattedDuration}
-                thumbnailUrl={track.thumbnailUrl}
-                isActive={activeTrackId === track.id}
-                isPlaying={isPlaying}
-                isLocalDevice={track.isLocalDevice}
-                isDownloaded={!track.isLocalDevice && downloadedIds.has(track.id)}
-                isDownloading={!track.isLocalDevice && downloadingId === track.id}
-                isQueued={!track.isLocalDevice && queuedDownloadIds.has(track.id)}
-                downloadProgress={downloadProgress}
-                onPress={() => onPlayRecentTrack(track, index)}
-                onAddToPlaylist={() => onAddToPlaylist(track)}
-                onDownload={
-                  !track.isLocalDevice ? () => onDownloadTrack(track) : undefined
-                }
-                onPlayNext={() => onPlayNext(track)}
-                onAddToQueue={() => onAddToQueue(track)}
-              />
-            ))}
+            {recentTracks.slice(0, 5).map((track, index) => {
+              const isRowDownloading = !track.isLocalDevice && downloadingId === track.id;
+              return (
+                <DiscoveryTrackRow
+                  key={track.id}
+                  track={track}
+                  index={index}
+                  isActive={activeTrackId === track.id}
+                  isPlaying={isPlaying}
+                  isLocalDevice={track.isLocalDevice}
+                  isDownloaded={!track.isLocalDevice && downloadedIds.has(track.id)}
+                  isDownloading={isRowDownloading}
+                  isQueued={!track.isLocalDevice && queuedDownloadIds.has(track.id)}
+                  downloadProgress={isRowDownloading ? downloadProgress : 0}
+                  onPlay={onPlayRecentTrack}
+                  onAddToPlaylist={onAddToPlaylist}
+                  onDownload={!track.isLocalDevice ? onDownloadTrack : undefined}
+                  onPlayNext={onPlayNext}
+                  onAddToQueue={onAddToQueue}
+                />
+              );
+            })}
           </View>
         </View>
       )}
@@ -340,27 +411,27 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
 
           {recommendedTracks.length > 0 ? (
             <View style={styles.trackListContainer}>
-              {recommendedTracks.slice(0, 10).map((track, index) => (
-                <TrackCard
-                  key={track.id}
-                  id={track.id}
-                  title={track.title}
-                  artist={track.artist}
-                  durationText={track.formattedDuration}
-                  thumbnailUrl={track.thumbnailUrl}
-                  isActive={activeTrackId === track.id}
-                  isPlaying={isPlaying}
-                  isDownloaded={downloadedIds.has(track.id)}
-                  isDownloading={downloadingId === track.id}
-                  isQueued={queuedDownloadIds.has(track.id)}
-                  downloadProgress={downloadProgress}
-                  onPress={() => onPlayRecommendedTrack(track, index)}
-                  onAddToPlaylist={() => onAddToPlaylist(track)}
-                  onDownload={() => onDownloadTrack(track)}
-                  onPlayNext={() => onPlayNext(track)}
-                  onAddToQueue={() => onAddToQueue(track)}
-                />
-              ))}
+              {recommendedTracks.slice(0, 10).map((track, index) => {
+                const isRowDownloading = downloadingId === track.id;
+                return (
+                  <DiscoveryTrackRow
+                    key={track.id}
+                    track={track}
+                    index={index}
+                    isActive={activeTrackId === track.id}
+                    isPlaying={isPlaying}
+                    isDownloaded={downloadedIds.has(track.id)}
+                    isDownloading={isRowDownloading}
+                    isQueued={queuedDownloadIds.has(track.id)}
+                    downloadProgress={isRowDownloading ? downloadProgress : 0}
+                    onPlay={onPlayRecommendedTrack}
+                    onAddToPlaylist={onAddToPlaylist}
+                    onDownload={onDownloadTrack}
+                    onPlayNext={onPlayNext}
+                    onAddToQueue={onAddToQueue}
+                  />
+                );
+              })}
             </View>
           ) : (
             <TrackRowSkeleton count={4} fadeBottom />
@@ -370,6 +441,8 @@ export const SearchDiscoveryHome: React.FC<SearchDiscoveryHomeProps> = ({
     </View>
   );
 };
+
+export const SearchDiscoveryHome = memo(SearchDiscoveryHomeInner);
 
 const styles = StyleSheet.create({
   container: {

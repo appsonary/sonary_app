@@ -30,6 +30,8 @@ export interface ToastBannerProps {
   onDismiss?: () => void;
   onHeightChange?: (height: number) => void;
   bottomInset?: number;
+  /** Eleva o anchor do toast acima da barra de navegação preta nas telas fora do player expandido. */
+  bottomOffset?: number;
 }
 
 /**
@@ -43,6 +45,7 @@ export function ToastBanner({
   onDismiss,
   onHeightChange,
   bottomInset = Platform.OS === 'ios' ? 14 : 0,
+  bottomOffset = 0,
 }: ToastBannerProps) {
   const [rendered, setRendered] = useState<{ message: string; variant: ToastVariant } | null>(
     message ? { message, variant } : null
@@ -129,7 +132,11 @@ export function ToastBanner({
   };
 
   return (
-    <View style={styles.anchor} pointerEvents="box-none" testID="toast-banner">
+    <View
+      style={bottomOffset > 0 ? [styles.anchor, { bottom: bottomOffset }] : styles.anchor}
+      pointerEvents="box-none"
+      testID="toast-banner"
+    >
       <Animated.View
         onLayout={handleLayout}
         style={[

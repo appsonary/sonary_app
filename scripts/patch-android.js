@@ -21,6 +21,7 @@ const {
   applyDisableAndroidBackup,
   syncApplicationBackupManifestAttrs,
   patchMainApplicationOkHttpTimeouts,
+  applySystemInsetsPatches,
 } = require('../plugins/withAndroidStartupFix');
 const { patchTrackPlayerMusicService } = require('../plugins/withTrackPlayerFGS');
 const { applyBackgroundDownloadPatches } = require('../plugins/withBackgroundDownloads');
@@ -478,6 +479,14 @@ if (applyStreamHeadCacheProxyPatches(PROJECT_ROOT)) {
   console.log('[SonaryPro] ✅ Stream Head Cache Proxy (Genjutsu): Micro-proxy Kotlin e network_security_config aplicados.');
 } else {
   console.log('[SonaryPro] ✔️ Stream Head Cache Proxy (Genjutsu): Já está atualizado.');
+}
+
+// 4h-4. Patch: Edge-to-edge inferior na MainActivity + módulo nativo de leitura do nav bar inset
+if (applySystemInsetsPatches(PROJECT_ROOT)) {
+  patchesApplied++;
+  console.log('[SonaryPro] ✅ System Insets / Edge-to-Edge: MainActivity e módulo SonarySystemInsets aplicados.');
+} else {
+  console.log('[SonaryPro] ✔️ System Insets / Edge-to-Edge: Já está atualizado.');
 }
 
 // 4i. Patch: Limite de paralelismo Gradle/CMake/Ninja para evitar OOM do clang++ no Windows
