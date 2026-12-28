@@ -499,9 +499,11 @@ import {
 } from './services/updater';
 
 type PlayableTrack = TrackSummary | DownloadedTrack | PlaylistTrackItem;
+const isNonHttpLocalUrl = (u?: unknown): boolean =>
+  typeof u === 'string' && u.length > 0 && !/^https?:\/\//i.test(u);
 const toQueueDisplayTrack = (t: PlayableTrack): Track => ({
   id: t.id,
-  url: '',
+  url: 'localUri' in t && typeof t.localUri === 'string' && t.localUri.length > 0 ? t.localUri : '',
   title: t.title,
   artist: t.artist,
   artwork: t.thumbnailUrl || undefined,
@@ -509,7 +511,7 @@ const toQueueDisplayTrack = (t: PlayableTrack): Track => ({
 });
 const isSameQueueTrack = (a: Track, b: Track): boolean =>
   a.id === b.id &&
-  a.url === b.url &&
+  isNonHttpLocalUrl(a.url) === isNonHttpLocalUrl(b.url) &&
   a.title === b.title &&
   a.artist === b.artist &&
   a.artwork === b.artwork &&
@@ -1337,7 +1339,16 @@ export default function App() {
     prevUpcomingByIdRef.current = nextById;
     return entries;
   }, [playerQueue, activeQueueIndex, queuePlanVersion]);
-  const upcomingQueue = React.useMemo(() => upcomingEntries.map((e) => e.track), [upcomingEntries]);
+  const prevUpcomingQueueRef = React.useRef<Track[]>([]);
+  const upcomingQueue = React.useMemo(() => {
+    const next = upcomingEntries.map((e) => e.track);
+    const prev = prevUpcomingQueueRef.current;
+    if (prev.length === next.length && next.every((t, i) => t === prev[i])) {
+      return prev;
+    }
+    prevUpcomingQueueRef.current = next;
+    return next;
+  }, [upcomingEntries]);
   // Serializa inserções da playlist com mover/remover/embaralhar do usuário (todas leem índices antes de mutar)
   const queueOpChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
   const runQueueOp = <T,>(op: () => Promise<T>): Promise<T> => {

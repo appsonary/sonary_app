@@ -42,6 +42,7 @@ import Reanimated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { Track, useProgress } from 'react-native-track-player';
+import { Image as ExpoImage } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
   ChevronDown,
@@ -142,6 +143,12 @@ const ARTWORK_BOX_SIZE = Math.min(Math.round(SCREEN_WIDTH * 0.76), 300);
 /** Trecho final em que o corpo do player some e revela a folga entre a barra recolhida e o menu. */
 const MORPH_SURFACE_FADE_DISTANCE = 12;
 const QUEUE_ROW_HEIGHT = 60;
+const QUEUE_VIRTUALIZATION_THRESHOLD = 32;
+const QUEUE_WINDOW_CHUNK_ROWS = 5;
+const QUEUE_POOL_WINDOW_SIZE = 28;
+const QUEUE_POOL_SLOT_COUNT = QUEUE_POOL_WINDOW_SIZE + 1;
+const QUEUE_POOL_OVERSCAN_ABOVE = 9;
+const QUEUE_UNPIN_DELAY_MS = 380;
 // Molas criticamente amortecidas (sem quique), estilo ItemTouchHelper nativo do Android
 const QUEUE_NEIGHBOR_SPRING = { damping: 28, stiffness: 280, mass: 0.85, overshootClamping: true };
 const QUEUE_LIFT_SPRING = { damping: 24, stiffness: 360, mass: 0.7, overshootClamping: true };
@@ -652,9 +659,10 @@ const PlayerLyricsSection: React.FC<PlayerLyricsSectionProps> = memo(
 interface QueueTrackRowProps {
   rowKey: string;
   rowEpoch: number;
-  qTrack: Track;
+  qTrack: Track | null;
   qIdx: number;
   isDownloaded: boolean;
+  isOnlinePlaybackUnavailable: boolean;
   isEditingQueue: boolean;
   canReorder: boolean;
   isFirst: boolean;
@@ -945,14 +953,16 @@ const QueueDragOverlayContent: React.FC<
     <>
       <View style={styles.queueTrackSelectArea}>
         {artworkSource ? (
-          <Image
+          <ExpoImage
             source={artworkSource}
-            fadeDuration={0}
+            recyclingKey={String(overlayData.track.id || '')}
+            transition={0}
+            cachePolicy="memory-disk"
+            contentFit="cover"
             style={[
               styles.queueThumbImg,
               isUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
             ]}
-            resizeMode="cover"
           />
         ) : (
           <View
@@ -990,6 +1000,7 @@ type QueueRowContentProps = Pick<
   | 'qTrack'
   | 'qIdx'
   | 'isDownloaded'
+  | 'isOnlinePlaybackUnavailable'
   | 'isEditingQueue'
   | 'isFirst'
   | 'isLast'
@@ -1005,6 +1016,7 @@ const QueueRowContent: React.FC = () => {
     qTrack,
     qIdx,
     isDownloaded,
+    isOnlinePlaybackUnavailable,
     isEditingQueue,
     isFirst,
     isLast,
@@ -1014,7 +1026,18 @@ const QueueRowContent: React.FC = () => {
     onRemoveTrack,
   } = useContext(QueueRowContentContext)!;
   const touchRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-  const isOnlinePlaybackUnavailable = useIsOnlinePlaybackUnavailable();
+  const artworkSource = useMemo(
+    () =>
+      qTrack?.artwork
+        ? typeof qTrack.artwork === 'string'
+          ? { uri: qTrack.artwork }
+          : qTrack.artwork
+        : undefined,
+    [qTrack?.artwork]
+  );
+
+  if (!qTrack) return null;
+
   const isLocalQueueTrack =
     isLocalDeviceTrackId(String(qTrack.id || '')) ||
     (typeof qTrack.url === 'string' &&
@@ -1022,15 +1045,6 @@ const QueueRowContent: React.FC = () => {
       !/^https?:\/\//i.test(qTrack.url));
   const isQueueItemUnavailableOffline =
     isOnlinePlaybackUnavailable && !isLocalQueueTrack && !isDownloaded;
-  const artworkSource = useMemo(
-    () =>
-      qTrack.artwork
-        ? typeof qTrack.artwork === 'string'
-          ? { uri: qTrack.artwork }
-          : qTrack.artwork
-        : undefined,
-    [qTrack.artwork]
-  );
 
   return (
     <>
@@ -1079,14 +1093,16 @@ const QueueRowContent: React.FC = () => {
         accessibilityState={isQueueItemUnavailableOffline ? { disabled: true } : undefined}
       >
         {artworkSource ? (
-          <Image
+          <ExpoImage
             source={artworkSource}
-            fadeDuration={0}
+            recyclingKey={String(qTrack.id || '')}
+            transition={0}
+            cachePolicy="memory-disk"
+            contentFit="cover"
             style={[
               styles.queueThumbImg,
               isQueueItemUnavailableOffline && { opacity: OFFLINE_UNAVAILABLE_OPACITY },
             ]}
-            resizeMode="cover"
           />
         ) : (
           <View
@@ -1181,7 +1197,6 @@ const QueueRowContent: React.FC = () => {
 
 type QueueRowShellProps = Pick<
   QueueTrackRowProps,
-  | 'rowKey'
   | 'basePositionsEpochSV'
   | 'basePositionsSV'
   | 'activeDragKeySV'
@@ -1193,12 +1208,16 @@ type QueueRowShellProps = Pick<
   | 'liftProgressSV'
   | 'lastDropCommittedSV'
   | 'overlayReadyKeySV'
-> & { rowIdxSV: SharedValue<number>; rowEpochSV: SharedValue<number> };
+> & {
+  rowKeySV: SharedValue<string>;
+  rowIdxSV: SharedValue<number>;
+  rowEpochSV: SharedValue<number>;
+};
 
-// Só recebe rowKey e SharedValues (referências estáveis): renderiza uma única vez por montagem
+// Só recebe SharedValues (referências estáveis): renderiza uma única vez por montagem, mesmo ao reciclar
 const QueueRowShell: React.FC<QueueRowShellProps> = memo(
   ({
-    rowKey,
+    rowKeySV,
     rowIdxSV,
     rowEpochSV,
     basePositionsEpochSV,
@@ -1213,32 +1232,43 @@ const QueueRowShell: React.FC<QueueRowShellProps> = memo(
     lastDropCommittedSV,
     overlayReadyKeySV,
   }) => {
+    // Isola leitura de basePositionsSV[key]: não roda durante drag/auto-scroll (O(1) escalar na UI thread)
+    const effectiveSlotIdx = useDerivedValue(() => {
+      const key = rowKeySV.value;
+      if (!key) return -1;
+      const epochMatches = basePositionsEpochSV.value === rowEpochSV.value;
+      const basePos = epochMatches ? basePositionsSV.value[key] : undefined;
+      return basePos !== undefined ? basePos : rowIdxSV.value;
+    }, [rowKeySV]);
+
     // Zero-Reset na UI thread: basePositionsSV é comitado atomicamente no onEnd antes do React
     const slotAnimatedStyle = useAnimatedStyle(() => {
+      const key = rowKeySV.value;
+      if (!key) {
+        return {
+          transform: [{ translateY: -9999 }],
+          zIndex: 0,
+        };
+      }
       const epochMatches = basePositionsEpochSV.value === rowEpochSV.value;
-      const basePos = epochMatches ? basePositionsSV.value[rowKey] : undefined;
-      const slotIdx = basePos !== undefined ? basePos : rowIdxSV.value;
       const isElevated =
         epochMatches &&
-        (activeDragKeySV.value === rowKey || settleKeySV.value === rowKey);
+        (activeDragKeySV.value === key || settleKeySV.value === key);
       return {
-        transform: [{ translateY: slotIdx * QUEUE_ROW_HEIGHT }],
+        transform: [{ translateY: effectiveSlotIdx.value * QUEUE_ROW_HEIGHT }],
         zIndex: isElevated ? 20 : 0,
       };
-    }, [rowKey]);
+    }, [rowKeySV]);
 
     // Só notifica esta linha quando o deslocamento dela muda (evita reiniciar molas das outras linhas)
     const neighborTargetY = useDerivedValue(() => {
+      const key = rowKeySV.value;
       const activeKey = activeDragKeySV.value;
-      if (!activeKey || activeKey === rowKey) return 0;
+      if (!key || !activeKey || activeKey === key) return 0;
       const fromIdx = activeDragIdxSV.value;
       const toIdx = dragTargetIdxSV.value;
       if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return 0;
-      const basePos =
-        basePositionsEpochSV.value === rowEpochSV.value
-          ? basePositionsSV.value[rowKey]
-          : undefined;
-      const pos = basePos !== undefined ? basePos : rowIdxSV.value;
+      const pos = effectiveSlotIdx.value;
       if (fromIdx < toIdx && pos > fromIdx && pos <= toIdx) {
         return -QUEUE_ROW_HEIGHT;
       }
@@ -1246,18 +1276,25 @@ const QueueRowShell: React.FC<QueueRowShellProps> = memo(
         return QUEUE_ROW_HEIGHT;
       }
       return 0;
-    }, [rowKey]);
+    }, [rowKeySV]);
 
     // 100% composite-only (transform + opacity): sem elevation/backgroundColor por frame no Android RenderThread
     const animatedRowStyle = useAnimatedStyle(() => {
+      const key = rowKeySV.value;
+      if (!key) {
+        return {
+          opacity: 0,
+          transform: [{ translateY: 0 }, { scale: 1 }],
+        };
+      }
       const activeKey = activeDragKeySV.value;
       // Linha remontada (epoch novo) nunca nasce escondida atrás do overlay de um drop anterior
       const epochMatches = basePositionsEpochSV.value === rowEpochSV.value;
-      const isDraggingThis = epochMatches && activeKey === rowKey;
-      const isSettlingThis = epochMatches && !activeKey && settleKeySV.value === rowKey;
+      const isDraggingThis = epochMatches && activeKey === key;
+      const isSettlingThis = epochMatches && !activeKey && settleKeySV.value === key;
 
       if (isDraggingThis || isSettlingThis) {
-        if (overlayReadyKeySV.value === rowKey) {
+        if (overlayReadyKeySV.value === key) {
           return {
             opacity: 0,
             transform: [{ translateY: 0 }, { scale: 1 }],
@@ -1292,7 +1329,7 @@ const QueueRowShell: React.FC<QueueRowShellProps> = memo(
           { scale: 1 },
         ],
       };
-    }, [rowKey]);
+    }, [rowKeySV]);
 
     return (
       <Reanimated.View style={[styles.queueTrackSlot, slotAnimatedStyle]}>
@@ -1311,6 +1348,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     qTrack,
     qIdx,
     isDownloaded,
+    isOnlinePlaybackUnavailable,
     isEditingQueue,
     canReorder,
     isFirst,
@@ -1340,17 +1378,19 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
     onMoveTrack,
     onRemoveTrack,
   }) => {
+    const rowKeySV = useSharedValue(rowKey);
     const rowIdxSV = useSharedValue(qIdx);
     const rowEpochSV = useSharedValue(rowEpoch);
     useLayoutEffect(() => {
+      rowKeySV.value = rowKey;
       rowIdxSV.value = qIdx;
       rowEpochSV.value = rowEpoch;
-    }, [qIdx, rowEpoch, rowEpochSV, rowIdxSV]);
+    }, [qIdx, rowEpoch, rowEpochSV, rowIdxSV, rowKey, rowKeySV]);
 
     const dragGesture = useMemo(() => {
-      const settleDrag = (fromIdx: number, destIdx: number, didCommit: boolean) => {
+      const settleDrag = (key: string, fromIdx: number, destIdx: number, didCommit: boolean) => {
         'worklet';
-        const hasOverlay = overlayReadyKeySV.value === rowKey;
+        const hasOverlay = overlayReadyKeySV.value === key;
         const overlayY = computeClampedOverlayY(
           fromIdx,
           scrollStartSV.value,
@@ -1364,7 +1404,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         // o Reanimated chama o callback de forma síncrona e ele precisa ver activeDragKeySV já vazio;
         // senão o settle nunca é liberado e o card fica flutuando.
         lastDropCommittedSV.value = didCommit;
-        settleKeySV.value = rowKey;
+        settleKeySV.value = key;
         activeDragKeySV.value = '';
         activeDragIdxSV.value = -1;
         dragTargetIdxSV.value = -1;
@@ -1374,7 +1414,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
 
         const releaseSettle = (finished?: boolean) => {
           'worklet';
-          if (finished && settleKeySV.value === rowKey && !activeDragKeySV.value) {
+          if (finished && settleKeySV.value === key && !activeDragKeySV.value) {
             settleKeySV.value = '';
             overlayReadyKeySV.value = '';
           }
@@ -1401,30 +1441,33 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         .failOffsetX([-35, 35])
         .onBegin(() => {
           'worklet';
+          const key = rowKeySV.value;
+          if (!key) return;
           cancelAnimation(settleOffsetYSV);
           cancelAnimation(overlaySettleYSV);
           cancelAnimation(liftProgressSV);
           const base = basePositionsSV.value;
-          const idx = base[rowKey] !== undefined ? base[rowKey] : rowIdxSV.value;
+          const idx = base[key] !== undefined ? base[key] : rowIdxSV.value;
           scrollStartSV.value = currentScrollYSV.value;
           scrollDeltaSV.value = 0;
           overlayReadyKeySV.value = '';
           settleKeySV.value = '';
           settleOffsetYSV.value = 0;
           lastDropCommittedSV.value = false;
-          activeDragKeySV.value = rowKey;
+          activeDragKeySV.value = key;
           activeDragIdxSV.value = idx;
           dragTargetIdxSV.value = idx;
           dragOffsetYSV.value = 0;
           dragTranslationYSV.value = 0;
           liftProgressSV.value = reanimatedWithSpring(1, QUEUE_LIFT_SPRING);
-          runOnJS(onStartDrag)(idx, rowKey);
+          runOnJS(onStartDrag)(idx, key);
         })
         .onUpdate((evt) => {
           'worklet';
+          const key = rowKeySV.value;
           const fromIdx = activeDragIdxSV.value;
           const listLen = listLengthSV.value;
-          if (activeDragKeySV.value !== rowKey || fromIdx < 0 || listLen <= 1) return;
+          if (!key || activeDragKeySV.value !== key || fromIdx < 0 || listLen <= 1) return;
 
           dragTranslationYSV.value = evt.translationY;
           const minY = -fromIdx * QUEUE_ROW_HEIGHT;
@@ -1446,28 +1489,29 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         })
         .onEnd((evt) => {
           'worklet';
-          if (activeDragKeySV.value !== rowKey) return;
-          const fromIdx = activeDragIdxSV.value;
-          const toIdx = dragTargetIdxSV.value;
-          const didCommit = toIdx >= 0 && fromIdx !== toIdx;
+          const key = rowKeySV.value;
+          if (!key || activeDragKeySV.value !== key) return;
+          const from = activeDragIdxSV.value, to = dragTargetIdxSV.value;
+          const didCommit = to >= 0 && from !== to;
           if (didCommit) {
-            positionsSV.value = computeReorderedPositions(basePositionsSV.value, rowKey, fromIdx, toIdx);
+            positionsSV.value = computeReorderedPositions(basePositionsSV.value, key, from, to);
             basePositionsSV.value = { ...positionsSV.value };
           }
-          settleDrag(fromIdx, didCommit ? toIdx : fromIdx, didCommit);
-          runOnJS(onEndDrag)(true, evt.translationY, fromIdx, toIdx);
+          settleDrag(key, from, didCommit ? to : from, didCommit);
+          runOnJS(onEndDrag)(true, evt.translationY, from, to);
         })
         .onFinalize((_evt, success) => {
           'worklet';
+          const key = rowKeySV.value;
           // Após o onEnd (ou se outro dedo assumiu o arraste) não há mais nada desta linha para encerrar
-          if (success || activeDragKeySV.value !== rowKey) return;
+          if (success || !key || activeDragKeySV.value !== key) return;
           const fromIdx = activeDragIdxSV.value;
-          settleDrag(fromIdx, fromIdx, false);
+          settleDrag(key, fromIdx, fromIdx, false);
           runOnJS(onEndDrag)(false, 0);
         });
     }, [
-      rowKey,
       canReorder,
+      rowKeySV,
       rowIdxSV,
       basePositionsSV,
       positionsSV,
@@ -1497,6 +1541,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
           qTrack,
           qIdx,
           isDownloaded,
+          isOnlinePlaybackUnavailable,
           isEditingQueue,
           isFirst,
           isLast,
@@ -1507,7 +1552,7 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
         }}
       >
         <QueueRowShell
-          rowKey={rowKey}
+          rowKeySV={rowKeySV}
           rowIdxSV={rowIdxSV}
           rowEpochSV={rowEpochSV}
           basePositionsEpochSV={basePositionsEpochSV}
@@ -1528,19 +1573,350 @@ const QueueTrackRow: React.FC<QueueTrackRowProps> = memo(
   (prev, next) =>
     prev.rowKey === next.rowKey &&
     prev.qIdx === next.qIdx &&
+    prev.isDownloaded === next.isDownloaded &&
+    prev.isOnlinePlaybackUnavailable === next.isOnlinePlaybackUnavailable &&
     prev.isEditingQueue === next.isEditingQueue &&
     prev.canReorder === next.canReorder &&
     prev.isFirst === next.isFirst &&
     prev.isLast === next.isLast &&
-    prev.qTrack.id === next.qTrack.id &&
-    prev.qTrack.title === next.qTrack.title &&
-    prev.qTrack.artist === next.qTrack.artist &&
-    prev.qTrack.artwork === next.qTrack.artwork &&
+    prev.qTrack?.id === next.qTrack?.id &&
+    prev.qTrack?.title === next.qTrack?.title &&
+    prev.qTrack?.artist === next.qTrack?.artist &&
+    prev.qTrack?.artwork === next.qTrack?.artwork &&
     prev.onStartDrag === next.onStartDrag &&
     prev.onEndDrag === next.onEndDrag &&
     prev.onSelectTrack === next.onSelectTrack &&
     prev.onMoveTrack === next.onMoveTrack &&
     prev.onRemoveTrack === next.onRemoveTrack
+);
+
+interface QueueUpcomingEntry {
+  qTrack: Track;
+  qIdx: number;
+  key: string;
+}
+
+function assignPoolSlots(
+  wantedEntries: QueueUpcomingEntry[],
+  prevSlotByKey: Map<string, number>,
+  slotCount: number
+): { slots: Array<QueueUpcomingEntry | null>; nextSlotByKey: Map<string, number> } {
+  const slots: Array<QueueUpcomingEntry | null> = new Array(slotCount).fill(null);
+  const assigned = new Set<string>();
+  const nextSlotByKey = new Map<string, number>();
+
+  // Passada 1 (Sticky): mantém o mesmo slot do pool para linhas na interseção e para a linha pinada
+  for (let i = 0; i < wantedEntries.length; i++) {
+    const entry = wantedEntries[i];
+    const prevSlot = prevSlotByKey.get(entry.key);
+    if (
+      prevSlot !== undefined &&
+      prevSlot >= 0 &&
+      prevSlot < slotCount &&
+      slots[prevSlot] === null
+    ) {
+      slots[prevSlot] = entry;
+      assigned.add(entry.key);
+      nextSlotByKey.set(entry.key, prevSlot);
+    }
+  }
+
+  // Passada 2 (Reciclagem): reutiliza os slots livres para as faixas novas da janela
+  let freeCursor = 0;
+  for (let i = 0; i < wantedEntries.length; i++) {
+    const entry = wantedEntries[i];
+    if (assigned.has(entry.key)) continue;
+    while (freeCursor < slotCount && slots[freeCursor] !== null) {
+      freeCursor += 1;
+    }
+    if (freeCursor >= slotCount) break;
+    slots[freeCursor] = entry;
+    assigned.add(entry.key);
+    nextSlotByKey.set(entry.key, freeCursor);
+    freeCursor += 1;
+  }
+
+  return { slots, nextSlotByKey };
+}
+
+interface QueueUpcomingVirtualControl {
+  setChunk: (chunk: number) => void;
+  setPinnedKey: (key: string) => void;
+  reset: () => void;
+}
+
+interface QueueUpcomingVirtualListProps {
+  controlRef: React.MutableRefObject<QueueUpcomingVirtualControl | null>;
+  entries: QueueUpcomingEntry[];
+  totalCount: number;
+  layoutEpoch: number;
+  downloadedTrackIds?: Set<string>;
+  isOnlinePlaybackUnavailable: boolean;
+  isEditingQueue: boolean;
+  canReorder: boolean;
+  basePositionsEpochSV: SharedValue<number>;
+  basePositionsSV: SharedValue<Record<string, number>>;
+  positionsSV: SharedValue<Record<string, number>>;
+  activeDragKeySV: SharedValue<string>;
+  activeDragIdxSV: SharedValue<number>;
+  dragTargetIdxSV: SharedValue<number>;
+  dragOffsetYSV: SharedValue<number>;
+  dragTranslationYSV: SharedValue<number>;
+  settleKeySV: SharedValue<string>;
+  settleOffsetYSV: SharedValue<number>;
+  liftProgressSV: SharedValue<number>;
+  lastDropCommittedSV: SharedValue<boolean>;
+  listLengthSV: SharedValue<number>;
+  scrollDeltaSV: SharedValue<number>;
+  scrollViewportHeightSV: SharedValue<number>;
+  scrollStartSV: SharedValue<number>;
+  currentScrollYSV: SharedValue<number>;
+  overlayReadyKeySV: SharedValue<string>;
+  overlaySettleYSV: SharedValue<number>;
+  onStartDrag: (idx: number, key: string) => void;
+  onEndDrag: (commit: boolean, translationY: number, fromIdx?: number, toIdx?: number) => void;
+  onSelectTrack: (track: Track, index: number) => void;
+  onMoveTrack?: (fromIndex: number, toIndex: number) => void;
+  onRemoveTrack?: (index: number) => void;
+}
+
+const QueueUpcomingVirtualList: React.FC<QueueUpcomingVirtualListProps> = memo(
+  ({
+    controlRef,
+    entries,
+    totalCount,
+    layoutEpoch,
+    downloadedTrackIds,
+    isOnlinePlaybackUnavailable,
+    isEditingQueue,
+    canReorder,
+    basePositionsEpochSV,
+    basePositionsSV,
+    positionsSV,
+    activeDragKeySV,
+    activeDragIdxSV,
+    dragTargetIdxSV,
+    dragOffsetYSV,
+    dragTranslationYSV,
+    settleKeySV,
+    settleOffsetYSV,
+    liftProgressSV,
+    lastDropCommittedSV,
+    listLengthSV,
+    scrollDeltaSV,
+    scrollViewportHeightSV,
+    scrollStartSV,
+    currentScrollYSV,
+    overlayReadyKeySV,
+    overlaySettleYSV,
+    onStartDrag,
+    onEndDrag,
+    onSelectTrack,
+    onMoveTrack,
+    onRemoveTrack,
+  }) => {
+    const [windowChunk, setWindowChunk] = useState(0);
+    const [pinnedKey, setPinnedKey] = useState<string>('');
+    const prevSlotByKeyRef = useRef<Map<string, number>>(new Map());
+    const prevLayoutEpochRef = useRef<number>(layoutEpoch);
+    const pendingChunkRef = useRef<number | null>(null);
+    const chunkRafIdRef = useRef<number | null>(null);
+
+    const cancelPendingChunkFrame = useCallback(() => {
+      if (chunkRafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(chunkRafIdRef.current);
+      }
+      chunkRafIdRef.current = null;
+      pendingChunkRef.current = null;
+    }, []);
+
+    useLayoutEffect(() => {
+      const control: QueueUpcomingVirtualControl = {
+        setChunk: (next) => {
+          const clamped = Math.max(0, Math.floor(next));
+          if (typeof requestAnimationFrame === 'function') {
+            pendingChunkRef.current = clamped;
+            if (chunkRafIdRef.current === null) {
+              chunkRafIdRef.current = requestAnimationFrame(() => {
+                chunkRafIdRef.current = null;
+                const latest = pendingChunkRef.current;
+                pendingChunkRef.current = null;
+                if (latest !== null) {
+                  setWindowChunk((prev) => (prev === latest ? prev : latest));
+                }
+              });
+            }
+          } else {
+            pendingChunkRef.current = null;
+            setWindowChunk((prev) => (prev === clamped ? prev : clamped));
+          }
+        },
+        setPinnedKey: (key) => {
+          setPinnedKey((prev) => (prev === key ? prev : key));
+        },
+        reset: () => {
+          cancelPendingChunkFrame();
+          prevSlotByKeyRef.current = new Map();
+          setWindowChunk((prev) => (prev === 0 ? prev : 0));
+          setPinnedKey((prev) => (prev === '' ? prev : ''));
+        },
+      };
+      controlRef.current = control;
+      return () => {
+        cancelPendingChunkFrame();
+        if (controlRef.current === control) {
+          controlRef.current = null;
+        }
+      };
+    }, [cancelPendingChunkFrame, controlRef]);
+
+    const isVirtualized = totalCount > QUEUE_VIRTUALIZATION_THRESHOLD;
+
+    const poolSlots = useMemo(() => {
+      if (!isVirtualized) {
+        prevSlotByKeyRef.current = new Map();
+        prevLayoutEpochRef.current = layoutEpoch;
+        return null;
+      }
+      const total = totalCount;
+      const maxChunk = Math.max(
+        0,
+        Math.floor(
+          ((total - 1) * QUEUE_ROW_HEIGHT) / (QUEUE_ROW_HEIGHT * QUEUE_WINDOW_CHUNK_ROWS)
+        )
+      );
+      const effectiveChunk = Math.min(windowChunk, maxChunk);
+      const anchorRow = effectiveChunk * QUEUE_WINDOW_CHUNK_ROWS;
+      const windowStart = Math.max(
+        0,
+        Math.min(anchorRow - QUEUE_POOL_OVERSCAN_ABOVE, Math.max(0, total - QUEUE_POOL_WINDOW_SIZE))
+      );
+      const windowEnd = Math.min(total - 1, windowStart + QUEUE_POOL_WINDOW_SIZE - 1);
+
+      const wantedEntries: QueueUpcomingEntry[] = [];
+      let hasPinned = false;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry.qIdx >= windowStart && entry.qIdx <= windowEnd) {
+          wantedEntries.push(entry);
+          if (pinnedKey !== '' && entry.key === pinnedKey) {
+            hasPinned = true;
+          }
+        }
+      }
+      if (pinnedKey !== '' && !hasPinned) {
+        const pinnedEntry = entries.find((entry) => entry.key === pinnedKey);
+        if (pinnedEntry) {
+          wantedEntries.push(pinnedEntry);
+        }
+      }
+
+      const prevSlotByKey =
+        prevLayoutEpochRef.current === layoutEpoch
+          ? prevSlotByKeyRef.current
+          : new Map<string, number>();
+      const { slots, nextSlotByKey } = assignPoolSlots(
+        wantedEntries,
+        prevSlotByKey,
+        QUEUE_POOL_SLOT_COUNT
+      );
+      prevLayoutEpochRef.current = layoutEpoch;
+      prevSlotByKeyRef.current = nextSlotByKey;
+      return slots;
+    }, [entries, isVirtualized, layoutEpoch, pinnedKey, totalCount, windowChunk]);
+
+    return (
+      <View
+        key={`queue-slots-${layoutEpoch}`}
+        style={[
+          styles.queueSheetListSlots,
+          { height: totalCount * QUEUE_ROW_HEIGHT },
+        ]}
+      >
+        {poolSlots
+          ? poolSlots.map((entry, slotIdx) => (
+              <QueueTrackRow
+                key={`pool-${slotIdx}`}
+                rowKey={entry?.key ?? ''}
+                rowEpoch={layoutEpoch}
+                qTrack={entry?.qTrack ?? null}
+                qIdx={entry?.qIdx ?? -1}
+                isDownloaded={Boolean(
+                  entry && downloadedTrackIds?.has(String(entry.qTrack.id || ''))
+                )}
+                isOnlinePlaybackUnavailable={isOnlinePlaybackUnavailable}
+                isEditingQueue={isEditingQueue}
+                canReorder={canReorder}
+                isFirst={entry?.qIdx === 0}
+                isLast={entry?.qIdx === totalCount - 1}
+                basePositionsEpochSV={basePositionsEpochSV}
+                basePositionsSV={basePositionsSV}
+                positionsSV={positionsSV}
+                activeDragKeySV={activeDragKeySV}
+                activeDragIdxSV={activeDragIdxSV}
+                dragTargetIdxSV={dragTargetIdxSV}
+                dragOffsetYSV={dragOffsetYSV}
+                dragTranslationYSV={dragTranslationYSV}
+                settleKeySV={settleKeySV}
+                settleOffsetYSV={settleOffsetYSV}
+                liftProgressSV={liftProgressSV}
+                lastDropCommittedSV={lastDropCommittedSV}
+                listLengthSV={listLengthSV}
+                scrollDeltaSV={scrollDeltaSV}
+                scrollViewportHeightSV={scrollViewportHeightSV}
+                scrollStartSV={scrollStartSV}
+                currentScrollYSV={currentScrollYSV}
+                overlayReadyKeySV={overlayReadyKeySV}
+                overlaySettleYSV={overlaySettleYSV}
+                onStartDrag={onStartDrag}
+                onEndDrag={onEndDrag}
+                onSelectTrack={onSelectTrack}
+                onMoveTrack={onMoveTrack}
+                onRemoveTrack={onRemoveTrack}
+              />
+            ))
+          : entries.map(({ qTrack, qIdx, key }) => (
+              <QueueTrackRow
+                key={key}
+                rowKey={key}
+                rowEpoch={layoutEpoch}
+                qTrack={qTrack}
+                qIdx={qIdx}
+                isDownloaded={Boolean(downloadedTrackIds?.has(String(qTrack.id || '')))}
+                isOnlinePlaybackUnavailable={isOnlinePlaybackUnavailable}
+                isEditingQueue={isEditingQueue}
+                canReorder={canReorder}
+                isFirst={qIdx === 0}
+                isLast={qIdx === totalCount - 1}
+                basePositionsEpochSV={basePositionsEpochSV}
+                basePositionsSV={basePositionsSV}
+                positionsSV={positionsSV}
+                activeDragKeySV={activeDragKeySV}
+                activeDragIdxSV={activeDragIdxSV}
+                dragTargetIdxSV={dragTargetIdxSV}
+                dragOffsetYSV={dragOffsetYSV}
+                dragTranslationYSV={dragTranslationYSV}
+                settleKeySV={settleKeySV}
+                settleOffsetYSV={settleOffsetYSV}
+                liftProgressSV={liftProgressSV}
+                lastDropCommittedSV={lastDropCommittedSV}
+                listLengthSV={listLengthSV}
+                scrollDeltaSV={scrollDeltaSV}
+                scrollViewportHeightSV={scrollViewportHeightSV}
+                scrollStartSV={scrollStartSV}
+                currentScrollYSV={currentScrollYSV}
+                overlayReadyKeySV={overlayReadyKeySV}
+                overlaySettleYSV={overlaySettleYSV}
+                onStartDrag={onStartDrag}
+                onEndDrag={onEndDrag}
+                onSelectTrack={onSelectTrack}
+                onMoveTrack={onMoveTrack}
+                onRemoveTrack={onRemoveTrack}
+              />
+            ))}
+      </View>
+    );
+  }
 );
 
 interface PlayerArtistSectionProps {
@@ -2018,7 +2394,10 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
   const queueCurrentScrollYSV = useSharedValue(0);
   const queueOverlayReadyKeySV = useSharedValue<string>('');
   const queueOverlaySettleYSV = useSharedValue(0);
+  const queueWindowChunkSV = useSharedValue(0);
   const queueOverlaySetterRef = useRef<((data: QueueDragOverlayData | null) => void) | null>(null);
+  const queueVirtualControlRef = useRef<QueueUpcomingVirtualControl | null>(null);
+  const queueUnpinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const downloadedTrackIdsRef = useRef(downloadedTrackIds);
   downloadedTrackIdsRef.current = downloadedTrackIds;
   const isOnlinePlaybackUnavailableRef = useRef(isOnlinePlaybackUnavailable);
@@ -2116,6 +2495,51 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     return stableQueueOrder.map((key) => keyedQueueMap.get(key)!);
   }, [isQueueSheetVisible, displayedQueue, isOptimisticQueue]);
 
+  const queueTotalDurationSeconds = useMemo(() => {
+    if (!isQueueSheetVisible) return 0;
+    return displayedQueue.reduce((acc, t) => acc + (t.duration || 0), 0);
+  }, [isQueueSheetVisible, displayedQueue]);
+
+  const clearQueueUnpinTimer = useCallback(() => {
+    if (queueUnpinTimerRef.current) {
+      clearTimeout(queueUnpinTimerRef.current);
+      queueUnpinTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleQueueUnpin = useCallback(() => {
+    clearQueueUnpinTimer();
+    const timer = setTimeout(() => {
+      queueUnpinTimerRef.current = null;
+      if (draggingQueueIdxRef.current === null && !activeQueueDragKeySV.value) {
+        queueVirtualControlRef.current?.setPinnedKey('');
+      }
+    }, QUEUE_UNPIN_DELAY_MS);
+    if (typeof (timer as any).unref === 'function') {
+      (timer as any).unref();
+    }
+    queueUnpinTimerRef.current = timer;
+  }, [activeQueueDragKeySV, clearQueueUnpinTimer]);
+
+  const applyQueueWindowChunk = useCallback((nextChunk: number) => {
+    queueVirtualControlRef.current?.setChunk(nextChunk);
+  }, []);
+
+  const syncQueueWindowChunk = useCallback(
+    (scrollY: number) => {
+      'worklet';
+      const nextChunk = Math.max(
+        0,
+        Math.floor(scrollY / (QUEUE_ROW_HEIGHT * QUEUE_WINDOW_CHUNK_ROWS))
+      );
+      if (nextChunk !== queueWindowChunkSV.value) {
+        queueWindowChunkSV.value = nextChunk;
+        runOnJS(applyQueueWindowChunk)(nextChunk);
+      }
+    },
+    [applyQueueWindowChunk, queueWindowChunkSV]
+  );
+
   const getQueueScrollBounds = useCallback((listLen: number) => {
     const viewportH =
       queueListHeightRef.current > 0
@@ -2132,13 +2556,26 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     if (queueMaxScrollYSV.value !== maxScrollY) {
       queueMaxScrollYSV.value = maxScrollY;
     }
+    if (queueCurrentScrollYSV.value > maxScrollY) {
+      queueCurrentScrollYSV.value = maxScrollY;
+      const clampedChunk = Math.max(
+        0,
+        Math.floor(maxScrollY / (QUEUE_ROW_HEIGHT * QUEUE_WINDOW_CHUNK_ROWS))
+      );
+      if (queueWindowChunkSV.value !== clampedChunk) {
+        queueWindowChunkSV.value = clampedChunk;
+      }
+      queueVirtualControlRef.current?.setChunk(clampedChunk);
+    }
     return { viewportH, maxScrollY };
-  }, [queueMaxScrollYSV, queueViewportHeightSV]);
+  }, [queueCurrentScrollYSV, queueMaxScrollYSV, queueViewportHeightSV, queueWindowChunkSV]);
 
   const queueScrollHandler = useAnimatedScrollHandler({
     onScroll: (event) => {
       if (!activeQueueDragKeySV.value) {
-        queueCurrentScrollYSV.value = event.contentOffset.y;
+        const y = event.contentOffset.y;
+        queueCurrentScrollYSV.value = y;
+        syncQueueWindowChunk(y);
       }
     },
   });
@@ -2178,6 +2615,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       const scrollDelta = nextScrollY - startScrollY;
       queueScrollDeltaSV.value = scrollDelta;
       reanimatedScrollTo(queueScrollRef, 0, nextScrollY, false);
+      syncQueueWindowChunk(nextScrollY);
 
       const minY = -fromIdx * QUEUE_ROW_HEIGHT;
       const maxY = (listLen - 1 - fromIdx) * QUEUE_ROW_HEIGHT;
@@ -2206,12 +2644,14 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       queueScrollRef,
       queueScrollStartSV,
       queueViewportHeightSV,
+      syncQueueWindowChunk,
     ]
   );
 
   const queueAutoScrollFrameCallback = useFrameCallback(queueAutoScrollStep, false);
 
   const resetQueueDrag = useCallback(() => {
+    clearQueueUnpinTimer();
     queueAutoScrollFrameCallback.setActive(false);
     cancelAnimation(queueSettleOffsetYSV);
     cancelAnimation(queueOverlaySettleYSV);
@@ -2233,10 +2673,12 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     queueScrollDeltaSV.value = 0;
     queuePositionsSV.value = { ...queueBasePositionsSV.value };
     queueOverlaySetterRef.current?.(null);
+    queueVirtualControlRef.current?.setPinnedKey('');
     queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
   }, [
     activeQueueDragKeySV,
     activeQueueDragIdxSV,
+    clearQueueUnpinTimer,
     queueAutoScrollFrameCallback,
     queueBasePositionsSV,
     queueDragOffsetYSV,
@@ -2255,8 +2697,10 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
 
   const startQueueDrag = useCallback(
     (idx: number, key: string) => {
+      clearQueueUnpinTimer();
       draggingQueueIdxRef.current = idx;
       draggingQueueKeyRef.current = key;
+      queueVirtualControlRef.current?.setPinnedKey(key);
       const activeList = displayedQueueRef.current;
       queueListLengthSV.value = activeList.length;
       getQueueScrollBounds(activeList.length);
@@ -2280,7 +2724,13 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       queueScrollRef.current?.setNativeProps?.({ scrollEnabled: false });
       queueAutoScrollFrameCallback.setActive(true);
     },
-    [getQueueScrollBounds, queueAutoScrollFrameCallback, queueListLengthSV, queueScrollRef]
+    [
+      clearQueueUnpinTimer,
+      getQueueScrollBounds,
+      queueAutoScrollFrameCallback,
+      queueListLengthSV,
+      queueScrollRef,
+    ]
   );
 
   const syncQueuePositions = useCallback(() => {
@@ -2344,6 +2794,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       draggingQueueIdxRef.current = null;
       draggingQueueKeyRef.current = '';
       queueScrollRef.current?.setNativeProps?.({ scrollEnabled: true });
+      scheduleQueueUnpin();
       if (!didMove || fromIdx === null || toIdx === null) {
         if (latestList !== activeList) {
           // Aplica a mudança que ficou represada enquanto a lista estava congelada
@@ -2371,9 +2822,12 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       queueCurrentScrollYSV,
       queueScrollRef,
       queueScrollStartSV,
+      scheduleQueueUnpin,
       syncQueuePositions,
     ]
   );
+
+  useEffect(() => () => clearQueueUnpinTimer(), [clearQueueUnpinTimer]);
 
   useLayoutEffect(() => {
     if (isQueueSheetVisible) syncQueuePositions();
@@ -2495,6 +2949,8 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
     queueCurrentScrollYSV.value = 0;
     queueScrollStartSV.value = 0;
     queueScrollDeltaSV.value = 0;
+    queueWindowChunkSV.value = 0;
+    queueVirtualControlRef.current?.reset();
     resetQueueDrag();
     queueSheetTranslateY.setValue(SCREEN_HEIGHT);
     queueBackdropOpacity.setValue(0);
@@ -2516,6 +2972,9 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       queueAutoScrollFrameCallback.setActive(false);
       queueOverlayReadyKeySV.value = '';
       queueOverlaySetterRef.current?.(null);
+      queueWindowChunkSV.value = 0;
+      clearQueueUnpinTimer();
+      queueVirtualControlRef.current?.reset();
       return;
     }
     queueSheetTranslateY.setValue(SCREEN_HEIGHT);
@@ -2534,11 +2993,13 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
       anim?.stop();
     };
   }, [
+    clearQueueUnpinTimer,
     isQueueSheetVisible,
     queueAutoScrollFrameCallback,
     queueBackdropOpacity,
     queueOverlayReadyKeySV,
     queueSheetTranslateY,
+    queueWindowChunkSV,
   ]);
 
   const dismissQueueSheet = (gesture?: SheetGesture) => {
@@ -6088,7 +6549,7 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                           <Text style={styles.queueSectionMeta}>
                             {displayedQueue.length}{' '}
                             {displayedQueue.length === 1 ? 'música' : 'músicas'} •{' '}
-                            {formatTime(displayedQueue.reduce((acc, t) => acc + (t.duration || 0), 0))}
+                            {formatTime(queueTotalDurationSeconds)}
                           </Text>
                         )}
                       </View>
@@ -6113,52 +6574,40 @@ const NowPlayingModalBody = memo(function NowPlayingModalBody({
                           onScroll={queueScrollHandler}
                         >
                           {displayedQueue.length > 0 ? (
-                            <View
-                              key={`queue-slots-${queueLayoutEpochRef.current}`}
-                              style={[
-                                styles.queueSheetListSlots,
-                                { height: displayedQueue.length * QUEUE_ROW_HEIGHT },
-                              ]}
-                            >
-                              {stableQueueEntries.map(({ qTrack, qIdx, key }) => (
-                                <QueueTrackRow
-                                  key={key}
-                                  rowKey={key}
-                                  rowEpoch={queueLayoutEpochRef.current}
-                                  qTrack={qTrack}
-                                  qIdx={qIdx}
-                                  isDownloaded={Boolean(downloadedTrackIds?.has(String(qTrack.id || '')))}
-                                  isEditingQueue={isEditingQueue}
-                                  canReorder={Boolean(onMoveQueueTrack) && displayedQueue.length > 1}
-                                  isFirst={qIdx === 0}
-                                  isLast={qIdx === displayedQueue.length - 1}
-                                  basePositionsEpochSV={queueBasePositionsEpochSV}
-                                  basePositionsSV={queueBasePositionsSV}
-                                  positionsSV={queuePositionsSV}
-                                  activeDragKeySV={activeQueueDragKeySV}
-                                  activeDragIdxSV={activeQueueDragIdxSV}
-                                  dragTargetIdxSV={queueDragTargetIdxSV}
-                                  dragOffsetYSV={queueDragOffsetYSV}
-                                  dragTranslationYSV={queueDragTranslationYSV}
-                                  settleKeySV={queueSettleKeySV}
-                                  settleOffsetYSV={queueSettleOffsetYSV}
-                                  liftProgressSV={queueLiftProgressSV}
-                                  lastDropCommittedSV={queueLastDropCommittedSV}
-                                  listLengthSV={queueListLengthSV}
-                                  scrollDeltaSV={queueScrollDeltaSV}
-                                  scrollViewportHeightSV={queueViewportHeightSV}
-                                  scrollStartSV={queueScrollStartSV}
-                                  currentScrollYSV={queueCurrentScrollYSV}
-                                  overlayReadyKeySV={queueOverlayReadyKeySV}
-                                  overlaySettleYSV={queueOverlaySettleYSV}
-                                  onStartDrag={startQueueDrag}
-                                  onEndDrag={endQueueDrag}
-                                  onSelectTrack={selectQueueTrackStable}
-                                  onMoveTrack={onMoveQueueTrack ? moveQueueTrackStable : undefined}
-                                  onRemoveTrack={onRemoveQueueTrack ? removeQueueTrackStable : undefined}
-                                />
-                              ))}
-                            </View>
+                            <QueueUpcomingVirtualList
+                              controlRef={queueVirtualControlRef}
+                              entries={stableQueueEntries}
+                              totalCount={displayedQueue.length}
+                              layoutEpoch={queueLayoutEpochRef.current}
+                              downloadedTrackIds={downloadedTrackIds}
+                              isOnlinePlaybackUnavailable={isOnlinePlaybackUnavailable}
+                              isEditingQueue={isEditingQueue}
+                              canReorder={Boolean(onMoveQueueTrack) && displayedQueue.length > 1}
+                              basePositionsEpochSV={queueBasePositionsEpochSV}
+                              basePositionsSV={queueBasePositionsSV}
+                              positionsSV={queuePositionsSV}
+                              activeDragKeySV={activeQueueDragKeySV}
+                              activeDragIdxSV={activeQueueDragIdxSV}
+                              dragTargetIdxSV={queueDragTargetIdxSV}
+                              dragOffsetYSV={queueDragOffsetYSV}
+                              dragTranslationYSV={queueDragTranslationYSV}
+                              settleKeySV={queueSettleKeySV}
+                              settleOffsetYSV={queueSettleOffsetYSV}
+                              liftProgressSV={queueLiftProgressSV}
+                              lastDropCommittedSV={queueLastDropCommittedSV}
+                              listLengthSV={queueListLengthSV}
+                              scrollDeltaSV={queueScrollDeltaSV}
+                              scrollViewportHeightSV={queueViewportHeightSV}
+                              scrollStartSV={queueScrollStartSV}
+                              currentScrollYSV={queueCurrentScrollYSV}
+                              overlayReadyKeySV={queueOverlayReadyKeySV}
+                              overlaySettleYSV={queueOverlaySettleYSV}
+                              onStartDrag={startQueueDrag}
+                              onEndDrag={endQueueDrag}
+                              onSelectTrack={selectQueueTrackStable}
+                              onMoveTrack={onMoveQueueTrack ? moveQueueTrackStable : undefined}
+                              onRemoveTrack={onRemoveQueueTrack ? removeQueueTrackStable : undefined}
+                            />
                           ) : (
                             <View style={styles.queuePlaceholderBox}>
                               <Radio color="#717171" size={32} />

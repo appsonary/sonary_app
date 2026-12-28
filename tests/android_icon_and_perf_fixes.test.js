@@ -245,12 +245,12 @@ test('Animation UI-thread audit: zero useNativeDriver: false, isolated useProgre
     'queueSheetContainer must not permanently enable renderToHardwareTextureAndroid while reordering rows'
   );
   const queueThumbSnippet = nowPlayingSrc.slice(
-    nowPlayingSrc.indexOf('styles.queueThumbImg') - 180,
+    nowPlayingSrc.indexOf('styles.queueThumbImg') - 240,
     nowPlayingSrc.indexOf('styles.queueThumbImg') + 60
   );
   assert.ok(
-    queueThumbSnippet.includes('fadeDuration={0}'),
-    'QueueTrackRow artwork thumbnail must set fadeDuration={0} to prevent Android drop flash'
+    queueThumbSnippet.includes('transition={0}') && queueThumbSnippet.includes('recyclingKey='),
+    'QueueTrackRow artwork thumbnail must use expo-image with transition={0} and recyclingKey to prevent recycled cover flash'
   );
   const appSrc = fs.readFileSync(path.join(rootDir, 'App.tsx'), 'utf8');
   assert.ok(
@@ -881,7 +881,7 @@ test('Queue drag auto-scroll runs on UI thread via useFrameCallback + reanimated
   );
 
   const animatedRowStart = nowPlayingSrc.indexOf('const animatedRowStyle = useAnimatedStyle(');
-  const animatedRowEnd = nowPlayingSrc.indexOf('}, [rowKey]);', animatedRowStart);
+  const animatedRowEnd = nowPlayingSrc.indexOf('}, [rowKeySV]);', animatedRowStart);
   assert.ok(animatedRowStart > 0 && animatedRowEnd > animatedRowStart, 'animatedRowStyle block must exist');
   const animatedRowSnippet = nowPlayingSrc.slice(animatedRowStart, animatedRowEnd);
   const animatedRowCode = animatedRowSnippet.replace(/\/\/[^\n]*/g, '');
