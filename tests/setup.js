@@ -310,8 +310,9 @@ Module._load = function (request, parent, isMain) {
       useAnimatedRef: () => {
         const ref = React.useRef(null);
         if (!ref.current) {
+          // Igual ao Reanimated real: NÃO zera .current quando a view desmonta
           const animatedRef = (node) => {
-            animatedRef.current = node;
+            if (node) animatedRef.current = node;
           };
           animatedRef.current = null;
           ref.current = animatedRef;

@@ -280,6 +280,15 @@ import {
   subscribePlaybackStateEvents,
 } from './services/player';
 import {
+  buildUpcomingEntries,
+  createQueuePlan,
+  findPlannedInsertIndex,
+  getPlanPositions,
+  reorderPlanUpcoming,
+  type QueuePlan,
+  type UpcomingEntry,
+} from './services/queuePlan';
+import {
   beginStartTimeline,
   markPlaybackStateForTimeline,
   markStartTimeline,
@@ -490,6 +499,21 @@ import {
 } from './services/updater';
 
 type PlayableTrack = TrackSummary | DownloadedTrack | PlaylistTrackItem;
+const toQueueDisplayTrack = (t: PlayableTrack): Track => ({
+  id: t.id,
+  url: '',
+  title: t.title,
+  artist: t.artist,
+  artwork: t.thumbnailUrl || undefined,
+  duration: t.duration,
+});
+const isSameQueueTrack = (a: Track, b: Track): boolean =>
+  a.id === b.id &&
+  a.url === b.url &&
+  a.title === b.title &&
+  a.artist === b.artist &&
+  a.artwork === b.artwork &&
+  a.duration === b.duration;
 type SelectedArtistTarget = {
   name: string;
   channelId?: string;
@@ -532,6 +556,8 @@ const DEFAULT_BUFFERING_STALL_WATCHDOG_MS = 18_000;
 const PLAYLIST_REMAINDER_RETRY_DELAYS_MS = [3000, 7000, 15_000];
 const AWAITING_NEXT_TRACK_RETRY_DELAYS_MS = [2000, 5000, 10_000, 20_000, 30_000];
 const PLAYLIST_INFLIGHT_WAIT_TIMEOUT_MS = 20_000;
+// Cada sincronização re-renderiza o App; a fila exibida já vem do plano, então basta atualizar de vez em quando
+const PLAYLIST_LOAD_SYNC_INTERVAL_MS = 2500;
 const MAX_PLAYLIST_TRACK_RETRIES = 2;
 const MAX_CONSECUTIVE_FAILED_BATCHES = 2;
 const UPCOMING_URL_REFRESH_COUNT = 2;
@@ -1106,6 +1132,7 @@ export default function App() {
         setPendingAutoUpdatePrompt(false);
         setOptimisticTrack(null);
         setRestoredSession(null);
+        setQueuePlan(null);
         setPlayerQueue([]);
         setActiveQueueIndex(0);
       });
@@ -1284,10 +1311,40 @@ export default function App() {
   // Estado reativo da fila do player nativo e un-shuffle imutável
   const [playerQueue, setPlayerQueue] = useState<Track[]>([]);
   const [activeQueueIndex, setActiveQueueIndex] = useState<number>(0);
-  const upcomingQueue = React.useMemo(
-    () => playerQueue.slice(activeQueueIndex + 1),
-    [playerQueue, activeQueueIndex]
-  );
+  // Ordem completa da playlist em execução: a tela mostra a fila inteira enquanto as URLs ainda resolvem
+  const queuePlanRef = React.useRef<QueuePlan<PlayableTrack> | null>(null);
+  const [queuePlanVersion, refreshQueuePlan] = React.useReducer((v: number) => v + 1, 0);
+  const setQueuePlan = (plan: QueuePlan<PlayableTrack> | null) => {
+    if (queuePlanRef.current === plan) return;
+    queuePlanRef.current = plan;
+    originalPlanOrderRef.current = null;
+    refreshQueuePlan();
+  };
+  const originalPlanOrderRef = React.useRef<string[] | null>(null);
+  const prevUpcomingByIdRef = React.useRef<Map<string, Track>>(new Map());
+  const upcomingEntries = React.useMemo<UpcomingEntry[]>(() => {
+    // Cada sincronização traz objetos novos da ponte nativa: reaproveita os iguais para não re-renderizar as linhas
+    const prevById = prevUpcomingByIdRef.current;
+    const nextById = new Map<string, Track>();
+    const entries = buildUpcomingEntries(playerQueue, activeQueueIndex, queuePlanRef.current).map(
+      (entry) => {
+        const prev = prevById.get(entry.track.id);
+        const track = prev && isSameQueueTrack(prev, entry.track) ? prev : entry.track;
+        nextById.set(track.id, track);
+        return { track, nativeIndex: entry.nativeIndex };
+      }
+    );
+    prevUpcomingByIdRef.current = nextById;
+    return entries;
+  }, [playerQueue, activeQueueIndex, queuePlanVersion]);
+  const upcomingQueue = React.useMemo(() => upcomingEntries.map((e) => e.track), [upcomingEntries]);
+  // Serializa inserções da playlist com mover/remover/embaralhar do usuário (todas leem índices antes de mutar)
+  const queueOpChainRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const runQueueOp = <T,>(op: () => Promise<T>): Promise<T> => {
+    const result = queueOpChainRef.current.then(op, op);
+    queueOpChainRef.current = result.catch(() => {});
+    return result;
+  };
   const originalQueueRef = React.useRef<Track[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastVariant, setToastVariant] = useState<ToastVariant>('success');
@@ -1358,8 +1415,10 @@ export default function App() {
   }, [isMainToastVisible, isDesktop, toastHeight, toastLiftY]);
   const showToast = useCallback(
     (msg: string, variant: ToastVariant = 'success') => {
-      setToastVariant(variant);
-      setToastMessage(msg);
+      batchUiUpdates(() => {
+        setToastVariant(variant);
+        setToastMessage(msg);
+      });
     },
     []
   );
@@ -1882,6 +1941,7 @@ export default function App() {
       if (queueGenerationRef.current !== radioEpoch) return;
       radioContinuationRef.current = radioRes.continuationToken;
       if (radioRes.tracks.length > 0) {
+        setQueuePlan(null);
         await replaceUpcomingQueue([]);
         queuedTrackIdsRef.current = new Set([activeTrack.id]);
         activePlaylistRef.current = {
@@ -1900,6 +1960,7 @@ export default function App() {
       console.warn('[Radio] Erro ao iniciar Rádio da Música:', err);
     } finally {
       setIsLoadingRadio(false);
+      void resumeQueuePlan(radioEpoch);
     }
   };
 
@@ -1931,6 +1992,7 @@ export default function App() {
       if (queueGenerationRef.current !== radioEpoch) return;
       radioContinuationRef.current = radioRes.continuationToken;
       if (radioRes.tracks.length > 0) {
+        setQueuePlan(null);
         await replaceUpcomingQueue([]);
         queuedTrackIdsRef.current = new Set(activeTrack ? [activeTrack.id] : []);
         activePlaylistRef.current = {
@@ -1949,6 +2011,7 @@ export default function App() {
       console.warn('[Radio] Erro ao iniciar Rádio do Artista:', err);
     } finally {
       setIsLoadingRadio(false);
+      void resumeQueuePlan(radioEpoch);
     }
   };
 
@@ -2444,6 +2507,7 @@ export default function App() {
       if (state === State.Stopped || state === State.None) {
         clearAwaitingNextTrack();
         clearInterruptedPlayback();
+        if (pendingPlaylistRemainderRef.current) setQueuePlan(null);
         clearPendingPlaylistRemainder();
         return;
       }
@@ -4600,6 +4664,41 @@ export default function App() {
     };
   };
 
+  /**
+   * Faixa que não vai entrar agora: sai da fila exibida. Falhas com nova tentativa agendada são
+   * esperadas e não geram log.
+   */
+  const warnSkippedPlaylistTrack = (item: PlayableTrack, outcome: string, err: unknown) => {
+    const reasons = extractInstanceErrorReasons(err) ?? [
+      err instanceof Error ? err.message : String(err),
+    ];
+    console.warn(`[PlaylistQueue] "${item.title}" ${outcome}: ${reasons[0]}`);
+    if (queuePlanRef.current?.tracks.delete(item.id)) refreshQueuePlan();
+  };
+
+  /**
+   * Continua resolvendo o que falta do plano numa nova época (ex.: o usuário tocou outra música
+   * sem sair da playlist), para a fila exibida nunca encolher sozinha.
+   */
+  const resumeQueuePlan = async (epoch: number): Promise<void> => {
+    const plan = queuePlanRef.current;
+    if (!plan || queueGenerationRef.current !== epoch) return;
+    if (playlistEnqueueInFlightRef.current?.epoch === epoch) return;
+    const nativeIds = await runQueueOp(async () => (await getQueue()).map((t) => t.id)).catch(
+      () => null
+    );
+    if (!nativeIds || queueGenerationRef.current !== epoch || queuePlanRef.current !== plan) return;
+    queuedTrackIdsRef.current = new Set([...nativeIds, ...plan.removed]);
+    const remaining = plan.order.flatMap((id) => {
+      const item = plan.tracks.get(id);
+      return item && !queuedTrackIdsRef.current.has(id) ? [item.source] : [];
+    });
+    if (remaining.length === 0) return;
+    // IDs presos por resoluções da época anterior seriam ignorados pelo novo lote
+    inFlightQueueIdsRef.current.clear();
+    await enqueuePlaylistRemainingTracks(epoch, remaining);
+  };
+
   const clearPendingPlaylistRemainder = () => {
     pendingPlaylistRemainderRef.current = null;
     if (playlistRetryTimerRef.current) {
@@ -4638,75 +4737,42 @@ export default function App() {
         const reconnectOnlyIds = new Set(reconnectOnlyTracks.map((t) => t.id));
         let haltedIndex = remainingTracks.length;
         let consecutiveFailedBatches = 0;
+        let lastQueueSyncAt = Date.now();
+        let isQueueSyncPending = false;
 
         const insertResolvedBatch = async (validTracks: Track[]) => {
           if (validTracks.length === 0) return;
-          const shouldPreserveOrder =
-            activePlaylistRef.current.type === 'playlist' && !isShuffleActiveRef.current;
-
-          if (shouldPreserveOrder) {
-            const orderMap = new Map<string, number>();
-            activePlaylistRef.current.tracks.forEach((t, idx) => {
-              if (t?.id && !orderMap.has(t.id)) orderMap.set(t.id, idx);
-            });
-            const [currentQ, currentActiveIdx] = await Promise.all([
-              getQueue().catch(() => [] as Track[]),
-              getActiveTrackIndex().catch(() => undefined),
-            ]);
-            if (queueGenerationRef.current !== epoch) return;
-
-            const hasOutOfOrderTrack =
-              currentActiveIdx !== undefined &&
-              currentActiveIdx >= 0 &&
-              validTracks.some((track) => {
-                const origIdx = orderMap.get(track.id);
-                if (origIdx === undefined) return false;
-                for (let j = currentActiveIdx + 1; j < currentQ.length; j += 1) {
-                  const queuedOrigIdx = orderMap.get(currentQ[j].id);
-                  if (queuedOrigIdx !== undefined && queuedOrigIdx > origIdx) return true;
-                }
-                return false;
-              });
-
-            if (hasOutOfOrderTrack) {
-              for (const track of validTracks) {
-                if (queueGenerationRef.current !== epoch) return;
-                const [qNow, activeNow] = await Promise.all([
-                  getQueue().catch(() => [] as Track[]),
-                  getActiveTrackIndex().catch(() => undefined),
-                ]);
-                if (queueGenerationRef.current !== epoch) return;
-                const origIdx = orderMap.get(track.id);
-                const activeOrigIdx =
-                  activeNow !== undefined && activeNow >= 0
-                    ? orderMap.get(qNow[activeNow]?.id)
-                    : undefined;
-                let insertAt = -1;
-                if (
-                  origIdx !== undefined &&
-                  activeNow !== undefined &&
-                  activeNow >= 0 &&
-                  (activeOrigIdx === undefined || activeOrigIdx < origIdx)
-                ) {
-                  for (let j = activeNow + 1; j < qNow.length; j += 1) {
-                    const queuedOrigIdx = orderMap.get(qNow[j].id);
-                    if (queuedOrigIdx !== undefined && queuedOrigIdx > origIdx) {
-                      insertAt = j;
-                      break;
-                    }
-                  }
-                }
-                if (insertAt >= 0) {
-                  await insertUpcomingTrackAtIndex(track, insertAt);
-                } else {
-                  await addTracksToQueue([track]);
-                }
-              }
+          await runQueueOp(async () => {
+            const readQueue = () =>
+              Promise.all([
+                getQueue().catch(() => [] as Track[]),
+                getActiveTrackIndex().catch(() => undefined),
+              ]);
+            // Removidas pelo usuário enquanto resolviam não entram mais
+            const positions = getPlanPositions(queuePlanRef.current);
+            const wanted = validTracks
+              .filter((t) => !queuePlanRef.current?.removed.has(t.id))
+              .sort((a, b) => (positions.get(a.id) ?? 0) - (positions.get(b.id) ?? 0));
+            const [currentQ, currentActiveIdx] = await readQueue();
+            if (queueGenerationRef.current !== epoch || wanted.length === 0) return;
+            const needsInsert = wanted.some(
+              (t) => findPlannedInsertIndex(currentQ, currentActiveIdx, queuePlanRef.current, t.id) >= 0
+            );
+            if (!needsInsert) {
+              await addTracksToQueue(wanted);
               return;
             }
-          }
-
-          await addTracksToQueue(validTracks);
+            for (const track of wanted) {
+              const [qNow, activeNow] = await readQueue();
+              if (queueGenerationRef.current !== epoch) return;
+              const insertAt = findPlannedInsertIndex(qNow, activeNow, queuePlanRef.current, track.id);
+              if (insertAt >= 0) {
+                await insertUpcomingTrackAtIndex(track, insertAt);
+              } else {
+                await addTracksToQueue([track]);
+              }
+            }
+          });
         };
 
         for (let i = 0; i < remainingTracks.length; i += batchSize) {
@@ -4716,6 +4782,13 @@ export default function App() {
             break;
           }
 
+          // O usuário pode ter reordenado a fila: resolve primeiro o que toca antes
+          const planPositions = getPlanPositions(queuePlanRef.current);
+          const byPlan = (t: PlayableTrack) => planPositions.get(t.id) ?? Number.MAX_SAFE_INTEGER;
+          remainingTracks = [
+            ...remainingTracks.slice(0, i),
+            ...remainingTracks.slice(i).sort((a, b) => byPlan(a) - byPlan(b)),
+          ];
           const chunk = remainingTracks.slice(i, i + batchSize);
           const batchOutcomes = await Promise.all(
             chunk.map(
@@ -4752,7 +4825,6 @@ export default function App() {
                     deferUntilReconnect: false,
                   };
                 } catch (err) {
-                  console.warn('[PlaylistQueue] Falha ao resolver faixa da playlist:', item.id, err);
                   // Tentativas feitas offline não contam no limite individual nem descartam faixas
                   if (isCurrentlyOffline()) {
                     return {
@@ -4767,6 +4839,7 @@ export default function App() {
                     isLocalDeviceTrackId(item.id) || isPermanentTrackError(err);
                   if (isPermanent) {
                     permanentlyFailedPlaylistIdsRef.current.add(item.id);
+                    warnSkippedPlaylistTrack(item, 'indisponível', err);
                     return {
                       item,
                       track: null,
@@ -4780,6 +4853,7 @@ export default function App() {
                   if (prevRetries >= MAX_PLAYLIST_TRACK_RETRIES) {
                     // Limite atingido com a rede online (inclusive para erros temporários):
                     // move para reconnectOnlyTracks sem descartar, liberando o restante e a rádio
+                    warnSkippedPlaylistTrack(item, 'adiada até reconectar', err);
                     return {
                       item,
                       track: null,
@@ -4835,7 +4909,12 @@ export default function App() {
             consecutiveFailedBatches = 0;
             await insertResolvedBatch(validTracks);
             if (queueGenerationRef.current !== epoch) return;
-            await syncPlayerQueue();
+            isQueueSyncPending = true;
+            if (Date.now() - lastQueueSyncAt >= PLAYLIST_LOAD_SYNC_INTERVAL_MS) {
+              await syncPlayerQueue();
+              lastQueueSyncAt = Date.now();
+              isQueueSyncPending = false;
+            }
             void tryAdvanceAwaitingNextTrack(epoch);
           } else if (isCurrentlyOffline()) {
             haltedIndex = i + batchSize;
@@ -4851,6 +4930,10 @@ export default function App() {
         }
 
         if (queueGenerationRef.current !== epoch) return;
+        if (isQueueSyncPending) {
+          await syncPlayerQueue();
+          if (queueGenerationRef.current !== epoch) return;
+        }
 
         // Começa pelas faixas ainda não tentadas no próximo ciclo, garantindo que toda faixa seja alcançada
         const unqueuedRemainder = [
@@ -4958,15 +5041,9 @@ export default function App() {
         }
       }
       pending.trackRetryCounts.clear();
-      if (activePlaylistRef.current.type === 'playlist') {
-        const orderMap = new Map<string, number>();
-        activePlaylistRef.current.tracks.forEach((t, idx) => {
-          if (t?.id && !orderMap.has(t.id)) orderMap.set(t.id, idx);
-        });
-        tracksToRun.sort(
-          (a, b) => (orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER)
-        );
-      }
+      const planPositions = getPlanPositions(queuePlanRef.current);
+      const byPlan = (t: PlayableTrack) => planPositions.get(t.id) ?? Number.MAX_SAFE_INTEGER;
+      tracksToRun.sort((a, b) => byPlan(a) - byPlan(b));
     } else {
       remainingReconnectOnly.push(...pending.reconnectOnlyTracks);
     }
@@ -5591,6 +5668,9 @@ export default function App() {
     clearAwaitingNextTrack();
     permanentlyFailedPlaylistIdsRef.current.clear();
     const isPlaylistReset = Boolean(options?.resetQueueForPlaylist);
+    // Tocar uma música avulsa preserva a fila; o restante ainda em resolução continua valendo
+    const carriedUpcoming = isPlaylistReset || !queuePlanRef.current ? [] : upcomingEntries;
+    const hasCarriedPending = carriedUpcoming.some((e) => e.nativeIndex < 0 && e.track.id !== track.id);
     const keepPlaylistContext = Boolean(options?.preservePlaylistContext);
     const isLocalTrack = isLocalDeviceTrackId(track.id);
     const offlineNow = isCurrentlyOffline();
@@ -5645,15 +5725,33 @@ export default function App() {
           duration: track.duration,
         }
       : null;
+    if (isPlaylistReset) {
+      const list = activePlaylistRef.current.tracks;
+      const startAt = index ?? list.findIndex((t) => t.id === track.id);
+      const upcoming = startAt >= 0 ? list.slice(startAt + 1) : [];
+      queuePlanRef.current = createQueuePlan([track, ...upcoming], toQueueDisplayTrack);
+      originalPlanOrderRef.current = null;
+      inFlightQueueIdsRef.current.clear();
+    }
     if (optimisticValue) {
+      const showOptimistic = () =>
+        batchUiUpdates(() => {
+          setOptimisticTrack(optimisticValue);
+          if (isPlaylistReset) {
+            // A fila completa já aparece (e pode ser reordenada) antes de o áudio começar
+            setPlayerQueue([optimisticValue]);
+            setActiveQueueIndex(0);
+            refreshQueuePlan();
+          }
+        });
       if (deferPrePlayUi) {
         scheduleAfterNativeDispatch(() => {
           if (queueGenerationRef.current === selectionEpoch && !selectionErrored) {
-            setOptimisticTrack(optimisticValue);
+            showOptimistic();
           }
         });
       } else {
-        setOptimisticTrack(optimisticValue);
+        showOptimistic();
       }
     }
 
@@ -5738,6 +5836,7 @@ export default function App() {
         activeTab === 'downloads' &&
         downloadedTracks.length > 0
       ) {
+        setQueuePlan(null);
         activePlaylistRef.current = {
           type: 'downloads',
           tracks: downloadedTracks,
@@ -6061,27 +6160,41 @@ export default function App() {
       originalQueueRef.current = [];
       pendingQueueSyncRef.current = false;
 
-      if (preservedUpcomingCount > 0) {
+      const plan = queuePlanRef.current;
+      if (!isPlaylistReset && plan) {
+        if (preservedUpcomingCount > 0 || hasCarriedPending) {
+          if (!plan.tracks.has(track.id)) {
+            plan.tracks.set(track.id, { source: track, display: toQueueDisplayTrack(track) });
+          }
+          plan.removed.delete(track.id);
+          reorderPlanUpcoming(plan, track.id, carriedUpcoming.map((e) => e.track.id));
+        } else {
+          setQueuePlan(null);
+        }
+      }
+
+      if (preservedUpcomingCount > 0 || hasCarriedPending) {
         // Mantém exatamente a fila já inserida pelo usuário sem re-aleatorizar ou injetar novas faixas
         const updatedQueue = (await syncPlayerQueue()) ?? [];
-        queuedTrackIdsRef.current = new Set(updatedQueue.map((t) => t.id));
+        queuedTrackIdsRef.current = new Set([
+          ...updatedQueue.map((t) => t.id),
+          ...(plan?.removed ?? []),
+        ]);
+        schedulePostPlayQueueWork(selectionEpoch, () => void resumeQueuePlan(selectionEpoch));
         return;
       }
 
       // Exceção de playlist ou fila vazia: inicia fila limpa a partir da faixa escolhida
-      queuedTrackIdsRef.current = new Set([track.id]);
+      queuedTrackIdsRef.current = new Set([track.id, ...(plan?.removed ?? [])]);
       radioContinuationRef.current = undefined;
       void syncPlayerQueue();
 
-      const activeList = activePlaylistRef.current.tracks;
-      const currentIndex =
-        index !== undefined
-          ? index
-          : activeList.findIndex((t) => t.id === track.id);
-
       if (isPlaylistReset) {
-        const remainingPlaylistTracks =
-          currentIndex >= 0 ? activeList.slice(currentIndex + 1) : [];
+        // Parte do plano, e não da playlist: o usuário já pode ter reordenado ou removido faixas
+        const remainingPlaylistTracks = (plan?.order ?? []).flatMap((id) => {
+          const item = plan?.tracks.get(id);
+          return item && id !== track.id ? [item.source] : [];
+        });
         if (remainingPlaylistTracks.length > 0) {
           pendingPlaylistRemainderRef.current = {
             epoch: selectionEpoch,
@@ -6139,6 +6252,19 @@ export default function App() {
       }
       if (startInFlightEpochRef.current === selectionEpoch) {
         startInFlightEpochRef.current = null;
+      }
+      if (
+        (selectionErrored || !nativePlayIssued) &&
+        queueGenerationRef.current === selectionEpoch &&
+        queuePlanRef.current
+      ) {
+        // Não tocou: a fila anterior segue no player, então volta a ser a exibida
+        if (isPlaylistReset) {
+          setQueuePlan(null);
+          pendingQueueSyncRef.current = true;
+        } else {
+          void resumeQueuePlan(selectionEpoch);
+        }
       }
       if (pendingQueueSyncRef.current && startInFlightEpochRef.current === null) {
         pendingQueueSyncRef.current = false;
@@ -6289,10 +6415,116 @@ export default function App() {
     await seekRelative(seconds);
   };
 
+  /** Toca uma faixa da fila que ainda não tem URL: ela vira o início e o resto segue na mesma ordem. */
+  const playFromUpcoming = async (upcomingIdx: number) => {
+    const toPlayable = (t: Track): PlayableTrack =>
+      queuePlanRef.current?.tracks.get(t.id)?.source ?? {
+        id: t.id,
+        title: t.title || 'Música',
+        artist: t.artist || 'Artista',
+        duration: t.duration || 0,
+        formattedDuration: formatSeconds(t.duration),
+        thumbnailUrl: typeof t.artwork === 'string' ? t.artwork : '',
+      };
+    const played = playerQueue.slice(0, activeQueueIndex + 1);
+    const tracks = [...played, ...upcomingQueue].map(toPlayable);
+    const targetIdx = played.length + upcomingIdx;
+    if (!tracks[targetIdx]) return;
+    activePlaylistRef.current = { type: 'playlist', tracks };
+    await handleSelectTrack(tracks[targetIdx], targetIdx, {
+      resetQueueForPlaylist: true,
+      initialShuffle: isShuffleActiveRef.current,
+    });
+  };
+
+  const handleSelectUpcoming = async (upcomingIdx: number) => {
+    const entry = upcomingEntries[upcomingIdx];
+    if (!entry) return;
+    const nativeIndex = await findReadyUpcomingIndex(entry);
+    if (nativeIndex < 0) {
+      await playFromUpcoming(upcomingIdx);
+      return;
+    }
+    await skipToIndex(nativeIndex);
+    await syncPlayerQueue();
+  };
+
+  /** Índice nativo da faixa se ela e todas as anteriores já estão no player (a tela pode estar atrasada); senão -1. */
+  const findReadyUpcomingIndex = (entry: UpcomingEntry): Promise<number> =>
+    runQueueOp(async () => {
+      const [queue, activeIdx = -1] = await Promise.all([getQueue(), getActiveTrackIndex()]);
+      const nativeIndex = findNativeUpcomingIndex(queue, activeIdx, entry);
+      const entries = buildUpcomingEntries(queue, activeIdx, queuePlanRef.current);
+      const at = entries.findIndex((e) => e.nativeIndex === nativeIndex);
+      return at >= 0 && entries.slice(0, at + 1).every((e) => e.nativeIndex >= 0) ? nativeIndex : -1;
+    });
+
+  const findNativeUpcomingIndex = (queue: Track[], activeIdx: number, entry: UpcomingEntry) =>
+    queue[entry.nativeIndex]?.id === entry.track.id && entry.nativeIndex > activeIdx
+      ? entry.nativeIndex
+      : queue.findIndex((t, i) => i > activeIdx && t.id === entry.track.id);
+
+  const handleRemoveUpcoming = async (upcomingIdx: number) => {
+    const entry = upcomingEntries[upcomingIdx];
+    if (!entry) return;
+    const id = entry.track.id;
+    const plan = queuePlanRef.current;
+    if (plan?.tracks.delete(id)) {
+      plan.removed.add(id);
+      queuedTrackIdsRef.current.add(id);
+      refreshQueuePlan();
+    }
+    await runQueueOp(async () => {
+      const [queue, activeIdx] = await Promise.all([getQueue(), getActiveTrackIndex()]);
+      const nativeIdx = findNativeUpcomingIndex(queue, activeIdx ?? -1, entry);
+      if (nativeIdx >= 0) await removeTrackFromQueue(nativeIdx);
+    });
+    await syncPlayerQueue();
+  };
+
+  const handleMoveUpcoming = async (fromIdx: number, toIdx: number) => {
+    const entry = upcomingEntries[fromIdx];
+    if (!entry || !upcomingEntries[toIdx] || fromIdx === toIdx) return;
+    const plan = queuePlanRef.current;
+    const hasPending = upcomingEntries.some((e) => e.nativeIndex < 0);
+    if (plan) {
+      const ids = upcomingEntries.map((e) => e.track.id);
+      ids.splice(toIdx, 0, ...ids.splice(fromIdx, 1));
+      reorderPlanUpcoming(plan, playerQueue[activeQueueIndex]?.id, ids);
+      refreshQueuePlan();
+    }
+    await runQueueOp(async () => {
+      if (!plan || !hasPending) {
+        await moveTrackInQueue(entry.nativeIndex, upcomingEntries[toIdx].nativeIndex);
+        return;
+      }
+      // Com pendentes no meio, o destino nativo é a posição entre as faixas que o player já tem
+      const [queue, activeIdx = -1] = await Promise.all([getQueue(), getActiveTrackIndex()]);
+      const nativeFrom = findNativeUpcomingIndex(queue, activeIdx, entry);
+      if (nativeFrom < 0) return;
+      const positions = getPlanPositions(plan);
+      const pos = positions.get(entry.track.id) ?? 0;
+      const before = queue.filter(
+        (t, i) => i > activeIdx && i !== nativeFrom && (positions.get(t.id) ?? -1) < pos
+      ).length;
+      await moveTrackInQueue(nativeFrom, activeIdx + 1 + before);
+    });
+    await syncPlayerQueue();
+  };
+
   const handleSkipNext = async () => {
     if (isLoadingAudio) return;
     if (!nativeActiveTrack && restoredSession) return;
     try {
+      if (
+        upcomingEntries[0]?.nativeIndex === -1 &&
+        !isCurrentlyOffline() &&
+        isMediaProviderAvailable() &&
+        (await findReadyUpcomingIndex(upcomingEntries[0])) < 0
+      ) {
+        await playFromUpcoming(0);
+        return;
+      }
       const skipped = await skipToNext();
       if (!skipped) {
         // Se a fila nativa atingiu o fim ou a próxima ainda não foi pré-carregada no buffer nativo:
@@ -6367,22 +6599,69 @@ export default function App() {
       const nextState = !isShuffleActive;
       isShuffleActiveRef.current = nextState;
       setIsShuffleActive(nextState);
-      if (nextState) {
-        const [currentQueue, nativeIdx] = await Promise.all([
-          getQueue(),
-          getActiveTrackIndex(),
-        ]);
-        originalQueueRef.current = [...currentQueue];
-        if (activeTrack?.id) {
-          await enableShuffle(currentQueue, activeTrack.id, nativeIdx);
+      await runQueueOp(async () => {
+        const [currentQueue, nativeIdx] = await Promise.all([getQueue(), getActiveTrackIndex()]);
+        const plan = queuePlanRef.current;
+        const activeIdx = nativeIdx ?? -1;
+        if (nextState) {
+          originalQueueRef.current = [...currentQueue];
+          originalPlanOrderRef.current = plan ? [...plan.order] : null;
+          if (!activeTrack?.id) return;
+          const shuffled = await enableShuffle(currentQueue, activeTrack.id, nativeIdx);
+          if (!plan) return;
+          // Intercala as pendentes ao acaso entre as que o player acabou de embaralhar
+          const native = shuffled.slice(activeIdx + 1).map((t) => t.id);
+          const pending = shuffleArray(
+            buildUpcomingEntries(currentQueue, activeIdx, plan).filter((e) => e.nativeIndex < 0)
+          ).map((e) => e.track.id);
+          const slots = shuffleArray([...native.map(() => true), ...pending.map(() => false)]);
+          reorderPlanUpcoming(
+            plan,
+            activeTrack.id,
+            slots.map((isNative) => (isNative ? native : pending).shift()!)
+          );
+        } else if (originalQueueRef.current.length > 0 && activeTrack?.id) {
+          const originalOrder = originalPlanOrderRef.current;
+          if (plan && originalOrder) {
+            // Faixas resolvidas depois do embaralhamento não estão no snapshot: ordena o que existe agora
+            const positions = new Map(originalOrder.map((id, i) => [id, i]));
+            const rank = (id: string) => positions.get(id) ?? Number.MAX_SAFE_INTEGER;
+            const upcoming = buildUpcomingEntries(currentQueue, activeIdx, plan).sort(
+              (a, b) => rank(a.track.id) - rank(b.track.id)
+            );
+            reorderPlanUpcoming(plan, activeTrack.id, upcoming.map((e) => e.track.id));
+            await disableShuffle(
+              [
+                ...currentQueue.slice(0, activeIdx + 1),
+                ...upcoming.filter((e) => e.nativeIndex >= 0).map((e) => e.track),
+              ],
+              activeTrack.id
+            );
+          } else {
+            await disableShuffle(originalQueueRef.current, activeTrack.id);
+          }
         }
-      } else if (originalQueueRef.current.length > 0 && activeTrack?.id) {
-        await disableShuffle(originalQueueRef.current, activeTrack.id);
-      }
+      });
+      refreshQueuePlan();
       await syncPlayerQueue();
     } catch (err) {
       console.warn('Erro ao alternar ordem aleatória:', err);
     }
+  };
+
+  /** Mantém o plano coerente com faixas que o usuário insere no começo ou no fim da fila. */
+  const placeInQueuePlan = (track: PlayableTrack, where: 'next' | 'end') => {
+    const plan = queuePlanRef.current;
+    if (!plan) return;
+    const { upcomingEntries: entries, activeTrack: active } = latestUiRef.current;
+    const others = entries.map((e) => e.track.id).filter((id) => id !== track.id);
+    plan.removed.delete(track.id);
+    plan.tracks.set(track.id, { source: track, display: toQueueDisplayTrack(track) });
+    reorderPlanUpcoming(
+      plan,
+      active?.id,
+      where === 'next' ? [track.id, ...others] : [...others, track.id]
+    );
   };
 
   /**
@@ -6392,7 +6671,10 @@ export default function App() {
     try {
       const playerTrack = await resolvePlayableToTrack(track);
       queuedTrackIdsRef.current.add(track.id);
-      await playNextTrack(playerTrack);
+      await runQueueOp(async () => {
+        placeInQueuePlan(track, 'next');
+        await playNextTrack(playerTrack);
+      });
       setToastMessage(`"${track.title}" será tocada a seguir`);
       await syncPlayerQueue();
     } catch (err) {
@@ -6407,7 +6689,10 @@ export default function App() {
     try {
       const playerTrack = await resolvePlayableToTrack(track);
       queuedTrackIdsRef.current.add(track.id);
-      await addTrackToEndOfQueue(playerTrack);
+      await runQueueOp(async () => {
+        placeInQueuePlan(track, 'end');
+        await addTrackToEndOfQueue(playerTrack);
+      });
       setToastMessage(`"${track.title}" adicionada ao fim da fila`);
       await syncPlayerQueue();
     } catch (err) {
@@ -7037,7 +7322,10 @@ export default function App() {
   // Callbacks estáveis para preservar React.memo em SearchDiscoveryHome, LibrarySection, DownloadsSection, QuickPicksSection, PersistentMiniPlayer e NowPlayingModal
   const latestUiRef = useRef({
     activeTrack,
-    activeQueueIndex,
+    upcomingEntries,
+    handleSelectUpcoming,
+    handleRemoveUpcoming,
+    handleMoveUpcoming,
     recentHistoryTracks,
     recommendedTracks,
     displayedSearchTracks,
@@ -7086,7 +7374,10 @@ export default function App() {
   });
   latestUiRef.current = {
     activeTrack,
-    activeQueueIndex,
+    upcomingEntries,
+    handleSelectUpcoming,
+    handleRemoveUpcoming,
+    handleMoveUpcoming,
     recentHistoryTracks,
     recommendedTracks,
     displayedSearchTracks,
@@ -7440,20 +7731,13 @@ export default function App() {
       });
       return;
     }
-    const targetIndex = latestUiRef.current.activeQueueIndex + 1 + qIdx;
-    await skipToIndex(targetIndex);
-    await latestUiRef.current.syncPlayerQueue();
+    await latestUiRef.current.handleSelectUpcoming(qIdx);
   }, []);
   const stableModalRemoveQueueTrack = useCallback(async (qIdx: number) => {
-    const targetIndex = latestUiRef.current.activeQueueIndex + 1 + qIdx;
-    await removeTrackFromQueue(targetIndex);
-    await latestUiRef.current.syncPlayerQueue();
+    await latestUiRef.current.handleRemoveUpcoming(qIdx);
   }, []);
   const stableModalMoveQueueTrack = useCallback(async (fromIdx: number, toIdx: number) => {
-    const fromTarget = latestUiRef.current.activeQueueIndex + 1 + fromIdx;
-    const toTarget = latestUiRef.current.activeQueueIndex + 1 + toIdx;
-    await moveTrackInQueue(fromTarget, toTarget);
-    await latestUiRef.current.syncPlayerQueue();
+    await latestUiRef.current.handleMoveUpcoming(fromIdx, toIdx);
   }, []);
   const stableModalDownload = useCallback(() => {
     const t = latestUiRef.current.activeTrack;

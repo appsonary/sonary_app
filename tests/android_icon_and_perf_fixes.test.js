@@ -881,7 +881,8 @@ test('Queue drag auto-scroll runs on UI thread via useFrameCallback + reanimated
   );
 
   const animatedRowStart = nowPlayingSrc.indexOf('const animatedRowStyle = useAnimatedStyle(');
-  const animatedRowEnd = nowPlayingSrc.indexOf('const dragSurfaceAnimatedStyle =', animatedRowStart);
+  const animatedRowEnd = nowPlayingSrc.indexOf('}, [rowKey]);', animatedRowStart);
+  assert.ok(animatedRowStart > 0 && animatedRowEnd > animatedRowStart, 'animatedRowStyle block must exist');
   const animatedRowSnippet = nowPlayingSrc.slice(animatedRowStart, animatedRowEnd);
   const animatedRowCode = animatedRowSnippet.replace(/\/\/[^\n]*/g, '');
   assert.ok(
@@ -894,6 +895,47 @@ test('Queue drag auto-scroll runs on UI thread via useFrameCallback + reanimated
       animatedRowCode.includes('scrollStartSV'),
     false,
     'QueueTrackRow animatedRowStyle must not subscribe to scroll SharedValues (prevents 120Hz worklet wakeups across all rows)'
+  );
+
+  // Overlay flutuante fora do ScrollView: zero tremor matemático durante auto-scroll
+  const overlayStyleStart = nowPlayingSrc.indexOf('const overlayAnimatedStyle = useAnimatedStyle(');
+  const overlayStyleEnd = nowPlayingSrc.indexOf('const isUnavailableOffline =', overlayStyleStart);
+  assert.ok(overlayStyleStart > 0 && overlayStyleEnd > overlayStyleStart, 'QueueDragOverlay overlayAnimatedStyle must exist');
+  const overlayStyleCode = nowPlayingSrc
+    .slice(overlayStyleStart, overlayStyleEnd)
+    .replace(/\/\/[^\n]*/g, '');
+  assert.strictEqual(
+    overlayStyleCode.includes('scrollDeltaSV') || overlayStyleCode.includes('currentScrollYSV'),
+    false,
+    'QueueDragOverlay overlayAnimatedStyle must not read scrollDeltaSV or currentScrollYSV'
+  );
+  assert.ok(
+    nowPlayingSrc.includes('testID="queue-drag-overlay"'),
+    'QueueDragOverlay must expose testID="queue-drag-overlay"'
+  );
+  const scrollCloseIdx = nowPlayingSrc.indexOf('</AnimatedGHScrollView>');
+  const overlayRenderIdx = nowPlayingSrc.indexOf('<QueueDragOverlay', scrollCloseIdx);
+  assert.ok(
+    scrollCloseIdx > 0 && overlayRenderIdx > scrollCloseIdx && overlayRenderIdx - scrollCloseIdx < 200,
+    'QueueDragOverlay must be rendered as a sibling outside </AnimatedGHScrollView>'
+  );
+
+  // Eliminação de 54 Views/SVGs extras e isolamento de estado do overlay (sem re-render de NowPlayingModalBody)
+  assert.strictEqual(
+    nowPlayingSrc.includes('queueRowDragSurface'),
+    false,
+    'QueueTrackRow must no longer mount per-row queueRowDragSurface overlays'
+  );
+  assert.strictEqual(
+    /<Menu\b/.test(nowPlayingSrc),
+    false,
+    'QueueTrackRow must not render SVG <Menu /> icons per row'
+  );
+  assert.ok(
+    nowPlayingSrc.includes('function computeClampedOverlayY(') &&
+      nowPlayingSrc.includes('queueOverlaySetterRef') &&
+      !nowPlayingSrc.includes('setActiveDragOverlay('),
+    'QueueDragOverlay must own its state via setterRef (zero NowPlayingModalBody re-render on drag start) and share computeClampedOverlayY'
   );
 });
 
